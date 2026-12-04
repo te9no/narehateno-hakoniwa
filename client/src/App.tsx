@@ -1055,9 +1055,11 @@ function pixelStateFor(
     groundSleep?: boolean; // sleeping outdoors on a ground blanket (no futon/deck yet)
     reading?: boolean; // lost in a book / manga (judged gift effect)
     collapsed?: boolean; // down with exhaustion （気絶）: the dedicated faint pose, never the sleep rows
+    crying?: boolean; // mid big-cry （大泣き）: sitting down sobbing, tears streaming
   },
 ): string {
   if (opts.collapsed) return "faint";
+  if (opts.crying) return "cry";
   if (opts.sleeping) return opts.groundSleep ? "sleepGround" : "sleep";
   if (opts.fxPose) return opts.fxPose;
   if (opts.moving) return opts.facing < 0 ? "runL" : "runR";
@@ -1141,9 +1143,14 @@ function Garden({
   hiddenIds,
   photoSceneRef,
   giftPoses,
+  tantrumFx,
 }: {
   world: World;
   giftPoses: { list: { id: string; pose: string }[]; key: number; dur?: number } | null;
+  // A sulk tantrum reported by the touch action: this resident is
+  // about to blow off steam (stomp = flail on the spot, rampage =
+  // tear around the garden). Only the scene holding them plays it.
+  tantrumFx: { id: string; kind: "stomp" | "rampage"; key: number } | null;
   selected: string;
   onSelect: (id: string) => void;
   onTouch: (id: string, kind: TouchKind, nearId?: string) => void;
@@ -1243,6 +1250,8 @@ function Garden({
   // Collapsed （気絶） residents lie where they fell: no strolling.
   const collapsedRef = useRef<string[]>([]);
   collapsedRef.current = world.collapsed.map((c) => c.id);
+  const cryingRef = useRef<string[]>([]);
+  cryingRef.current = world.crying.map((c) => c.id);
   // Full collapse entries (who carries whom, to which spot) for the
   // carry choreography below, readable from its long-lived timers.
   const collapsedListRef = useRef(world.collapsed);
@@ -1371,6 +1380,20 @@ function Garden({
   // petting has already shortened it.
   const dizzyUntilRef = useRef<Record<string, number>>({});
   const dizzyPettedRef = useRef<Record<string, boolean>>({});
+  // Sulk tantrums （大暴れ）: while a rampage runs, its resident tears
+  // around the garden at dash speed (glideSegMs reads the until-time),
+  // the wander scheduler leaves them alone, and a timer keeps throwing
+  // fresh dash targets at them until the fit burns itself out.
+  const rampageUntilRef = useRef<Record<string, number>>({});
+  const rampageTimersRef = useRef<Record<string, ReturnType<typeof setInterval>>>({});
+  const rampageStopRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  useEffect(
+    () => () => {
+      Object.values(rampageTimersRef.current).forEach(clearInterval);
+      Object.values(rampageStopRef.current).forEach(clearTimeout);
+    },
+    [],
+  );
 
   // ---- towers （肩車）: riderId -> baseId. A stack lives until its
   // collapse timer fires, its base is picked up, or a member is grabbed.
@@ -1501,9 +1524,11 @@ function Garden({
         if (
           heldRef.current?.id === id ||
           (dizzyUntilRef.current[id] ?? 0) > Date.now() ||
+          (rampageUntilRef.current[id] ?? 0) > Date.now() ||
           stacksRef.current[id] ||
           nappingRef.current.includes(id) ||
           collapsedRef.current.includes(id) ||
+          cryingRef.current.includes(id) ||
           carryBusyRef.current.has(id)
         ) {
           schedule(id, 6000 + Math.random() * 6000);
@@ -1667,8 +1692,14 @@ function Garden({
   // Stroll speed: crossing the whole garden width takes ~16 s. During a
   // game of tag the same driver runs ~2.5x faster (see tagFastRef).
   const tagFastRef = useRef(false);
-  const glideSegMs = (distPx: number) =>
-    Math.max(tagFastRef.current ? 320 : 900, Math.min(22000, (distPx / Math.max(gardenSize.w, 1)) * 16000 * (tagFastRef.current ? 0.4 : 1)));
+  const glideSegMs = (distPx: number, id?: string) => {
+    // A rampaging resident dashes: several times the stroll pace,
+    // whatever the tag state says.
+    if (id && (rampageUntilRef.current[id] ?? 0) > Date.now()) {
+      return Math.max(380, Math.min(6000, (distPx / Math.max(gardenSize.w, 1)) * 16000 * 0.22));
+    }
+    return Math.max(tagFastRef.current ? 320 : 900, Math.min(22000, (distPx / Math.max(gardenSize.w, 1)) * 16000 * (tagFastRef.current ? 0.4 : 1)));
+  };
   // Free-fall timing: a short drop lands almost at once; a fall from
   // tower height takes a beat longer, and the driver's t² easing
   // makes it arrive much faster than it started — ストン, not a
@@ -1816,6 +1847,18 @@ function Garden({
       const napIdx = world.napping.indexOf(r.id);
       posMap[r.id] = napSpots[napIdx % napSpots.length] as { x: number; y: number };
       return;
+    }
+    // Big crying: the crier sits where they are (their own wander
+    // spot — they do not stroll mid-sob), and the friend comforting
+    // them stands right beside them instead of wherever the wander
+    // left them.
+    const comfortsCry = world.crying.find((c) => c.comforterId === r.id);
+    if (comfortsCry && !hiddenIdsEff.includes(comfortsCry.id)) {
+      const cp = positions[comfortsCry.id];
+      if (cp) {
+        posMap[r.id] = { x: Math.max(4, Math.min(96, cp.x + 6.5)), y: cp.y + 1 };
+        return;
+      }
     }
     if (gatherSpot && liveEvent?.participants.includes(r.id)) {
       const spot = SP[gatherSpot] as { x: number; y: number };
@@ -1972,7 +2015,7 @@ function Garden({
         x: p.x,
         // A carried resident's tag hangs at their lifted height too.
         y: p.y - liftPct * lvl - (carryLift[r.id] ? liftPct * 0.82 : 0),
-        fixed: r.state === "asleep" || lvl > 0 || world.napping.includes(r.id) || world.collapsed.some((c) => c.id === r.id),
+        fixed: r.state === "asleep" || lvl > 0 || world.napping.includes(r.id) || world.collapsed.some((c) => c.id === r.id) || world.crying.some((c) => c.id === r.id),
         w: gardenSize.w > 0 ? (tagWidthPx(CHAR[r.id]?.name ?? r.id, suffixes) / gardenSize.w) * 100 : 16,
         row: 0,
       });
@@ -2032,6 +2075,7 @@ function Garden({
         state: pixelStateFor(r, {
           sleeping: r.state === "asleep" || world.napping.includes(r.id),
           collapsed: world.collapsed.some((c) => c.id === r.id),
+          crying: world.crying.some((c) => c.id === r.id),
           moving: false,
           facing: 1,
           eventKind: liveEvent && liveEvent.participants.includes(r.id) ? liveEvent.kind : null,
@@ -2099,7 +2143,7 @@ function Garden({
           a.fromY = dest.y;
           a.seg += 1;
           a.start = performance.now();
-          a.dur = glideSegMs(Math.hypot(nd.x - dest.x, nd.y - dest.y));
+          a.dur = glideSegMs(Math.hypot(nd.x - dest.x, nd.y - dest.y), id);
           if (Math.abs(nd.x - dest.x) > dpr) {
             setFacing((f) => ({ ...f, [id]: nd.x < dest.x ? -1 : 1 }));
           }
@@ -2263,7 +2307,7 @@ function Garden({
         fromX: cur.x,
         fromY: cur.y,
         start: performance.now(),
-        dur: glideSegMs(Math.hypot(first.x - cur.x, first.y - cur.y)),
+        dur: glideSegMs(Math.hypot(first.x - cur.x, first.y - cur.y), r.id),
       };
       needsGlide = true;
     }
@@ -2387,7 +2431,7 @@ function Garden({
   }, [touchLine]);
 
   interface FxProg {
-    kind: "hop" | "jump" | "bob" | "wiggle" | "sway" | "flail" | "petstill" | "landbounce";
+    kind: "hop" | "jump" | "bob" | "wiggle" | "sway" | "flail" | "petstill" | "landbounce" | "stomp";
     start: number;
     dur: number; // ms; Infinity while held / petted
     pose?: string;
@@ -2441,6 +2485,12 @@ function Garden({
           case "flail":
             dy = Math.round(Math.sin(now / 90) * A);
             break;
+          case "stomp":
+            // 地団駄: fast little hops with a side-to-side shake —
+            // the sulk-tantrum flail, played on the spot.
+            dx = Math.round(Math.sin(now / 55) * A * 0.7);
+            dy = -Math.round(Math.abs(Math.sin(now / 80)) * A);
+            break;
           case "petstill":
             break;
         }
@@ -2484,6 +2534,76 @@ function Garden({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [giftPoses]);
+  // Sulk tantrums from the App: a stomp plays as a fast angry flail
+  // on the spot; a rampage sends the resident tearing around the
+  // garden — dash-speed glides to fresh spots for a few seconds,
+  // dust puffs at their feet, and some dashes aimed right past a
+  // housemate (a near-miss fly-by, never an actual collision). A
+  // resident who is indoors right now is the indoor scene's show.
+  const tantrumKeyRef = useRef(0);
+  useEffect(() => {
+    if (!tantrumFx || tantrumFx.key === tantrumKeyRef.current) return;
+    tantrumKeyRef.current = tantrumFx.key;
+    const id = tantrumFx.id;
+    if (residentOf(id)?.location !== "outdoor") return;
+    if (tantrumFx.kind === "stomp") {
+      startFx(id, { kind: "stomp", dur: 2400, pose: "angry", amp: Math.round(3 * dpr) });
+      return;
+    }
+    // Rampage: the fury snaps them out of any dizziness first.
+    dizzyUntilRef.current[id] = 0;
+    stopFx(id);
+    rampageUntilRef.current[id] = Date.now() + 6500;
+    startFx(id, { kind: "petstill", dur: 850, pose: "angry", amp: 0, crashText: "💢" });
+    const dash = () => {
+      if ((rampageUntilRef.current[id] ?? 0) <= Date.now()) return;
+      if (heldRef.current?.id === id || collapsedRef.current.includes(id)) return;
+      const cur = positionsRef.current[id];
+      const options = unlockedSpotKeys(unlockedRef.current, layoutRef.current.SP).filter(
+        (k) => k !== cur?.key && k !== "farshore",
+      );
+      if (options.length === 0) return;
+      let key: string | undefined;
+      // Four dashes in ten aim at a housemate's neighbourhood: the
+      // closest unlocked spot to someone else, so the run reads as a
+      // furious fly-by rather than a random patrol.
+      if (Math.random() < 0.4) {
+        const others = IDS.filter(
+          (o) => o !== id && positionsRef.current[o] && !collapsedRef.current.includes(o),
+        );
+        const other = others[Math.floor(Math.random() * others.length)];
+        const op = other ? positionsRef.current[other] : undefined;
+        if (op) {
+          let best = Infinity;
+          for (const k of options) {
+            const s = layoutRef.current.SP[k] as { x: number; y: number };
+            const d = Math.hypot(s.x - op.x, s.y - op.y);
+            if (d < best) {
+              best = d;
+              key = k;
+            }
+          }
+        }
+      }
+      if (!key) key = options[Math.floor(Math.random() * options.length)];
+      if (!key) return;
+      const s = layoutRef.current.SP[key] as { x: number; y: number };
+      setPositions((prev) => ({ ...prev, [id]: { x: s.x, y: s.y, key } }));
+    };
+    dash();
+    if (rampageTimersRef.current[id]) clearInterval(rampageTimersRef.current[id]);
+    rampageTimersRef.current[id] = setInterval(() => {
+      dash();
+      startFx(id, { kind: "petstill", dur: 620, dust: true, amp: 0 });
+    }, 1050);
+    if (rampageStopRef.current[id]) clearTimeout(rampageStopRef.current[id]);
+    rampageStopRef.current[id] = setTimeout(() => {
+      if (rampageTimersRef.current[id]) clearInterval(rampageTimersRef.current[id]);
+      delete rampageTimersRef.current[id];
+      delete rampageUntilRef.current[id];
+    }, 6600);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tantrumFx]);
   const stopFx = (id: string) => {
     delete fxProgRef.current[id];
   };
@@ -3519,13 +3639,16 @@ function Garden({
         const nappingNow = world.napping.includes(r.id);
         const resting = sleeping || nappingNow;
         const downNow = world.collapsed.some((c) => c.id === r.id);
+        const cryingNow = world.crying.find((c) => c.id === r.id);
         const pos = posMap[r.id] ?? { x: 50, y: 52 };
         const fxS = fx[r.id];
         const isHeldNow = held?.id === r.id;
-        // A fresh touch reaction bubble wins over the event bubble.
+        // A fresh touch reaction bubble wins over the event bubble;
+        // a crying resident's bubble is their wail, for as long as
+        // the fit lasts.
         const touchB = touchBubble?.id === r.id ? touchBubble : null;
-        const isBubble = !!touchB || bubble?.speaker === r.id;
-        const bubbleText = touchB ? touchB.text : bubble?.text;
+        const isBubble = !!touchB || !!cryingNow || bubble?.speaker === r.id;
+        const bubbleText = touchB ? touchB.text : cryingNow ? cryingNow.line : bubble?.text;
         const isMoving = !resting && !!moving[r.id];
         const bubbleBelow = pos.y < 50;
         const isRider = !!stacks[r.id];
@@ -3546,6 +3669,7 @@ function Garden({
           isSpeaker: isBubble,
           idx: rIdx,
           collapsed: downNow,
+          crying: !!cryingNow,
           fxPose: fxS?.pose ?? (isRider ? "happy" : undefined),
           // Before the futon deck exists, garden sleepers are 野宿 on a
           // ground blanket; on the finished deck (stage >= 8) they use
@@ -3639,6 +3763,9 @@ function Garden({
             )}
             {bubblesVisible && sleeping && world.dreaming.includes(r.id) && (
               <span className="dream-bubble pointer-events-none absolute -top-4 left-0 z-30 text-[15px]" role="img" aria-label="夢を見ている">💭</span>
+            )}
+            {cryingNow && (
+              <span className="dream-bubble pointer-events-none absolute -top-4 left-0 z-30 text-[15px]" role="img" aria-label="大泣きしている">💧</span>
             )}
             {/* A cold shows exactly once: the 🤧 suffix on the name
                 tag below (the same family as 💤 / 🦉). There is no
@@ -3968,6 +4095,7 @@ function DebugPanel({
   onToggleFf,
   onTowerCollapse,
   onPosePreview,
+  onTantrum,
 }: {
   data: World;
   getArgs: () => { localHour: number; localDate: string };
@@ -3977,6 +4105,7 @@ function DebugPanel({
   onToggleFf: () => void;
   onTowerCollapse: (memberIds: string[]) => void;
   onPosePreview: (pose: string) => void;
+  onTantrum: (res: { speaker: string; line: string; tantrum: "stomp" | "rampage" }) => void;
 }) {
   const queryClient = useQueryClient();
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ["world"] });
@@ -3993,6 +4122,7 @@ function DebugPanel({
   const [seasonalId, setSeasonalId] = useState<string>("hanami");
   const [outdoorId, setOutdoorId] = useState<string>("mitora");
   const [dbgItemName, setDbgItemName] = useState("");
+  const [tantrumId, setTantrumId] = useState<string>("mekabu");
   const [dbgFxChar, setDbgFxChar] = useState<string>("mozuku");
   const [dbgFxKey, setDbgFxKey] = useState<"focus" | "inspiration" | "warm" | "refreshed" | "fragrant" | "sleepy" | "tummy" | "sulky" | "crash">("focus");
   const [drafts, setDrafts] = useState<Record<string, { hunger: number; energy: number; mood: number; bond: number }>>(() =>
@@ -4051,7 +4181,23 @@ function DebugPanel({
     onError: () => setMsg("夜更かしを起こせなかった…もう一度試してみてね。"),
   });
 
-  const busy = run.isPending || force.isPending || sleepJump.isPending || owl.isPending;
+  const tantrum = useMutation({
+    mutationFn: async (v: { id: string; kind: "stomp" | "rampage" }) =>
+      await api.debugTantrum({ characterId: v.id as ResidentId, kind: v.kind, ...getArgs() }),
+    onSuccess: (res, v) => {
+      const nm = CHAR[v.id]?.name ?? "";
+      if (res.tantrum) {
+        onTantrum({ speaker: res.speaker, line: res.line, tantrum: res.tantrum });
+        setMsg(`${nm}が${res.tantrum === "rampage" ? "大暴れ" : "ジタバタ"}したよ。パネルを閉じて、${nm}のいる場面を見てみて。`);
+      } else {
+        setMsg(`${nm}は今ねむっていて（または気絶中で）暴れられないみたい。起こしてから試してみて。`);
+      }
+      invalidate();
+    },
+    onError: () => setMsg("たんとらむを起こせなかった…もう一度試してみてね。"),
+  });
+
+  const busy = run.isPending || force.isPending || sleepJump.isPending || owl.isPending || tantrum.isPending;
   const btn = "rounded-full border border-[var(--border)] bg-[var(--surface2)] px-3 py-1.5 text-[13px] font-bold disabled:opacity-50";
   const btnActive = "rounded-full border border-amber-600 bg-amber-400 px-3 py-1.5 text-[13px] font-bold text-amber-950 disabled:opacity-50";
   const phaseLabel = PHASE_OPTS.find((p) => p.key === data.phase)?.label ?? data.phase;
@@ -4490,7 +4636,39 @@ function DebugPanel({
 
         </DebugSection>
 
-        <DebugSection id="poses" title="🎭 ポーズ確認（新規8行）">
+        <DebugSection id="tantrum" title="😤 すね・大暴れ（検証用）">
+        <p className="mt-1 text-[12px] text-[var(--dim)]">すねたんとらむを、その場で発火させるよ。本物と同じく記録と記憶に残って、元気も少し使う（ジタバタ1／大暴れ2）。寝ている子・気絶中の子は暴れられないよ。</p>
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          <select
+            aria-label="たんとらむを起こす住民"
+            value={tantrumId}
+            onChange={(e) => setTantrumId(e.target.value)}
+            className="rounded-full border border-[var(--border)] bg-[var(--bg)] px-3 py-1.5 text-[13px]"
+          >
+            {IDS.map((id) => (
+              <option key={id} value={id}>{CHAR[id]?.name ?? id}</option>
+            ))}
+          </select>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => tantrum.mutate({ id: tantrumId, kind: "stomp" })}
+            className={btn}
+          >
+            💢 ジタバタ（段階2）
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => tantrum.mutate({ id: tantrumId, kind: "rampage" })}
+            className={btn}
+          >
+            💢💢 大暴れ（段階3）
+          </button>
+        </div>
+        </DebugSection>
+
+        <DebugSection id="poses" title="🎭 ポーズ確認（新規9行）">
         <p className="mt-1 text-[12px] text-[var(--dim)]">押すと、全員がいま見えている場面でそのポーズを20秒ほどとるよ（表示だけ・記録には残らない）。</p>
         <div className="mt-2 flex flex-wrap gap-1.5">
           {([
@@ -4502,6 +4680,7 @@ function DebugPanel({
             ["faint", "💤 ぱたっ（気絶）"],
             ["sorry", "🙇 ごめんね"],
             ["frolic", "🎉 はしゃぐ"],
+            ["cry", "😭 大泣き"],
           ] as const).map(([pose, label]) => (
             <button
               key={pose}
@@ -4520,10 +4699,10 @@ function DebugPanel({
         </DebugSection>
 
         <DebugSection id="atlas" title="🎨 アトラス一覧">
-          <p className="mt-1 text-[12px] text-[var(--dim)]">みんなのドット絵ポーズ全31行の見本。★は新しいポーズ（釣り・料理・工事・水やり収穫・びっくり・ぱたっ・ごめんね・はしゃぐ）。睡眠ポーズは敷物を描かない形に統一したよ。</p>
+          <p className="mt-1 text-[12px] text-[var(--dim)]">みんなのドット絵ポーズ全32行の見本。★は新しいポーズ（釣り・料理・工事・水やり収穫・びっくり・ぱたっ・ごめんね・はしゃぐ・大泣き）。睡眠ポーズは敷物を描かない形に統一したよ。</p>
           <div className="mt-2 grid gap-2">
             <figure className="overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
-              <img src={atlasOverviewAll} alt="全住民のアトラス一覧（全31行・1コマ目）" className="w-full" loading="lazy" />
+              <img src={atlasOverviewAll} alt="全住民のアトラス一覧（全32行・1コマ目）" className="w-full" loading="lazy" />
               <figcaption className="px-3 py-2 text-[12px] font-bold text-[var(--dim)]">全員まとめ（各行1コマ目）</figcaption>
             </figure>
             {([
@@ -4535,7 +4714,7 @@ function DebugPanel({
             ] as const).map(([name, src]) => (
               <details key={name} className="overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
                 <summary className="cursor-pointer px-3 py-2.5 text-[13px] font-black">{name} の全行（全フレーム）</summary>
-                <img src={src} alt={`${name}のアトラス一覧（全31行・全フレーム）`} className="w-full" loading="lazy" />
+                <img src={src} alt={`${name}のアトラス一覧（全32行・全フレーム）`} className="w-full" loading="lazy" />
               </details>
             ))}
           </div>
@@ -4778,12 +4957,16 @@ function IndoorScene({
   bubblesVisible,
   photoSceneRef,
   giftPoses,
+  tantrumFx,
   variant = "house",
 }: {
   world: World;
   selected: string;
   onSelect: (id: string) => void;
   onTouch: (id: string, kind: TouchKind, nearId?: string, opts?: { thrownOut?: boolean }) => void;
+  // A sulk tantrum reported by the touch action (see the garden's
+  // prop): only the scene holding the resident plays it.
+  tantrumFx: { id: string; kind: "stomp" | "rampage"; key: number } | null;
   // A held resident was released beyond the room's edge and thrown
   // into the garden: the App switches the view to the garden so the
   // landing is on screen.
@@ -4842,6 +5025,9 @@ function IndoorScene({
   // Collapsed （気絶） residents lie where they fell: no strolling.
   const collapsedRef = useRef<string[]>([]);
   collapsedRef.current = world.collapsed.map((c) => c.id);
+  // Crying （大泣き） residents sit where they are: no strolling either.
+  const cryingRef = useRef<string[]>([]);
+  cryingRef.current = world.crying.map((c) => c.id);
 
   const sceneRef = useRef<HTMLElement | null>(null);
   const [size, setSize] = useState({ w: 0, h: 0, dpr: 1 });
@@ -4899,13 +5085,26 @@ function IndoorScene({
   const spotsRef = useRef(spots);
   spotsRef.current = spots;
   const movingRef = useRef<Record<string, boolean>>({});
+  // Sulk tantrums （大暴れ） indoors: while a rampage runs, the glide
+  // driver dashes its resident at several times the stroll pace and
+  // a timer keeps throwing fresh floor spots at them.
+  const rampageInRef = useRef<Record<string, number>>({});
+  const rampageInTimersRef = useRef<Record<string, ReturnType<typeof setInterval>>>({});
+  const rampageInStopRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  useEffect(
+    () => () => {
+      Object.values(rampageInTimersRef.current).forEach(clearInterval);
+      Object.values(rampageInStopRef.current).forEach(clearTimeout);
+    },
+    [],
+  );
   useEffect(() => {
     let alive = true;
     const timers: ReturnType<typeof setTimeout>[] = [];
     const schedule = (id: string, delay: number) => {
       const t = setTimeout(() => {
         if (!alive) return;
-        if (!indoorIdsRef.current.includes(id) || nappingRef.current.includes(id) || collapsedRef.current.includes(id)) {
+        if (!indoorIdsRef.current.includes(id) || nappingRef.current.includes(id) || collapsedRef.current.includes(id) || cryingRef.current.includes(id) || (rampageInRef.current[id] ?? 0) > Date.now()) {
           schedule(id, 8000);
           return;
         }
@@ -4965,6 +5164,22 @@ function IndoorScene({
         : [{ x: 52, y: 90 }, { x: 62, y: 93 }][napIdx % 2]) as { x: number; y: number };
       return;
     }
+    // Big crying: the friend comforting a crier in this room
+    // stands right beside the crier's own spot, not at the
+    // gathering spot or their wander spot.
+    const comfortsCry = world.crying.find((c) => c.comforterId === r.id);
+    if (comfortsCry) {
+      const crierRow = world.residents.find((x) => x.id === comfortsCry.id);
+      if (crierRow && crierRow.location === loc) {
+        const cs = (SPOTS_FOR[spots[comfortsCry.id] ?? ""] ?? SPOTS_FOR[inTent ? "lantern" : "living"]) as { x: number; y: number };
+        const cIdx = world.residents.indexOf(crierRow);
+        posMap[r.id] = {
+          x: Math.max(4, Math.min(96, cs.x + ((cIdx * 7) % 5) - 2 + 6.5)),
+          y: cs.y + ((cIdx * 3) % 4) + 1,
+        };
+        return;
+      }
+    }
     if (liveEvent && liveEvent.participants.includes(r.id)) {
       const spot = SPOTS_FOR[inTent ? "lantern" : "living"] as { x: number; y: number };
       // Same huddle as the garden: participant order centered on
@@ -4995,7 +5210,7 @@ function IndoorScene({
         id: r.id,
         x: p.x,
         y: p.y,
-        fixed: r.state === "asleep" || world.napping.includes(r.id) || world.collapsed.some((c) => c.id === r.id),
+        fixed: r.state === "asleep" || world.napping.includes(r.id) || world.collapsed.some((c) => c.id === r.id) || world.crying.some((c) => c.id === r.id),
         w: size.w > 0 ? (tagWidthPx(CHAR[r.id]?.name ?? r.id, suffixes) / size.w) * 100 : 16,
         row: 0,
       });
@@ -5034,6 +5249,7 @@ function IndoorScene({
         state: pixelStateFor(r, {
           sleeping: r.state === "asleep" || world.napping.includes(r.id),
           collapsed: world.collapsed.some((c) => c.id === r.id),
+          crying: world.crying.some((c) => c.id === r.id),
           moving: false,
           facing: 1,
           eventKind: liveEvent && liveEvent.participants.includes(r.id) ? liveEvent.kind : null,
@@ -5112,7 +5328,9 @@ function IndoorScene({
             fromX: cur.x, fromY: cur.y, toX: tgt.x, toY: tgt.y, start: now,
             dur: fallLand
               ? fallDurMs(dy)
-              : Math.max(900, Math.min(16000, (dist / Math.max(size.w, 1)) * 16000)),
+              : (rampageInRef.current[id] ?? 0) > Date.now()
+                ? Math.max(320, Math.min(5000, (dist / Math.max(size.w, 1)) * 16000 * 0.25))
+                : Math.max(900, Math.min(16000, (dist / Math.max(size.w, 1)) * 16000)),
             ...(fallLand ? { fall: { onLand: fallLand } } : {}),
           };
           animRef.current[id] = anim;
@@ -5262,6 +5480,63 @@ function IndoorScene({
     for (const p of giftPoses.list) flashFx(p.id, p.pose, false, giftPoses.dur ?? 3600);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [giftPoses]);
+
+  // Sulk tantrums from the App, same contract as the garden: a stomp
+  // flails angrily on the spot; a rampage dashes the resident from
+  // floor spot to floor spot at several times the stroll pace, dust
+  // puffing at their feet, until the fit burns out. A resident who
+  // is out in the garden right now is the garden's show.
+  const tantrumKeyRefI = useRef(0);
+  useEffect(() => {
+    if (!tantrumFx || tantrumFx.key === tantrumKeyRefI.current) return;
+    tantrumKeyRefI.current = tantrumFx.key;
+    const id = tantrumFx.id;
+    if (!indoorIdsRef.current.includes(id)) return;
+    if (tantrumFx.kind === "stomp") {
+      flashFx(id, "angry", false, 2400);
+      return;
+    }
+    // Rampage: the fury snaps them out of any dizziness first.
+    dizzyUntilRef.current[id] = 0;
+    rampageInRef.current[id] = Date.now() + 6000;
+    setFx((prev) => ({ ...prev, [id]: { pose: "angry", crashText: "💢" } }));
+    if (fxTimers.current[id]) clearTimeout(fxTimers.current[id]);
+    fxTimers.current[id] = setTimeout(() => {
+      setFx((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    }, 850);
+    const dash = () => {
+      if ((rampageInRef.current[id] ?? 0) <= Date.now()) return;
+      if (heldRef.current?.id === id || collapsedRef.current.includes(id) || nappingRef.current.includes(id)) return;
+      const options = SPOT_KEYS_FOR.filter((k) => k !== spotsRef.current[id]);
+      const key = options[Math.floor(Math.random() * options.length)];
+      if (key) setSpots((prev) => ({ ...prev, [id]: key }));
+    };
+    dash();
+    if (rampageInTimersRef.current[id]) clearInterval(rampageInTimersRef.current[id]);
+    rampageInTimersRef.current[id] = setInterval(() => {
+      dash();
+      setFx((prev) => ({ ...prev, [id]: { dust: true } }));
+      if (fxTimers.current[id]) clearTimeout(fxTimers.current[id]);
+      fxTimers.current[id] = setTimeout(() => {
+        setFx((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      }, 620);
+    }, 950);
+    if (rampageInStopRef.current[id]) clearTimeout(rampageInStopRef.current[id]);
+    rampageInStopRef.current[id] = setTimeout(() => {
+      if (rampageInTimersRef.current[id]) clearInterval(rampageInTimersRef.current[id]);
+      delete rampageInTimersRef.current[id];
+      delete rampageInRef.current[id];
+    }, 6100);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tantrumFx]);
 
   const scenePoint = (e: ReactPointerEvent) => {
     const rect = sceneRef.current?.getBoundingClientRect();
@@ -5568,12 +5843,13 @@ function IndoorScene({
         const nappingNow = world.napping.includes(r.id);
         const resting = sleeping || nappingNow;
         const downNow = world.collapsed.some((cc) => cc.id === r.id);
+        const cryingNow = world.crying.find((c) => c.id === r.id);
         const pos = posMap[r.id] ?? { x: 50, y: 80 };
         const fxS = fx[r.id];
         const isHeldNow = held?.id === r.id;
         const touchB = touchBubble?.id === r.id ? touchBubble : null;
-        const isBubble = !!touchB || bubble?.speaker === r.id;
-        const bubbleText = touchB ? touchB.text : bubble?.text;
+        const isBubble = !!touchB || !!cryingNow || bubble?.speaker === r.id;
+        const bubbleText = touchB ? touchB.text : cryingNow ? cryingNow.line : bubble?.text;
         const isMoving = !resting && !!moving[r.id];
         const dState = pixelStateFor(r, {
           sleeping: resting,
@@ -5585,6 +5861,7 @@ function IndoorScene({
           isSpeaker: isBubble,
           idx: world.residents.indexOf(r),
           collapsed: downNow,
+          crying: !!cryingNow,
           fxPose: isHeldNow && !resting ? "surprised" : fxS?.pose,
           groundSleep: inTent,
           reading: world.giftFx.reading.includes(r.id),
@@ -5658,6 +5935,9 @@ function IndoorScene({
             )}
             {bubblesVisible && sleeping && world.dreaming.includes(r.id) && (
               <span className="dream-bubble pointer-events-none absolute -top-4 left-0 z-30 text-[15px]" role="img" aria-label="夢を見ている">💭</span>
+            )}
+            {cryingNow && (
+              <span className="dream-bubble pointer-events-none absolute -top-4 left-0 z-30 text-[15px]" role="img" aria-label="大泣きしている">💧</span>
             )}
             {/* No floating 🤧 and no cold badge indoors either:
                 the name tag's 🤧 suffix is the one cold mark. */}
@@ -6239,6 +6519,10 @@ export function App() {
   // Direct touch (poke / lift / pet / …): the reaction line comes back
   // generated per gesture; the Garden shows it as a bubble on the speaker.
   const [touchLine, setTouchLine] = useState<{ speaker: string; text: string; key: number } | null>(null);
+  // The latest sulk tantrum （大暴れ） the touch action reported: the
+  // scene holding that resident plays the outburst — a stomp flails
+  // on the spot, a rampage tears around the place.
+  const [tantrumFx, setTantrumFx] = useState<{ id: string; kind: "stomp" | "rampage"; key: number } | null>(null);
   const touch = useMutation({
     mutationFn: async (v: { id: string; kind: TouchKind; nearId?: string; thrownOut?: boolean }) =>
       await api.touchCharacter({
@@ -6251,6 +6535,9 @@ export function App() {
     onSuccess: (res) => {
       if (!res.conversation && res.line) {
         setTouchLine({ speaker: res.speaker, text: res.line, key: Date.now() });
+      }
+      if (res.tantrum) {
+        setTantrumFx({ id: res.speaker, kind: res.tantrum, key: Date.now() });
       }
       invalidate();
     },
@@ -6656,11 +6943,11 @@ export function App() {
             </div>
 
             {view === "indoor" && data.build.unlocked.includes("house") ? (
-              <MemoIndoorScene key="house" world={data} selected={selected} onSelect={handleSelectResident} onTouch={handleTouch} onThrownOut={handleThrownOut} touchLine={touchLine} bubblesVisible={bubblesVisible} photoSceneRef={photoSceneRef} giftPoses={giftPoses} />
+              <MemoIndoorScene key="house" world={data} selected={selected} onSelect={handleSelectResident} onTouch={handleTouch} onThrownOut={handleThrownOut} touchLine={touchLine} bubblesVisible={bubblesVisible} photoSceneRef={photoSceneRef} giftPoses={giftPoses} tantrumFx={tantrumFx} />
             ) : view === "tent" && data.build.unlocked.includes("bonfire") ? (
-              <MemoIndoorScene key="tent" variant="tent" world={data} selected={selected} onSelect={handleSelectResident} onTouch={handleTouch} onThrownOut={handleThrownOut} touchLine={touchLine} bubblesVisible={bubblesVisible} photoSceneRef={photoSceneRef} giftPoses={giftPoses} />
+              <MemoIndoorScene key="tent" variant="tent" world={data} selected={selected} onSelect={handleSelectResident} onTouch={handleTouch} onThrownOut={handleThrownOut} touchLine={touchLine} bubblesVisible={bubblesVisible} photoSceneRef={photoSceneRef} giftPoses={giftPoses} tantrumFx={tantrumFx} />
             ) : (
-              <MemoGarden world={data} selected={selected} onSelect={handleSelectResident} onTouch={handleTouch} touchLine={touchLine} onTendFarm={handleTendFarm} farmLine={farmLine} onPickLostItem={handlePickLostItem} lostLine={lostLine} onTowerForm={handleTowerForm} onTowerCollapse={handleTowerCollapse} onBuildCheer={handleBuildCheer} onEnterTent={handleEnterTent} bubblesVisible={bubblesVisible} hiddenIds={gardenHiddenIds} photoSceneRef={photoSceneRef} giftPoses={giftPoses} />
+              <MemoGarden world={data} selected={selected} onSelect={handleSelectResident} onTouch={handleTouch} touchLine={touchLine} onTendFarm={handleTendFarm} farmLine={farmLine} onPickLostItem={handlePickLostItem} lostLine={lostLine} onTowerForm={handleTowerForm} onTowerCollapse={handleTowerCollapse} onBuildCheer={handleBuildCheer} onEnterTent={handleEnterTent} bubblesVisible={bubblesVisible} hiddenIds={gardenHiddenIds} photoSceneRef={photoSceneRef} giftPoses={giftPoses} tantrumFx={tantrumFx} />
             )}
             {photoMsg && (
               <p role="status" className="mt-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[12px] font-bold shadow-sm">
@@ -7651,6 +7938,10 @@ export function App() {
                 onToggleFf={() => setVirtual((v) => (v ? null : new Date()))}
                 onTowerCollapse={handleTowerCollapse}
                 onPosePreview={(pose) => setGiftPoses({ list: data.residents.map((r) => ({ id: r.id, pose })), key: Date.now(), dur: 20000 })}
+                onTantrum={(res) => {
+                  if (res.line) setTouchLine({ speaker: res.speaker, text: res.line, key: Date.now() });
+                  setTantrumFx({ id: res.speaker, kind: res.tantrum, key: Date.now() });
+                }}
               />
             )}
 

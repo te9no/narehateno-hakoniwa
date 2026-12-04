@@ -2,7 +2,7 @@
 // Atlases are derived programmatically from each character's canon chibi
 // reference (downscaled to a 48x64 logical cell, palette-quantized), so the
 // designs cannot drift between frames or characters. One shared grid:
-// 20 cols x 17 rows; row order and frame counts match the atlas files
+// 20 cols x 32 rows; row order and frame counts match the atlas files
 // (<id>-pixel.webp). Display uses image-rendering: pixelated.
 
 export type PixelStateDef = { row: number; frames: number; frameMs: number };
@@ -14,7 +14,7 @@ export type PixelAtlasDef = {
 
 const SHARED: PixelAtlasDef = {
   cols: 20,
-  rows: 31,
+  rows: 32,
   states: {
     idle: { row: 0, frames: 12, frameMs: 180 },
     runR: { row: 1, frames: 16, frameMs: 110 },
@@ -71,6 +71,11 @@ const SHARED: PixelAtlasDef = {
     faint: { row: 28, frames: 12, frameMs: 260 },
     sorry: { row: 29, frames: 12, frameMs: 200 },
     frolic: { row: 30, frames: 12, frameMs: 130 },
+    // Row 31: cry （大泣き) — sitting down and sobbing, tears
+    // streaming. Shown while a big-crying span is live (mood at
+    // rock bottom), until a friend — or せんせい — comforts them
+    // or the fit is cried out.
+    cry: { row: 31, frames: 12, frameMs: 180 },
   },
 };
 

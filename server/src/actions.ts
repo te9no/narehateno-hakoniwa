@@ -164,6 +164,10 @@ const worldResponse = z.object({
   // Residents currently collapsed （気絶）: asleep where they fell
   // (carriedBy ""), or at the bed spot a friend carried them to.
   collapsed: z.array(z.object({ id: z.string(), carriedBy: z.string(), spot: z.string() })),
+  // Residents in a big-crying fit right now (live span): who is
+  // crying, which same-place friend is comforting them ("" = alone),
+  // and the wail their bubble shows.
+  crying: z.array(z.object({ id: z.string(), comforterId: z.string(), line: z.string() })),
   puddle: z.boolean(), // rain puddles are still on the ground
   // Dreams: who is dreaming right now (asleep tonight), and the most
   // recent night's dreams (for the detail panel's dream card).
@@ -1783,10 +1787,11 @@ interface MiscState {
   // resident's recovery past COLLAPSE_WAKE_ENERGY (the decay
   // apportionment bills it as sleep up to that tick) — which arms
   // the post-wake grace window. collapseZeroSince is the sustained-zero
-  // countdown per resident; collapseDay is the once-a-day stamp.
+  // countdown per resident. There is deliberately no once-a-day stamp:
+  // せんせい asked for it to go (2026-12-04) — the post-wake grace and
+  // the garden-wide spacing gate are the anti-loop guards.
   collapses: CollapseSpan[];
   collapseZeroSince: Record<string, number>; // id -> epoch ms energy first hit 0 while awake
-  collapseDay: Record<string, string>; // id -> localDate of the last collapse
   collapseGraceUntil: Record<string, number>; // id -> epoch ms: no new collapse before this
   collapseLastAt: number; // epoch ms of the most recent fall, garden-wide (spacing guard)
   // Puddles after the rain: visible until puddleUntil (epoch ms); the
@@ -1856,8 +1861,19 @@ interface MiscState {
   // and when the last one landed. The grievance escalates by tier in
   // touchCharacter (bigger mood cost, crosser lines, and a ぷんぷん
   // status at the top tier); kind touches talk the count back down
-  // one level at a time, and the window lapsing resets it.
+  // one level at a time, and the window lapsing resets it. A rough
+  // touch reaching tier 2+ also sets off a sulk tantrum there; a
+  // rampage vents the count one level on the spot (see the tantrum
+  // block), a stomp leaves it standing.
   roughStreak: Record<string, { count: number; lastMs: number }>;
+  // Big crying （大泣き）: live spans of a resident whose mood hit
+  // rock bottom and who broke down sobbing where they stood (see
+  // CrySpan), plus the per-resident cooldown after a fit ends —
+  // 30 minutes in which the tears do not start again, however low
+  // the mood sinks. There is deliberately NO daily cap (せんせい
+  // asked for it that way: some days are just like that).
+  crySpans: CrySpan[];
+  cryCooldownUntil: Record<string, number>; // id -> epoch ms
   owlDebuffDay: string; // localDate the post-night-owl 眠気 was applied
   // Item box （持ち物箱）: the shared stock of things residents found
   // and brought back. Gifts are drawn from here (and the pantry);
@@ -1901,6 +1917,19 @@ interface MiscState {
 // apportionment. A same-place friend with energy to spare may carry
 // them to a bed spot (carriedBy / carriedSpot) — an act of 助け合い
 // recorded in the diary under its own kind, never as a night sleep.
+// One big-crying fit （大泣き）: the resident sits down where they
+// are and sobs (the cry atlas row) until the span runs out — sooner
+// when a friend is with them, longer alone. comforterId is the
+// same-place friend who came to comfort them ("" = nobody was
+// there); line is the wail the scene bubble shows.
+interface CrySpan {
+  id: string;
+  fromMs: number;
+  untilMs: number;
+  comforterId: string; // resident id | "" (cries alone)
+  line: string;
+}
+
 interface CollapseSpan {
   id: string;
   fromMs: number;
@@ -2093,14 +2122,6 @@ function parseMisc(text: string | null | undefined): MiscState {
             ),
           )
         : {},
-    collapseDay:
-      raw.collapseDay && typeof raw.collapseDay === "object"
-        ? Object.fromEntries(
-            Object.entries(raw.collapseDay).filter(
-              ([k, v]) => (RESIDENT_IDS as readonly string[]).includes(k) && typeof v === "string",
-            ),
-          )
-        : {},
     collapseGraceUntil:
       raw.collapseGraceUntil && typeof raw.collapseGraceUntil === "object"
         ? Object.fromEntries(
@@ -2285,6 +2306,36 @@ function parseMisc(text: string | null | undefined): MiscState {
                   (e[1] as { lastMs: number }).lastMs > 0,
               )
               .map(([id, v]) => [id, { count: Math.floor(v.count), lastMs: v.lastMs }]),
+          )
+        : {},
+    crySpans: Array.isArray(raw.crySpans)
+      ? raw.crySpans
+          .filter(
+            (s): s is CrySpan =>
+              !!s &&
+              typeof s === "object" &&
+              typeof (s as CrySpan).id === "string" &&
+              (RESIDENT_IDS as readonly string[]).includes((s as CrySpan).id) &&
+              typeof (s as CrySpan).fromMs === "number" &&
+              typeof (s as CrySpan).untilMs === "number" &&
+              (s as CrySpan).untilMs > (s as CrySpan).fromMs,
+          )
+          .map((s) => ({
+            id: s.id,
+            fromMs: s.fromMs,
+            untilMs: s.untilMs,
+            comforterId: typeof s.comforterId === "string" ? s.comforterId : "",
+            line: typeof s.line === "string" ? s.line : "",
+          }))
+          .slice(-10)
+      : [],
+    cryCooldownUntil:
+      raw.cryCooldownUntil && typeof raw.cryCooldownUntil === "object"
+        ? Object.fromEntries(
+            Object.entries(raw.cryCooldownUntil as Record<string, unknown>).filter(
+              (e): e is [string, number] =>
+                (RESIDENT_IDS as readonly string[]).includes(e[0]) && typeof e[1] === "number" && e[1] > 0,
+            ),
           )
         : {},
     owlDebuffDay: typeof raw.owlDebuffDay === "string" ? raw.owlDebuffDay : "",
@@ -2897,8 +2948,8 @@ const CURE_FALLBACKS: Record<ResidentId, string> = {
 // grace (never the instant it hits 0), the resident falls asleep
 // where they stand for about an hour (billed as sleep, so the rest
 // itself is the recovery), a same-place friend may carry them to a
-// bed, and waking arms a long grace window plus a once-a-day stamp
-// so the garden never turns into a fainting loop.
+// bed, and waking arms a long grace window so the garden never
+// turns into a fainting loop.
 // There is deliberately NO cap on how many residents may be down at
 // once: a "max 2 down" rule starved whoever hit zero third — with
 // two friends already asleep for an hour, a third resident (rakasha,
@@ -2906,8 +2957,10 @@ const CURE_FALLBACKS: Record<ResidentId, string> = {
 // short of fainting while the garden was open, and by the time a
 // slot freed she had usually slept the night off and reset. A whole
 // garden napping at once is not a deadlock — spans expire on their
-// own and bill as sleep — and the once-a-day stamp plus the post-
-// wake grace are the anti-loop guards that actually matter.
+// own and bill as sleep — and the post-wake grace is the anti-loop
+// guard that actually matters (there used to be a once-a-day stamp
+// too; せんせい had it removed on 2026-12-04, same as the big-cry
+// design: no daily cap, only the recovery-side guards).
 const COLLAPSE_SUSTAIN_MS = 20 * 60_000; // energy pinned at 0 this long → fall
 const COLLAPSE_SPAN_MS = 60 * 60_000; // asleep where they fell (sleep-rate recovery ≈ +16)
 const COLLAPSE_GRACE_MS = 2 * 3_600_000; // after waking, no re-collapse for this long
@@ -2918,8 +2971,8 @@ const COLLAPSE_GRACE_MS = 2 * 3_600_000; // after waking, no re-collapse for thi
 // One fall per COLLAPSE_GAP_MS, garden-wide: a resident whose
 // countdown has matured simply stays down-but-standing (energy still
 // pinned at 0, countdown kept) until the gap since the last fall has
-// passed, then falls on a later tick. The once-a-day stamp and the
-// post-wake grace still apply per resident on top of this.
+// passed, then falls on a later tick. The post-wake grace still
+// applies per resident on top of this.
 const COLLAPSE_GAP_MS = 10 * 60_000;
 // A span also ends early once the resident has plainly recovered:
 // energy at or above this at a tick closes the span on the spot.
@@ -4848,6 +4901,76 @@ const GRUMPY_FALLBACKS: Record<ResidentId, string> = {
   nox: "…何度も、か。均衡は、とうに崩れた。…しばらく、静かにさせて。",
 };
 
+// ------------------------------------------------- sulk tantrum （大暴れ）
+// A rough touch that lands on a streak already piling up does not
+// just sting — at the tier it reaches, the resident blows off steam.
+// Tier 2 flails and stamps on the spot （ジタバタ); tier 3 （ぷんぷん)
+// tears around the garden at full tilt. A rampage vents the streak
+// one level (the same step a kind touch talks down, grumpy badge
+// included): the fury burns itself out and they settle. A stomp
+// does NOT vent — it is the warning flail, and the sulk stays at
+// tier 2 so the next rough touch is what tips them over (venting
+// at tier 2 as well would cancel every increment out, and tier 3
+// could never be reached at all). The outburst costs a little
+// extra energy on top of the rough landing's own, is remembered,
+// and always files its own diary entry. The client plays the
+// outburst from the touch response's tantrum field; the server
+// owns the state, as everywhere else.
+const TANTRUM_ENERGY: Record<"stomp" | "rampage", number> = { stomp: 1, rampage: 2 };
+
+// Fallback lines for the on-the-spot flail (the tier 2 tantrum).
+const STOMP_FALLBACKS: Record<ResidentId, string> = {
+  mekabu: "やだやだやだー！ぼく、ジタバタしちゃうからね！もう知らない！",
+  mozuku: "やーだー！もづく、ジタバタしちゃうもん！もう知らない！",
+  rakasha: "も、もう…！わたし、ジタバタしてしまいます…！やめてください…！",
+  mitora: "やだー！みとらジタバタするー！もう、ほんとにやだー！",
+  nox: "…やめろ、と言っている。…この均衡の乱し方は、許容を超えた…！",
+};
+
+// Fallback lines for the full rampage (the tier 3 tantrum).
+const TANTRUM_FALLBACKS: Record<ResidentId, string> = {
+  mekabu: "うわーーん！もう知らない！ぼく走っちゃうからねーー！",
+  mozuku: "もう知らないーー！もづく大暴れしちゃうんだからーー！",
+  rakasha: "も、もう限界です…！わたし、走ってしまいます…！わーん！",
+  mitora: "知らない知らないー！みとら、庭じゅう走っちゃうもんねー！",
+  nox: "…もう、知らない。均衡など、捨てた。走る…走ってやる…！",
+};
+
+// ------------------------------------------------- big crying （大泣き）
+// When a resident's mood sinks to the threshold while they are
+// awake and free, they sit down where they stand and sob (the cry
+// atlas row) until the fit is cried out. A friend in the same place
+// comes to comfort them — the pair grow closer (+3 affinity), both
+// remember it, and the crier recovers to around the comforted mood
+// level; alone, the fit runs longer and the recovery is smaller.
+// せんせい's own pet / hug also ends a fit (see touchCharacter).
+// There is NO daily cap — only a 30-minute cooldown after a fit
+// ends, during which the mood and energy still fall as usual.
+const CRY_MOOD_THRESHOLD = 15;
+const CRY_COMFORTED_MS = 120_000; // ~2 min with a friend beside them
+const CRY_SOLO_MS = 210_000; // ~3.5 min alone — a little longer
+const CRY_COOLDOWN_MS = 30 * 60_000;
+const CRY_COMFORTED_MOOD = 32; // recovered to around here when comforted
+const CRY_SOLO_MOOD = 24; // …and only around here when alone
+
+// Fallback wails (generation failure): each resident's own big cry.
+const CRY_FALLBACKS: Record<ResidentId, string> = {
+  mekabu: "うわーーん！もうやだー！ぼく、こんなのやだーー！",
+  mozuku: "うわぁーーん！ひどいよぉ…もづく、もうやだぁ…！",
+  rakasha: "うぅ…うわぁん…！ご、ごめんなさい、涙が止まらなくて…",
+  mitora: "うわーーん！やだやだー！みとら、もうやだー！",
+  nox: "…うぅ…あ、あぁ…止まらない…こんなの、均衡じゃない…",
+};
+
+// Fallback lines for the friend doing the comforting.
+const CRY_COMFORT_FALLBACKS: Record<ResidentId, string> = {
+  mekabu: "だ、大丈夫！？ぼくがいるよ、ここにいるからね！",
+  mozuku: "よしよし、よしよし〜。もづくがそばにいるよ、大丈夫だよ〜",
+  rakasha: "大丈夫ですよ…そばにいますからね。ゆっくり泣いていいんですよ",
+  mitora: "わ、泣いてる！？だいじょうぶ？みとらがついてるよ！",
+  nox: "…そばにいる。泣き止むまで、ここにいるよ",
+};
+
 // ------------------------------------------------- letters / lost items /
 // seasonal events / creatures / exchange diary / promises (batch 2)
 // All of this state lives in world_state.misc_state (see MiscState);
@@ -5055,6 +5178,7 @@ interface TickResult {
   outings: string[]; // residents currently out on an activity that fired (live span)
   thrownOut: string[]; // residents せんせい carried out of the tent / house into the garden (live span)
   collapsed: { id: string; carriedBy: string; spot: string }[]; // residents down with exhaustion (live span)
+  crying: { id: string; comforterId: string; line: string }[]; // residents mid big-cry (live span), who comforts them, and the wail
   newEvents: LogEntryOut[];
   hour: number;
   sleepSpots: Record<string, SleepSpot>;
@@ -5368,7 +5492,7 @@ async function recordVisitorInference(db: Db, key: string, calls: number): Promi
 // snapshot and each fired the same once-a-day events. Collapses were
 // the visible case: the same resident's 「倒れた○○を運んでくれた」
 // landed two to six times within seconds, once per racing tick,
-// because the span + once-a-day stamp that should have guarded the
+// because the span + spacing stamp that should have guarded the
 // later ticks only reached the database when the first tick finished.
 // Serializing ticks makes every guard in the tick observe the
 // previous tick's committed state.
@@ -6709,12 +6833,12 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
   // 助け合い that raises the pair's affinity and is written to the
   // diary as kind "collapse", distinct from the night's sleep roll.
   // With nobody able to help, they simply sleep where they fell.
-  // Guards: at most one collapse per resident per day, a grace
-  // window after waking, and a garden-wide spacing gate between
-  // falls (COLLAPSE_GAP_MS), so an exhausted garden never loops and
-  // fainting messages never stack up in the same minute. There
-  // is no simultaneous-down cap (see the constants block): it
-  // starved late fallers whose countdown had fully matured.
+  // Guards: a grace window after waking and a garden-wide spacing
+  // gate between falls (COLLAPSE_GAP_MS), so an exhausted garden
+  // never loops and fainting messages never stack up in the same
+  // minute. There is no per-day cap (せんせい removed it 2026-12-04)
+  // and no simultaneous-down cap (see the constants block): the
+  // latter starved late fallers whose countdown had fully matured.
   {
     const nowMs = now.getTime();
     // Close spans that ran out since the last tick — and spans
@@ -6757,7 +6881,6 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         continue;
       }
       if (nowMs - since < COLLAPSE_SUSTAIN_MS) continue;
-      if (misc.collapseDay[r.id] === opts.localDate) continue;
       if (nowMs < (misc.collapseGraceUntil[r.id] ?? 0)) continue;
       // Garden-wide spacing: another resident fell only moments ago —
       // this fall waits for a later tick (the matured countdown is
@@ -6782,13 +6905,12 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         carriedBy: rescuer ? rescuer.id : "",
         carriedSpot: rescuer ? dest : "",
       });
-      misc.collapseDay[r.id] = opts.localDate;
       misc.collapseLastAt = nowMs;
       delete misc.collapseZeroSince[r.id];
       miscDirty = true;
       if (!collapsedNow.includes(r.id)) collapsedNow.push(r.id);
       // Claim the fall in the database NOW, before the slow dialogue
-      // generation below: the span + once-a-day stamp + spacing stamp
+      // generation below: the span + spacing stamp
       // are what stop any other tick (or process) from firing the
       // same collapse again, and they must be visible before this
       // tick's end-of-tick write, not only after it. From here on the
@@ -6955,8 +7077,151 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
   let jobCrew: string[] = [];
   let didEvent = false;
   let reconciled = false;
+  // --- big crying （大泣き）: close fits that ran out since the
+  // last tick (the recovery lands now — comforted residents come
+  // back to around CRY_COMFORTED_MOOD, solo criers only to around
+  // CRY_SOLO_MOOD — and the 30-minute cooldown starts from the
+  // moment the tears stopped), then start new ones: any awake,
+  // free resident whose mood is at rock bottom sits down where
+  // they stand and sobs. A same-place awake friend comes to
+  // comfort them (the closest one — highest affinity), both keep
+  // an episodic memory of it, and the moment joins the diary as
+  // 「○○、大泣き」. No daily cap: only the cooldown gates a
+  // repeat. While a span is live the crier is out of the awake
+  // pool below — no events, no work parties.
+  {
+    const nowMs = now.getTime();
+    const stillCrying: CrySpan[] = [];
+    for (const span of misc.crySpans) {
+      if (span.untilMs > nowMs) {
+        stillCrying.push(span);
+        continue;
+      }
+      const r = residentOf(span.id);
+      const goal =
+        (span.comforterId ? CRY_COMFORTED_MOOD : CRY_SOLO_MOOD) + Math.floor(Math.random() * 5) - 2;
+      if (r.mood < goal) {
+        r.mood = clamp(goal);
+        await saveResident(db, r);
+      }
+      misc.cryCooldownUntil[span.id] = span.untilMs + CRY_COOLDOWN_MS;
+      miscDirty = true;
+    }
+    if (stillCrying.length !== misc.crySpans.length) misc.crySpans = stillCrying;
+    // Cooldowns long past are dropped so the stored map stays tiny.
+    for (const [id, until] of Object.entries(misc.cryCooldownUntil)) {
+      if (until < nowMs - 24 * 3_600_000) {
+        delete misc.cryCooldownUntil[id];
+        miscDirty = true;
+      }
+    }
+    const cryingIds = new Set(misc.crySpans.map((s) => s.id));
+    // Only the work crew is exempt from a fit: an outing is just an
+    // outdoor activity in the garden, so a resident whose mood hits
+    // rock bottom mid-outing sits down and sobs right where they are
+    // （おでかけ中でも泣ける — せんせい's call, 2026-12-04). The crew
+    // is away at the work site with a job to finish, so they hold it
+    // together until they are back.
+    const busyIds = new Set<string>([...(misc.workJob?.crew ?? [])]);
+    const freeAwake = (r: ResidentRow) =>
+      !isAsleep(r.id) && !nappingNow.includes(r.id) && !readingNow.includes(r.id);
+    const candidates = residents.filter(
+      (r) =>
+        r.mood <= CRY_MOOD_THRESHOLD &&
+        freeAwake(r) &&
+        !cryingIds.has(r.id) &&
+        !busyIds.has(r.id) &&
+        nowMs >= (misc.cryCooldownUntil[r.id] ?? 0),
+    );
+    for (const crier of candidates) {
+      const loc = awakeLocOf(crier.id);
+      const friends = residents.filter(
+        (o) =>
+          o.id !== crier.id &&
+          freeAwake(o) &&
+          !cryingIds.has(o.id) &&
+          awakeLocOf(o.id) === loc,
+      );
+      let comforter: ResidentRow | undefined;
+      if (friends.length > 0) {
+        const affRows = await db.select().from(schema.affinities);
+        const affOf = (o: ResidentRow) =>
+          affRows.find((a) => (a.a === crier.id && a.b === o.id) || (a.a === o.id && a.b === crier.id))
+            ?.value ?? 0;
+        comforter = [...friends].sort((x, y) => affOf(y) - affOf(x))[0];
+      }
+      const cName = NAMES[crier.id as ResidentId];
+      const out = await genEventDialogue(ctx, {
+        participants: comforter ? [crier, comforter] : [crier],
+        situation: comforter
+          ? `${cName}は機嫌が限界まで落ちて、その場に座り込んで大泣きし始めた。同じ場所にいた${NAMES[comforter.id as ResidentId]}が駆け寄って、頭をなでたり、そばに座って寄り添ったりしてなぐさめる場面。${cName}の大泣きの泣き声を1行、なぐさめる側の優しい一言を1行。`
+          : `${cName}は機嫌が限界まで落ちて、その場に座り込んで一人で大泣きし始めた。近くには誰もいない。泣き声を1行だけ。`,
+        phase,
+        weather,
+        fallback: {
+          narration: comforter
+            ? `${cName}がその場に座り込んで大泣きし始めた。${NAMES[comforter.id as ResidentId]}がそばに駆け寄って、なぐさめている。`
+            : `${cName}がその場に座り込んで、一人で大泣きし始めた。`,
+          lines: comforter
+            ? [
+                { speaker: crier.id, text: CRY_FALLBACKS[crier.id as ResidentId] },
+                { speaker: comforter.id, text: CRY_COMFORT_FALLBACKS[comforter.id as ResidentId] },
+              ]
+            : [{ speaker: crier.id, text: CRY_FALLBACKS[crier.id as ResidentId] }],
+        },
+      });
+      const cryLine =
+        out.lines.find((l) => l.speaker === crier.id)?.text ?? CRY_FALLBACKS[crier.id as ResidentId];
+      misc.crySpans.push({
+        id: crier.id,
+        fromMs: nowMs,
+        untilMs: nowMs + (comforter ? CRY_COMFORTED_MS : CRY_SOLO_MS),
+        comforterId: comforter?.id ?? "",
+        line: cryLine,
+      });
+      cryingIds.add(crier.id);
+      miscDirty = true;
+      if (comforter) {
+        await bumpAffinity(db, crier.id, comforter.id, 3);
+        await remember(db, crier.id, {
+          actor: comforter.id,
+          text: `泣いていたら${NAMES[comforter.id as ResidentId]}がなぐさめてくれた`,
+          feeling: "ありがたい",
+          strength: 2,
+        });
+        await remember(db, comforter.id, {
+          actor: crier.id,
+          text: `${cName}が泣いていたのでなぐさめた`,
+          feeling: "ありがたい",
+          strength: 2,
+        });
+      } else {
+        await remember(db, crier.id, {
+          actor: "",
+          text: "一人で大泣きしてしまった",
+          feeling: "かなしい",
+          strength: 2,
+        });
+      }
+      newEvents.push(
+        await addLog(
+          db,
+          "cry",
+          `${cName}、大泣き`,
+          out.narration,
+          out.lines,
+          comforter ? [crier.id, comforter.id] : [crier.id],
+        ),
+      );
+    }
+  }
+  const cryingNow: string[] = misc.crySpans
+    .filter((s) => s.fromMs <= now.getTime() && now.getTime() < s.untilMs)
+    .map((s) => s.id);
+
   const awake = residents.filter(
-    (r) => !isAsleep(r.id) && !nappingNow.includes(r.id) && !readingNow.includes(r.id),
+    (r) =>
+      !isAsleep(r.id) && !nappingNow.includes(r.id) && !readingNow.includes(r.id) && !cryingNow.includes(r.id),
   );
 
   // Awake residents grouped by where they actually are. Every
@@ -10282,6 +10547,9 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     collapsed: misc.collapses
       .filter((c) => c.fromMs <= now.getTime() && now.getTime() < c.untilMs)
       .map((c) => ({ id: c.id, carriedBy: c.carriedBy, spot: c.carriedBy ? c.carriedSpot : c.spot })),
+    crying: misc.crySpans
+      .filter((s) => s.fromMs <= now.getTime() && now.getTime() < s.untilMs)
+      .map((s) => ({ id: s.id, comforterId: s.comforterId, line: s.line })),
     newEvents,
     hour: opts.localHour,
     sleepSpots,
@@ -10557,6 +10825,7 @@ async function buildWorld(db: Db, tick: TickResult, localDate: string, ctx?: Ctx
     visitor: tick.visitor,
     napping: tick.napping,
     collapsed: tick.collapsed,
+    crying: tick.crying,
     puddle: tick.puddle,
     dreaming: tick.dreaming,
     dreams: tick.dreams,
@@ -12902,7 +13171,7 @@ export const Actions = {
   }),
 
   touchCharacter: defineAction({
-    description: "The user touches a resident directly (poke / lift / pet / tickle / hug / jump / swung dizzy / dropped in the pond): returns one generated in-character reaction line, applies a small mood effect, and throttled-logs the interaction to the diary. Rough handling （高い所からの落下・振り回し・水落下） piles up inside a rolling 2-hour window: each repeat raises the streak tier (max 3), the mood cost multiplies by the tier, the reaction line is told the resident is getting fed up, and at tier 3 they go properly ぷんぷん (a timed grumpy status badge, a sulking memory, a crosser diary title) until kind touches (pet / hug / dizzy-comfort / gentle set-down) talk the streak back down a level at a time or the window lapses. Placing a carried resident next to another can also start a pair conversation. A normally sleeping resident can also be swung dizzy: they are carried around still asleep, then woken for real on landing (nap cleared / startled span / morning wake pulled forward — the same machinery as a direct wake call) and the dizzy plays out exactly like an awake one, always filed to the diary. With thrownOut, the landing is in the garden outside the tent / house: the resident's place really moves outdoors (a thrown-out span for the awake / owls / nappers; tonight's sleepSpots rewritten to outdoor for night and morning sleepers, so no indoor bed keeps claiming them), with the landing kind (landGentle / landHard / dizzy) deciding the reaction as usual. A splash landing (kind splash, or splashWake for a sleeper) is a pond / river dunking in the garden: the resident climbs out soaked, and in cold conditions (rain, snow, winter) gains the chilly status through the existing cold path (chilly grant + the morning cold roll's caught list); a sleeper splashed wakes with the cold shock under its own record, not the dizziness. A collapsed (unconscious) resident is never swung, thrown or woken this way — their touches stay sleepy murmurs.",
+    description: "The user touches a resident directly (poke / lift / pet / tickle / hug / jump / swung dizzy / dropped in the pond): returns one generated in-character reaction line, applies a small mood effect, and throttled-logs the interaction to the diary. Rough handling （高い所からの落下・振り回し・水落下） piles up inside a rolling 2-hour window: each repeat raises the streak tier (max 3), the mood cost multiplies by the tier, the reaction line is told the resident is getting fed up, and at tier 3 they go properly ぷんぷん (a timed grumpy status badge, a sulking memory, a crosser diary title) until kind touches (pet / hug / dizzy-comfort / gentle set-down) talk the streak back down a level at a time or the window lapses. Placing a carried resident next to another can also start a pair conversation. A normally sleeping resident can also be swung dizzy: they are carried around still asleep, then woken for real on landing (nap cleared / startled span / morning wake pulled forward — the same machinery as a direct wake call) and the dizzy plays out exactly like an awake one, always filed to the diary. With thrownOut, the landing is in the garden outside the tent / house: the resident's place really moves outdoors (a thrown-out span for the awake / owls / nappers; tonight's sleepSpots rewritten to outdoor for night and morning sleepers, so no indoor bed keeps claiming them), with the landing kind (landGentle / landHard / dizzy) deciding the reaction as usual. A splash landing (kind splash, or splashWake for a sleeper) is a pond / river dunking in the garden: the resident climbs out soaked, and in cold conditions (rain, snow, winter) gains the chilly status through the existing cold path (chilly grant + the morning cold roll's caught list); a sleeper splashed wakes with the cold shock under its own record, not the dizziness. A collapsed (unconscious) resident is never swung, thrown or woken this way — their touches stay sleepy murmurs. Rough landings also tire the body: a hard drop costs 2 energy and a dunking 3, plus (streak tier − 1) while a rough streak is live. A pet or hug landing on a resident who is mid big-cry ends the fit as せんせい's comfort (mood recovered to the comforted level, remembered, cooldown started). A rough touch that lands on a live sulk streak sets off a tantrum at the tier it reaches — tier 2 flails and stamps on the spot (tantrum \"stomp\"), tier 3 （ぷんぷん) tears around in a rage (\"rampage\") — returned in the response so the client can play the outburst; a rampage blows off steam and vents the streak one level (lifting the grumpy status), while a stomp is the warning flail and leaves the sulk standing so the next rough touch tips them over; either costs a little extra energy (stomp 1 / rampage 2), is remembered as sulking, and always files its own diary entry (「○○、いじけて大暴れ」 / 「○○、ジタバタ大暴れ」).",
     request: z.object({
       characterId: z.enum(RESIDENT_IDS),
       kind: z.enum(TOUCH_KINDS),
@@ -12916,8 +13185,9 @@ export const Actions = {
       line: z.string(),
       speaker: z.string(),
       conversation: z.boolean(),
+      tantrum: z.enum(["stomp", "rampage"]).nullable(),
     }),
-    async handler(ctx, args): Promise<{ ok: true; line: string; speaker: string; conversation: boolean }> {
+    async handler(ctx, args): Promise<{ ok: true; line: string; speaker: string; conversation: boolean; tantrum: "stomp" | "rampage" | null }> {
       requireOwner(ctx);
       ctx = withHandlerInferenceTimeout(ctx);
       const db = ctx.db<typeof schema>();
@@ -13091,7 +13361,7 @@ export const Actions = {
             });
             const first = out.lines[0];
             ctx.invalidateQueries();
-            return { ok: true as const, line: first?.text ?? "", speaker: first?.speaker ?? args.characterId, conversation: true };
+            return { ok: true as const, line: first?.text ?? "", speaker: first?.speaker ?? args.characterId, conversation: true, tantrum: null };
           }
         }
       }
@@ -13108,6 +13378,7 @@ export const Actions = {
       // swung / splashed awake arrive with sleeping already false.
       let roughTier = 0;
       let sulkStarted = false;
+      let tantrum: "stomp" | "rampage" | null = null;
       if (!sleeping) {
         const [streakRow] = await db.select().from(schema.worldState).limit(1);
         if (streakRow) {
@@ -13125,6 +13396,26 @@ export const Actions = {
             if (roughTier >= 3) {
               grantStatusFx(misc, args.characterId, "grumpy", 2, "何度も乱暴に扱われた");
             }
+            // --- sulk tantrum （大暴れ）: a rough touch landing on
+            // an already-piling streak (the tier it reaches is 2+)
+            // sets off an outburst — a flail on the spot at tier 2,
+            // a full rampage at tier 3. Blowing off steam at full
+            // ぷんぷん vents the streak one level right here, the
+            // same step a kind touch talks down (grumpy badge
+            // included); the tier 2 stomp is only the warning and
+            // leaves the sulk standing, so the next rough touch is
+            // what tips them over. The sting itself still lands at
+            // the full tier either way: the mood cost below
+            // multiplies by roughTier as before.
+            if (roughTier >= 2) {
+              tantrum = roughTier >= 3 ? "rampage" : "stomp";
+              if (tantrum === "rampage") {
+                count -= 1;
+                if (count <= 0) delete misc.roughStreak[args.characterId];
+                else misc.roughStreak[args.characterId] = { count, lastMs: nowMs };
+                if (count < 3) removeStatusFx(misc, args.characterId, "grumpy");
+              }
+            }
             dirty = true;
           } else if (COMFORT_TOUCH_KINDS.includes(effectiveKind) && count > 0) {
             count -= 1;
@@ -13141,22 +13432,59 @@ export const Actions = {
           }
         }
       }
+      // --- せんせい's own comfort ends a crying fit: a pet or a
+      // hug landing on a resident who is mid-sob counts as being
+      // comforted — the span closes right here (the mood recovery
+      // is applied with the touch's own mood effect below), and
+      // the usual 30-minute cooldown starts from now.
+      let senseiComforted = false;
+      if (!sleeping && (effectiveKind === "pet" || effectiveKind === "hug")) {
+        const [cryRow] = await db.select().from(schema.worldState).limit(1);
+        if (cryRow) {
+          const misc = parseMisc(cryRow.miscState);
+          const nowMs = Date.now();
+          const span = misc.crySpans.find(
+            (s) => s.id === args.characterId && s.fromMs <= nowMs && nowMs < s.untilMs,
+          );
+          if (span) {
+            misc.crySpans = misc.crySpans.filter((s) => s !== span);
+            misc.cryCooldownUntil[args.characterId] = nowMs + CRY_COOLDOWN_MS;
+            await db
+              .update(schema.worldState)
+              .set({ miscState: JSON.stringify(misc) })
+              .where(eq(schema.worldState.id, 1));
+            senseiComforted = true;
+          }
+        }
+      }
       const streakNote =
         roughTier === 2
           ? "（せんせいには短い間にこれで2回も乱暴に扱われた。少しむっとしていて、文句はさっきより強めになる）"
           : roughTier >= 3
             ? "（せんせいには短い間に何度も乱暴に扱われて、とうとうすねてぷんぷんしている。強めに抗議するけれど、根は可愛い小さな怒り方で）"
             : "";
+      // A tantrum, when one fired, is what the line must sound like:
+      // not a grumble about the landing but the outburst itself.
+      const tantrumNote =
+        tantrum === "rampage"
+          ? "（我慢の限界で、庭をビュンビュン走り回って大暴れし始めたところ。走り回りながらの、怒りと抗議を込めた叫びにすること）"
+          : tantrum === "stomp"
+            ? "（我慢できず、その場でジタバタ地団駄を踏んで抗議し始めたところ。ジタバタしながらの、怒りと抗議を込めた一言にすること）"
+            : "";
 
       // --- one generated reaction line (fallback: per-character fixed line)
       const fallbackText =
-        roughTier >= 3
-          ? GRUMPY_FALLBACKS[args.characterId]
-          : splashedAwake
-            ? TOUCH_FALLBACKS[args.characterId].splashWake
-            : swungAwake
-              ? DIZZY_WAKE_FALLBACKS[args.characterId]
-              : TOUCH_FALLBACKS[args.characterId][kind];
+        tantrum === "rampage"
+          ? TANTRUM_FALLBACKS[args.characterId]
+          : tantrum === "stomp"
+            ? STOMP_FALLBACKS[args.characterId]
+            : roughTier >= 3
+              ? GRUMPY_FALLBACKS[args.characterId]
+              : splashedAwake
+                ? TOUCH_FALLBACKS[args.characterId].splashWake
+                : swungAwake
+                  ? DIZZY_WAKE_FALLBACKS[args.characterId]
+                  : TOUCH_FALLBACKS[args.characterId][kind];
       // What this resident remembers about せんせい tilts the
       // reaction: dropped yesterday → a small brace before today's
       // lift; petted kindly → leaning in. Context only, never stats.
@@ -13164,7 +13492,7 @@ export const Actions = {
       const out = await genDialogue(
         ctx,
         "あなたは小さな箱庭で暮らすちびキャラたちの会話を書く作家です。日本語で、キャラの口調と性格を厳密に守って、短い反応を1行だけ書いてください。",
-        `登場キャラ:\n${personaBlock([args.characterId])}\n\n今の状態:\n${statLine(me)}\n時間帯: ${PHASE_LABEL[tick.phase]}${sleeping ? "（このキャラは眠っている。起こさず、寝言のような反応にする）" : ""}${swungAwake ? "（さっきまで眠っていたが、振り回されて今まさに目を覚ましたところ）" : ""}${splashedAwake ? "（さっきまで眠っていたが、水に落とされて今まさに目を覚ましたところ。びしょ濡れ）" : ""}${touchMemoryNote}${streakNote}\n\n場面: ${splashedAwake ? SPLASH_WAKE_SITUATION : swungAwake ? DIZZY_WAKE_SITUATION : TOUCH_SITUATIONS[kind]}\n${name}の反応を1行だけ書いてください。speakerにはキャラのidを使ってください。`,
+        `登場キャラ:\n${personaBlock([args.characterId])}\n\n今の状態:\n${statLine(me)}\n時間帯: ${PHASE_LABEL[tick.phase]}${sleeping ? "（このキャラは眠っている。起こさず、寝言のような反応にする）" : ""}${swungAwake ? "（さっきまで眠っていたが、振り回されて今まさに目を覚ましたところ）" : ""}${splashedAwake ? "（さっきまで眠っていたが、水に落とされて今まさに目を覚ましたところ。びしょ濡れ）" : ""}${touchMemoryNote}${streakNote}${tantrumNote}\n\n場面: ${splashedAwake ? SPLASH_WAKE_SITUATION : swungAwake ? DIZZY_WAKE_SITUATION : TOUCH_SITUATIONS[kind]}\n${name}の反応を1行だけ書いてください。speakerにはキャラのidを使ってください。`,
         { narration: "", lines: [{ speaker: args.characterId, text: fallbackText }] },
       );
       const line = out.lines.find((l) => l.speaker === args.characterId) ?? out.lines[0];
@@ -13179,6 +13507,48 @@ export const Actions = {
       if (delta !== 0) {
         me.mood = clamp(me.mood + delta);
         await saveResident(db, me);
+      }
+      // --- rough handling tires the body too （元気コスト）: a hard
+      // drop costs 2 energy, a pond dunking 3, and a live streak
+      // tier adds (tier − 1) on top — the same pile-up the mood
+      // cost multiplies by. A tantrum adds its own little cost on
+      // top of that (flailing / tearing around is exercise), and it
+      // is the one part a swung-dizzy landing pays too: its base is
+      // 0, but the outburst still happened. (A tower collapse never
+      // comes through here — that fall is a resident's own doing,
+      // and stays free of this cost, as before.) The sustained-zero
+      // collapse guard downstream is what keeps this from being
+      // spammed into a faint loop.
+      if (!sleeping) {
+        const energyBase =
+          effectiveKind === "landHard"
+            ? 2
+            : effectiveKind === "splash" || effectiveKind === "splashWake"
+              ? 3
+              : 0;
+        const energyCost =
+          energyBase +
+          (energyBase > 0 && roughTier > 0 ? roughTier - 1 : 0) +
+          (tantrum ? TANTRUM_ENERGY[tantrum] : 0);
+        if (energyCost > 0) {
+          me.energy = clamp(me.energy - energyCost);
+          await saveResident(db, me);
+        }
+      }
+      // --- comforted by せんせい: the fit is over, the tears dry
+      // to the comforted recovery level, and it is remembered.
+      if (senseiComforted) {
+        const goal = CRY_COMFORTED_MOOD + Math.floor(Math.random() * 5) - 2;
+        if (me.mood < goal) {
+          me.mood = clamp(goal);
+          await saveResident(db, me);
+        }
+        await remember(db, args.characterId, {
+          actor: "sensei",
+          text: "泣いていたら、せんせいがなぐさめてくれた",
+          feeling: "ありがたい",
+          strength: 2,
+        });
       }
       // --- なつき度 + 図鑑 counts (sleeping touches change nothing)
       if (!sleeping) {
@@ -13197,6 +13567,19 @@ export const Actions = {
             text: "せんせいに何度も落とされたり沈められたりして、すねてしまった",
             feeling: "すねてる",
             strength: 3,
+          });
+        }
+        // The tantrum itself is remembered too: blowing up is a
+        // bigger deal than any single drop that built up to it.
+        if (tantrum) {
+          await remember(db, args.characterId, {
+            actor: "sensei",
+            text:
+              tantrum === "rampage"
+                ? "せんせいにいじられて、たまらず庭を走り回って大暴れした"
+                : "せんせいにいじられて、その場でジタバタしてしまった",
+            feeling: "すねてる",
+            strength: 2,
           });
         }
       }
@@ -13219,29 +13602,33 @@ export const Actions = {
       const key = args.characterId;
       const last = lastTouchLogAt.get(key) ?? 0;
       const alwaysFile =
-        swungAwake || splashedAwake || effectiveKind === "splash" || !!args.thrownOut;
+        swungAwake || splashedAwake || effectiveKind === "splash" || !!args.thrownOut || !!tantrum;
       if (alwaysFile || Date.now() - last > 30_000) {
         lastTouchLogAt.set(key, Date.now());
         const thrownTitle = args.thrownOut ? THROWN_OUT_TITLES[effectiveKind] : undefined;
         await addLog(
           db,
           "touch",
-          roughTier >= 3
-            ? `${name}、何度もやられてすねる`
-            : splashedAwake
-              ? SPLASH_WAKE_TITLE(name)
-              : swungAwake
-                ? DIZZY_WAKE_TITLE(name)
-                : thrownTitle
-                  ? thrownTitle(name)
-                  : TOUCH_TITLES[effectiveKind](name),
+          tantrum === "rampage"
+            ? `${name}、いじけて大暴れ`
+            : tantrum === "stomp"
+              ? `${name}、ジタバタ大暴れ`
+              : roughTier >= 3
+                ? `${name}、何度もやられてすねる`
+                : splashedAwake
+                  ? SPLASH_WAKE_TITLE(name)
+                  : swungAwake
+                    ? DIZZY_WAKE_TITLE(name)
+                    : thrownTitle
+                      ? thrownTitle(name)
+                      : TOUCH_TITLES[effectiveKind](name),
           "",
           [{ speaker: args.characterId, text }],
           [args.characterId],
         );
       }
       ctx.invalidateQueries();
-      return { ok: true as const, line: text, speaker: args.characterId, conversation: false };
+      return { ok: true as const, line: text, speaker: args.characterId, conversation: false, tantrum };
     },
   }),
 
@@ -14748,7 +15135,7 @@ export const Actions = {
   }),
 
   debugCollapse: defineAction({
-    description: "Debug: prime one resident for a collapse （気絶） — sets their energy to 0 and backdates the sustained-zero countdown (clearing today's collapse stamp and any post-wake grace), so the next world tick makes them fall asleep where they stand. Whether a friend carries them to a bed follows the normal rules (a same-place resident with energy to spare); set everyone else's energy to 0 as well to see the nobody-could-help branch.",
+    description: "Debug: prime one resident for a collapse （気絶） — sets their energy to 0 and backdates the sustained-zero countdown (clearing any post-wake grace), so the next world tick makes them fall asleep where they stand. Whether a friend carries them to a bed follows the normal rules (a same-place resident with energy to spare); set everyone else's energy to 0 as well to see the nobody-could-help branch.",
     request: z.object({ characterId: z.enum(RESIDENT_IDS) }),
     response: okResponse,
     async handler(ctx, args): Promise<z.infer<typeof okResponse>> {
@@ -14765,7 +15152,6 @@ export const Actions = {
       const [st] = await db.select().from(schema.worldState).limit(1);
       const misc = parseMisc(st?.miscState);
       misc.collapseZeroSince[args.characterId] = Date.now() - COLLAPSE_SUSTAIN_MS - 60_000;
-      delete misc.collapseDay[args.characterId];
       delete misc.collapseGraceUntil[args.characterId];
       misc.collapseLastAt = 0; // the garden-wide spacing gate must not swallow a primed fall
       await db.update(schema.worldState)
@@ -14778,6 +15164,105 @@ export const Actions = {
       );
       ctx.invalidateQueries();
       return { ok: true as const };
+    },
+  }),
+
+  debugTantrum: defineAction({
+    description: "Debug: fire one resident's sulk tantrum （すねたんとらむ） on demand — kind \"stomp\" plays the tier 2 on-the-spot flail, kind \"rampage\" the tier 3 ぷんぷん tear-around. Applies the same bookkeeping a real tantrum leaves behind (the rough streak standing at tier 2 afterwards, the tantrum's energy cost, the sulking memories, the tantrum's own diary entry with a generated outburst line) and returns the line + tantrum kind so the client plays the outburst animation. A resident who is asleep or collapsed cannot blow up: the response then carries tantrum null and nothing changes.",
+    request: z.object({
+      characterId: z.enum(RESIDENT_IDS),
+      kind: z.enum(["stomp", "rampage"]),
+      localHour: z.number().int().min(0).max(23),
+      localDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      line: z.string(),
+      speaker: z.enum(RESIDENT_IDS),
+      tantrum: z.enum(["stomp", "rampage"]).nullable(),
+    }),
+    async handler(ctx, args): Promise<{ ok: true; line: string; speaker: ResidentId; tantrum: "stomp" | "rampage" | null }> {
+      requireOwner(ctx);
+      ctx = withHandlerInferenceTimeout(ctx);
+      const db = getDb(ctx);
+      const tick = await runTick(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const me = tick.residents.find((r) => r.id === args.characterId) as ResidentRow;
+      const collapsed = tick.collapsed.some((c) => c.id === args.characterId);
+      const sleeping =
+        collapsed ||
+        (tick.phase === "night" && !tick.owls.includes(args.characterId) && !tick.startled.includes(args.characterId)) ||
+        tick.morningSleepers.includes(args.characterId) ||
+        tick.napping.includes(args.characterId);
+      if (sleeping) {
+        return { ok: true as const, line: "", speaker: args.characterId, tantrum: null };
+      }
+      const name = NAMES[args.characterId];
+      const tantrum = args.kind;
+      const nowMs = Date.now();
+      // --- the pile-up, as the touch path would have left it: a
+      // stomp stands at tier 2; a rampage reached tier 3 and vented
+      // straight back to tier 2 (the ぷんぷん badge burns off with
+      // the fury), so both end with the streak standing at 2.
+      const [stRow] = await db.select().from(schema.worldState).limit(1);
+      if (stRow) {
+        const misc = parseMisc(stRow.miscState);
+        misc.roughStreak[args.characterId] = { count: 2, lastMs: nowMs };
+        await db.update(schema.worldState)
+          .set({ miscState: JSON.stringify(misc) })
+          .where(eq(schema.worldState.id, 1));
+      }
+      // --- the outburst tires the body, same cost as the real one.
+      me.energy = clamp(me.energy - TANTRUM_ENERGY[tantrum]);
+      await saveResident(db, me);
+      // --- memories: a rampage passed through full ぷんぷん first,
+      // so it keeps the sulk memory as well as the tantrum's own.
+      if (tantrum === "rampage") {
+        await remember(db, args.characterId, {
+          actor: "sensei",
+          text: "せんせいに何度も落とされたり沈められたりして、すねてしまった",
+          feeling: "すねてる",
+          strength: 3,
+        });
+      }
+      await remember(db, args.characterId, {
+        actor: "sensei",
+        text:
+          tantrum === "rampage"
+            ? "せんせいにいじられて、たまらず庭を走り回って大暴れした"
+            : "せんせいにいじられて、その場でジタバタしてしまった",
+        feeling: "すねてる",
+        strength: 2,
+      });
+      // --- the outburst line, generated like the touch path's.
+      const fallbackText = tantrum === "rampage" ? TANTRUM_FALLBACKS[args.characterId] : STOMP_FALLBACKS[args.characterId];
+      const streakNote =
+        tantrum === "rampage"
+          ? "（せんせいには短い間に何度も乱暴に扱われて、とうとうすねてぷんぷんしている。強めに抗議するけれど、根は可愛い小さな怒り方で）"
+          : "（せんせいには短い間にこれで2回も乱暴に扱われた。少しむっとしていて、文句はさっきより強めになる）";
+      const tantrumNote =
+        tantrum === "rampage"
+          ? "（我慢の限界で、庭をビュンビュン走り回って大暴れし始めたところ。走り回りながらの、怒りと抗議を込めた叫びにすること）"
+          : "（我慢できず、その場でジタバタ地団駄を踏んで抗議し始めたところ。ジタバタしながらの、怒りと抗議を込めた一言にすること）";
+      const out = await genDialogue(
+        ctx,
+        "あなたは小さな箱庭で暮らすちびキャラたちの会話を書く作家です。日本語で、キャラの口調と性格を厳密に守って、短い反応を1行だけ書いてください。",
+        `登場キャラ:\n${personaBlock([args.characterId])}\n\n今の状態:\n${statLine(me)}\n時間帯: ${PHASE_LABEL[tick.phase]}${streakNote}${tantrumNote}\n\n場面: ${tantrum === "rampage" ? "庭を走り回って大暴れしている場面" : "その場でジタバタして抗議している場面"}\n${name}の反応を1行だけ書いてください。speakerにはキャラのidを使ってください。`,
+        { narration: "", lines: [{ speaker: args.characterId, text: fallbackText }] },
+      );
+      const line = out.lines.find((l) => l.speaker === args.characterId) ?? out.lines[0];
+      const text = line?.text ?? fallbackText;
+      // --- the tantrum's own diary entry, plus the debug note.
+      await addLog(
+        db,
+        "touch",
+        tantrum === "rampage" ? `${name}、いじけて大暴れ` : `${name}、ジタバタ大暴れ`,
+        "",
+        [{ speaker: args.characterId, text }],
+        [args.characterId],
+      );
+      await debugLog(db, `${name}のたんとらむ（${tantrum === "rampage" ? "大暴れ" : "ジタバタ"}）をデバッグで発火した。`);
+      ctx.invalidateQueries();
+      return { ok: true as const, line: text, speaker: args.characterId, tantrum };
     },
   }),
 
