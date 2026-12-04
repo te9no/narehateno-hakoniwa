@@ -1,0 +1,90 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1795405963233,
+      "tag": "0001_initial",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1795405963233,
+      "tag": "0002_garden_world_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1795429584968,
+      "tag": "0003_garden_expansion_pantry_farm_weather_bond_memories",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1795431980415,
+      "tag": "0004_debug_overrides_and_sleep_spots",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1795436550059,
+      "tag": "0005_build_stages_restart",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1795441389148,
+      "tag": "0006_health_state_for_rain_colds",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1795443447618,
+      "tag": "0007_misc_state_for_fishing_rainbow_wake",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1795478030981,
+      "tag": "0008_build_design_proposals_and_generated_paintings",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1795691405190,
+      "tag": "0009_item_box_for_found_items",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1795691405190,
+      "tag": "0010_interior_paintings_state",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1795800000000,
+      "tag": "0011_kaitaku_state",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1796286088272,
+      "tag": "0012_resident_episodic_memories",
+      "breakpoints": true
+    }
+  ]
+}

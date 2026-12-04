@@ -1,0 +1,10 @@
+{
+  "entry": "client/dist/index.html",
+  "managedCronJobs": [
+    "narehate-garden-daily-moment"
+  ],
+  "name": "なれはての箱庭",
+  "platformVersion": 31,
+  "runtime": "typescript",
+  "slug": "narehatenoxiang-ting"
+}
