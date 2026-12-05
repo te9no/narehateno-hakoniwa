@@ -929,21 +929,110 @@ function Meter({ label, value, color, icon }: { label: string; value: number; co
 
 // ------------------------------------------------- pixel sprite player
 // All five residents use pixel-art atlases (48x64 logical cells, 20 cols x
-// 15 state rows) derived from their canon chibi references. Frames are
+// 32 state rows) derived from their canon chibi references. Frames are
 // stepped in JS using the per-state frame counts / frameMs.
 //
-// Anti-shimmer rendering: the garden measures itself and hands down a
-// cell size snapped so every logical pixel covers a whole number of
-// DEVICE pixels (cellW * dpr is a multiple of 48). The sheet is then an
-// <img> shifted by whole-cell px offsets inside an overflow-hidden
-// viewport — never background-position percentages. Percentage offsets
-// put each frame column at a different fractional device-pixel phase, so
-// dot widths pulsed on every frame step and the sprites looked like they
-// were trembling (プルプル), even standing still.
+// Rendering: CANVAS, one cell at a time. The previous approach — one
+// giant <img> holding the whole sheet (20 x 32 cells), shifted by a CSS
+// transform inside an overflow-hidden window — silently stopped
+// painting on iPad Safari / WKWebView: at tablet widths with dpr 2 the
+// sheet element reaches ~1920x4096 CSS px (3840x8192 device px), past
+// what the compositor will rasterize, so the sprite layer vanished
+// while the name tags and badges around it (separate small elements)
+// kept showing. A canvas sized to a single cell never grows past the
+// cell itself, on any viewport, so there is no oversized layer to lose.
+//
+// The anti-shimmer (プルプル防止) intent is preserved: callers still
+// hand down a cell size snapped so every logical pixel covers a whole
+// number of DEVICE pixels (cellW * dpr is a multiple of 48), and the
+// canvas backing store is exactly cellW*dpr x cellH*dpr device pixels,
+// so drawImage maps each logical pixel onto whole device pixels with
+// smoothing off — no fractional phases, no trembling.
+//
+// Failure handling: atlas loads are tracked (see useAtlasImage); if an
+// atlas fails to load or decode, the sprite falls back to the
+// resident's regular portrait PNG so the character is never invisible.
+// Display cell sizes are also floored (MIN_CELL_W / MIN_CELL_H) so a
+// degenerate measurement can never collapse a sprite to nothing.
+
+type AtlasLoad = { status: "loading" | "ready" | "failed"; img: HTMLImageElement | null };
+const atlasImageCache = new Map<string, AtlasLoad & { listeners: Set<() => void> }>();
+
+function atlasEntry(src: string) {
+  const hit = atlasImageCache.get(src);
+  if (hit) return hit;
+  const img = new Image();
+  const entry: AtlasLoad & { listeners: Set<() => void> } = {
+    status: "loading",
+    img: null,
+    listeners: new Set(),
+  };
+  atlasImageCache.set(src, entry);
+  const settle = (ok: boolean) => {
+    // An image that "loads" with no decodable pixels counts as failed.
+    entry.status = ok && img.naturalWidth > 0 ? "ready" : "failed";
+    entry.img = entry.status === "ready" ? img : null;
+    entry.listeners.forEach((fn) => fn());
+  };
+  img.onload = () => settle(true);
+  img.onerror = () => settle(false);
+  img.src = src;
+  if (img.complete && img.naturalWidth > 0) settle(true);
+  return entry;
+}
+
+// Shared, cached atlas loading with failure detection: every sprite
+// using the same sheet shares one Image and one load outcome.
+function useAtlasImage(src: string): AtlasLoad {
+  const [load, setLoad] = useState<AtlasLoad>(() => {
+    const e = atlasImageCache.get(src);
+    return e ? { status: e.status, img: e.img } : { status: "loading", img: null };
+  });
+  useEffect(() => {
+    const entry = atlasEntry(src);
+    const sync = () => setLoad({ status: entry.status, img: entry.img });
+    sync();
+    entry.listeners.add(sync);
+    return () => {
+      entry.listeners.delete(sync);
+    };
+  }, [src]);
+  return load;
+}
+
+// Floors for the display cell: a sprite never shrinks below a visible
+// size, whatever a bad measurement hands down.
+const MIN_CELL_W = 12;
+const MIN_CELL_H = 16;
+
+// Frame stepping shared by both sprite players: reset on state change,
+// then advance one frame every frameMs * speedScale (min 40ms), held
+// still while paused or when the viewer prefers reduced motion.
+function useSpriteFrame(
+  state: string,
+  ownerKey: string,
+  st: { frames: number; frameMs: number } | undefined,
+  speedScale: number,
+  paused?: boolean,
+) {
+  const [frame, setFrame] = useState(0);
+  useEffect(() => {
+    setFrame(0);
+  }, [state, ownerKey]);
+  useEffect(() => {
+    if (!st || paused) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const ms = Math.max(40, st.frameMs * speedScale);
+    const t = setInterval(() => setFrame((f) => (f + 1) % st.frames), ms);
+    return () => clearInterval(t);
+  }, [st, speedScale, paused]);
+  return frame;
+}
 
 function PixelSprite({
   charId,
   img,
+  fallbackImg,
   state,
   speedScale,
   cellW,
@@ -952,6 +1041,7 @@ function PixelSprite({
 }: {
   charId: string;
   img: string;
+  fallbackImg?: string; // regular portrait PNG, shown if the atlas fails to load
   state: string;
   speedScale: number;
   cellW: number;
@@ -960,40 +1050,53 @@ function PixelSprite({
 }) {
   const def = PIXEL_ATLASES[charId];
   const st = def?.states[state] ?? def?.states.idle;
-  const [frame, setFrame] = useState(0);
+  const frame = useSpriteFrame(state, charId, st, speedScale, paused);
+  const atlas = useAtlasImage(img);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  // Lower-bound guard: invalid or collapsed measurements fall back to
+  // a sane cell, and a valid one never drops below the visible floor.
+  const safeW = Number.isFinite(cellW) && cellW > 0 ? Math.max(cellW, MIN_CELL_W) : 48;
+  const safeH = Number.isFinite(cellH) && cellH > 0 ? Math.max(cellH, MIN_CELL_H) : 64;
+  const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+  const bw = Math.max(1, Math.round(safeW * dpr));
+  const bh = Math.max(1, Math.round(safeH * dpr));
   useEffect(() => {
-    setFrame(0);
-  }, [state, charId]);
-  useEffect(() => {
-    if (!st || paused) return;
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    const ms = Math.max(40, st.frameMs * speedScale);
-    const t = setInterval(() => setFrame((f) => (f + 1) % st.frames), ms);
-    return () => clearInterval(t);
-  }, [st, speedScale, paused]);
+    const cv = canvasRef.current;
+    if (!cv || !def || !st || atlas.status !== "ready" || !atlas.img) return;
+    const ctx = cv.getContext("2d");
+    if (!ctx) return;
+    const cellNatW = atlas.img.naturalWidth / def.cols;
+    const cellNatH = atlas.img.naturalHeight / def.rows;
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, bw, bh);
+    ctx.drawImage(atlas.img, frame * cellNatW, st.row * cellNatH, cellNatW, cellNatH, 0, 0, bw, bh);
+  }, [atlas.status, atlas.img, def, st, frame, bw, bh]);
   if (!def || !st) return null;
+  if (atlas.status === "failed" && fallbackImg) {
+    return (
+      <span aria-hidden className="relative block overflow-hidden" style={{ width: safeW, height: safeH }}>
+        <img src={fallbackImg} alt="" draggable={false} className="block h-full w-full object-contain" />
+      </span>
+    );
+  }
   return (
     <span
       aria-hidden
       className="relative block overflow-hidden"
-      style={{ width: cellW, height: cellH }}
+      style={{ width: safeW, height: safeH }}
     >
-      <img
-        src={img}
-        alt=""
-        draggable={false}
-        className="block max-w-none [image-rendering:pixelated]"
-        style={{
-          width: def.cols * cellW,
-          height: def.rows * cellH,
-          transform: `translate(${-frame * cellW}px, ${-st.row * cellH}px)`,
-        }}
+      <canvas
+        ref={canvasRef}
+        width={bw}
+        height={bh}
+        className="block [image-rendering:pixelated]"
+        style={{ width: safeW, height: safeH }}
       />
     </span>
   );
 }
 
-// The companions' sprite player: same whole-device-pixel shifting as
+// The companions' sprite player: same single-cell canvas blitting as
 // PixelSprite, on their own smaller square atlases (32x32 cells).
 function CompanionSprite({
   spriteId,
@@ -1010,29 +1113,32 @@ function CompanionSprite({
 }) {
   const def = COMPANION_ATLASES[spriteId];
   const st = def?.states[state] ?? def?.states.idle;
-  const [frame, setFrame] = useState(0);
+  const frame = useSpriteFrame(state, spriteId, st, 1, paused);
+  const atlas = useAtlasImage(img);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const safe = Number.isFinite(cell) && cell > 0 ? Math.max(cell, MIN_CELL_W) : 32;
+  const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+  const b = Math.max(1, Math.round(safe * dpr));
   useEffect(() => {
-    setFrame(0);
-  }, [state, spriteId]);
-  useEffect(() => {
-    if (!st || paused) return;
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    const t = setInterval(() => setFrame((f) => (f + 1) % st.frames), st.frameMs);
-    return () => clearInterval(t);
-  }, [st, paused]);
+    const cv = canvasRef.current;
+    if (!cv || !def || !st || atlas.status !== "ready" || !atlas.img) return;
+    const ctx = cv.getContext("2d");
+    if (!ctx) return;
+    const cellNatW = atlas.img.naturalWidth / def.cols;
+    const cellNatH = atlas.img.naturalHeight / def.rows;
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, b, b);
+    ctx.drawImage(atlas.img, frame * cellNatW, st.row * cellNatH, cellNatW, cellNatH, 0, 0, b, b);
+  }, [atlas.status, atlas.img, def, st, frame, b]);
   if (!def || !st) return null;
   return (
-    <span aria-hidden className="relative block overflow-hidden" style={{ width: cell, height: cell }}>
-      <img
-        src={img}
-        alt=""
-        draggable={false}
-        className="block max-w-none [image-rendering:pixelated]"
-        style={{
-          width: def.cols * cell,
-          height: def.rows * cell,
-          transform: `translate(${-frame * cell}px, ${-st.row * cell}px)`,
-        }}
+    <span aria-hidden className="relative block overflow-hidden" style={{ width: safe, height: safe }}>
+      <canvas
+        ref={canvasRef}
+        width={b}
+        height={b}
+        className="block [image-rendering:pixelated]"
+        style={{ width: safe, height: safe }}
       />
     </span>
   );
@@ -3832,13 +3938,13 @@ function Garden({
               const sf = world.giftFx.sizeFx[r.id];
               const myScale = Math.max(1, cellScale + (sf === "big" ? 1 : sf === "small" ? -1 : 0));
               if (myScale === cellScale) {
-                return <PixelSprite charId={r.id} img={c.pixel} state={dState} speedScale={dState === "runR" || dState === "runL" ? runScale : 1} cellW={cellW} cellH={cellH} />;
+                return <PixelSprite charId={r.id} img={c.pixel} fallbackImg={c.img} state={dState} speedScale={dState === "runR" || dState === "runL" ? runScale : 1} cellW={cellW} cellH={cellH} />;
               }
               const myCellW = (myScale * 48) / dpr;
               const myCellH = (myScale * 64) / dpr;
               return (
                 <span className="absolute" style={{ left: snapPx((cellW - myCellW) / 2), top: snapPx(cellH - myCellH), width: myCellW, height: myCellH }}>
-                  <PixelSprite charId={r.id} img={c.pixel} state={dState} speedScale={dState === "runR" || dState === "runL" ? runScale : 1} cellW={myCellW} cellH={myCellH} />
+                  <PixelSprite charId={r.id} img={c.pixel} fallbackImg={c.img} state={dState} speedScale={dState === "runR" || dState === "runL" ? runScale : 1} cellW={myCellW} cellH={myCellH} />
                 </span>
               );
             })()}
@@ -3915,7 +4021,7 @@ function Garden({
 // 「デバッグ操作」 entry (kind "debug"), so a debug-made change can
 // never be mistaken for a natural event later. There is deliberately
 // no way to delete the diary itself from here.
-type ForceKind = "conversation" | "cooking" | "fight" | "reconcile" | "party" | "fishing" | "hideandseek" | "tag" | "snowman" | "farm" | "building" | "companion" | "nap" | "puddle" | "shootingstar" | "pickup" | "peergift" | "traveler" | "shop" | "birthday" | "logging" | "forage" | "cave" | "smithing" | "preserve" | "boar" | "meal" | "hut" | "craft" | "weave" | "explore" | "fortune";
+type ForceKind = "conversation" | "cooking" | "fight" | "reconcile" | "party" | "fishing" | "hideandseek" | "tag" | "snowman" | "farm" | "building" | "companion" | "nap" | "puddle" | "shootingstar" | "pickup" | "peergift" | "traveler" | "shop" | "birthday" | "logging" | "forage" | "cave" | "smithing" | "preserve" | "boar" | "meal" | "hut" | "craft" | "weave" | "spin" | "explore" | "fortune";
 const FORCE_EVENTS: { kind: ForceKind; label: string }[] = [
   { kind: "conversation", label: "日常会話" },
   { kind: "cooking", label: "自炊" },
@@ -3948,6 +4054,7 @@ const FORCE_EVENTS: { kind: ForceKind; label: string }[] = [
   { kind: "hut", label: "🛖 枝の簡易小屋（焚き火の前・木材3）" },
   { kind: "craft", label: "🔧 もづくの工作" },
   { kind: "weave", label: "🧵 らかしゃの布づくり（作業台のあと）" },
+  { kind: "spin", label: "🧵 らかしゃの糸紡ぎだけ（作業台のあと）" },
   { kind: "explore", label: "🧭 みとらの探検" },
   { kind: "fortune", label: "🔮 ノクスの占い（引き直し）" },
 ];
@@ -5958,13 +6065,13 @@ function IndoorScene({
               const sf = world.giftFx.sizeFx[r.id];
               const myScale = Math.max(1, cellScale + (sf === "big" ? 1 : sf === "small" ? -1 : 0));
               if (myScale === cellScale) {
-                return <PixelSprite charId={r.id} img={c.pixel} state={dState} speedScale={dState === "runR" || dState === "runL" ? 1.6 : 1} cellW={cellW} cellH={cellH} />;
+                return <PixelSprite charId={r.id} img={c.pixel} fallbackImg={c.img} state={dState} speedScale={dState === "runR" || dState === "runL" ? 1.6 : 1} cellW={cellW} cellH={cellH} />;
               }
               const myCellW = (myScale * 48) / dpr;
               const myCellH = (myScale * 64) / dpr;
               return (
                 <span className="absolute" style={{ left: snapPx((cellW - myCellW) / 2), top: snapPx(cellH - myCellH), width: myCellW, height: myCellH }}>
-                  <PixelSprite charId={r.id} img={c.pixel} state={dState} speedScale={dState === "runR" || dState === "runL" ? 1.6 : 1} cellW={myCellW} cellH={myCellH} />
+                  <PixelSprite charId={r.id} img={c.pixel} fallbackImg={c.img} state={dState} speedScale={dState === "runR" || dState === "runL" ? 1.6 : 1} cellW={myCellW} cellH={myCellH} />
                 </span>
               );
             })()}
@@ -6153,7 +6260,7 @@ const MemoryCard = memo(function MemoryCard({ m, onDelete }: { m: Memory; onDele
             </span>
           ) : CHAR[f.id] ? (
             <span key={i} className="absolute" style={{ left: `${f.x}%`, top: `${f.y}%`, transform: "translate(-50%, -92%)" }} aria-hidden>
-              <PixelSprite charId={f.id} img={(CHAR[f.id] as { pixel: string }).pixel} state={f.state} speedScale={1} cellW={24} cellH={32} paused={!visible} />
+              <PixelSprite charId={f.id} img={(CHAR[f.id] as { pixel: string }).pixel} fallbackImg={(CHAR[f.id] as { img: string }).img} state={f.state} speedScale={1} cellW={24} cellH={32} paused={!visible} />
             </span>
           ) : COMPANION_META[f.id === "kuroneko" ? "cat" : f.id === "tsukurobot" ? "bot" : ""] ? (
             <span key={i} className="absolute" style={{ left: `${f.x}%`, top: `${f.y}%`, transform: "translate(-50%, -92%)" }} aria-hidden>

@@ -657,27 +657,102 @@ const CONVERSATIONS: { title: string; lines: [string, string][] }[] = [
   },
 ];
 
-const FIGHT_TRIGGERS = [
-  "最後のプリンの取り合い",
-  "お昼寝スポットの場所取り",
-  "貸した工具が返ってこない問題",
-  "ゲームの勝敗をめぐる言い合い",
-  "パンの耳は誰のものか論争",
-  "星の名前の付け方でもめた",
+// ------------------------------------------------- fights （けんか）
+// A fight is drawn in two layers: a TRIGGER (what they fight over)
+// and a SHAPE (how the fight unfolds). Triggers are grouped by theme
+// so the day's context can tilt the draw — what the pantry and the
+// item box actually hold, the weather, the season, and where the
+// pair is standing all change which themes weigh more (see
+// pickFightTrigger inside doFight). Shapes decide the arc: a plain
+// row, a third resident stepping in (and either calming it down or
+// making it worse), one side ending up close to tears, or the pair
+// working out a split / turn order on the spot and settling it
+// themselves. The shape and theme travel with the pending
+// reconciliation, so the make-up scene resolves the same way the
+// fight was fought.
+type FightTheme = "food" | "spot" | "tools" | "found" | "rules" | "promise" | "boast" | "chore";
+type FightTriggerDef = { theme: FightTheme; text: string };
+type FightShape = "plain" | "mediate" | "mediate_mess" | "tears" | "settle";
+
+const FIGHT_TRIGGERS: FightTriggerDef[] = [
+  { theme: "food", text: "最後のプリンの取り合い" },
+  { theme: "food", text: "パンの耳は誰のものか論争" },
+  { theme: "food", text: "おやつの分け方が不公平だ問題" },
+  { theme: "food", text: "最後のクッキーは誰のものか問題" },
+  { theme: "spot", text: "お昼寝スポットの場所取り" },
+  { theme: "spot", text: "ベンチの真ん中の席は誰のものか問題" },
+  { theme: "spot", text: "窓際の特等席の取り合い" },
+  { theme: "tools", text: "貸した工具が返ってこない問題" },
+  { theme: "tools", text: "ドライバーを使う順番でもめた" },
+  { theme: "tools", text: "お気に入りの部品を勝手に使われた問題" },
+  { theme: "found", text: "拾ったきれいな石は誰のものか論争" },
+  { theme: "found", text: "落ちていた光る部品は誰のものか問題" },
+  { theme: "rules", text: "ゲームの勝敗をめぐる言い合い" },
+  { theme: "rules", text: "鬼ごっこのルール解釈でもめた" },
+  { theme: "rules", text: "じゃんけんの後出しはありか論争" },
+  { theme: "promise", text: "約束した・してないの「言った言わない」バトル" },
+  { theme: "promise", text: "貸す約束の言った言わない問題" },
+  { theme: "boast", text: "星の名前の付け方でもめた" },
+  { theme: "boast", text: "工作の腕前自慢対決" },
+  { theme: "boast", text: "釣りの腕前自慢対決" },
+  { theme: "chore", text: "焚き火の番は誰の担当か問題" },
+  { theme: "chore", text: "片付けは誰がやるか押し付け合い" },
+  { theme: "chore", text: "お茶汲み当番の押し付け合い" },
 ];
 
 // 開拓編: on a frontier land there is no fridge, no pudding, no games —
 // fights are over what the land itself provides. (The garden triggers
 // above once produced a "last pudding in the fridge" fight on the
 // frontier; the generated narration happily invented the fridge.)
-const FRONTIER_FIGHT_TRIGGERS = [
-  "最後の木の実の取り合い",
-  "寝心地のいい場所の場所取り",
-  "川でつかまえた魚の分け方でもめた",
-  "拾ったきれいな石は誰のものか論争",
-  "集めた小枝の山は誰のものか問題",
-  "星の名前の付け方でもめた",
+const FRONTIER_FIGHT_TRIGGERS: FightTriggerDef[] = [
+  { theme: "food", text: "最後の木の実の取り合い" },
+  { theme: "food", text: "川でつかまえた魚の分け方でもめた" },
+  { theme: "food", text: "干し肉の分け方でもめた" },
+  { theme: "food", text: "最後の野いちごは誰のものか問題" },
+  { theme: "spot", text: "寝心地のいい場所の場所取り" },
+  { theme: "spot", text: "焚き火のそばの特等席の取り合い" },
+  { theme: "spot", text: "小屋の日陰スポットの場所取り" },
+  { theme: "tools", text: "石斧を使う順番でもめた" },
+  { theme: "tools", text: "貸した縄が返ってこない問題" },
+  { theme: "found", text: "拾ったきれいな石は誰のものか論争" },
+  { theme: "found", text: "集めた小枝の山は誰のものか問題" },
+  { theme: "found", text: "見つけた化石は誰のものか問題" },
+  { theme: "rules", text: "鬼ごっこのルール解釈でもめた" },
+  { theme: "rules", text: "獲物の数え方でもめた" },
+  { theme: "promise", text: "約束した・してないの「言った言わない」バトル" },
+  { theme: "promise", text: "番を代わる約束の言った言わない問題" },
+  { theme: "boast", text: "星の名前の付け方でもめた" },
+  { theme: "boast", text: "釣りの腕前自慢対決" },
+  { theme: "boast", text: "誰の工作がすごいか対決" },
+  { theme: "chore", text: "火の番は誰の担当か押し付け合い" },
+  { theme: "chore", text: "水汲み当番の押し付け合い" },
+  { theme: "chore", text: "見張りの順番でもめた" },
 ];
+
+// How each theme naturally settles — fed to the settle-shaped fight
+// and to the reconciliation scene, so the ending matches the cause.
+const FIGHT_THEME_SETTLE: Record<FightTheme, string> = {
+  food: "半分こにして、一緒に食べる",
+  spot: "使う順番と時間を決めて、交代で使う",
+  tools: "使ったらすぐ返す約束をして、道具を返す",
+  found: "二人で大事に持つことにして、置き場所を一緒に決める",
+  rules: "ルールを紙に書いて、二人で確認する",
+  promise: "約束を紙に書いて、見えるところに貼っておく",
+  boast: "「どっちもすごい」で決着をつける",
+  chore: "当番表を作って、交代で担当する",
+};
+
+// The reconciliation's proposal line, per theme (the second speaker
+// offers the settlement). Themes not listed fall back to 半分こ.
+const FIGHT_THEME_RECONCILE_LINE: Partial<Record<FightTheme, string>> = {
+  spot: "こっちこそ。…ねえ、順番決めて交代で使おう？それなら喧嘩にならない。",
+  tools: "こっちこそ。…使ったらすぐ返すって、ちゃんと約束するから。",
+  found: "こっちこそ。…ねえ、二人で大事にしよう？置き場所も一緒に決めよ。",
+  rules: "こっちこそ。…ルール、紙に書いて決めよう？それならもめない。",
+  promise: "こっちこそ。…約束、今度は紙に書いて貼っておこう。忘れないように。",
+  boast: "こっちこそ。…どっちもすごいってことで、いい？二人ともすごいんだから。",
+  chore: "こっちこそ。…当番表、作ろう？交代なら文句なしでしょ。",
+};
 
 const NIGHT_OWL_ACTIVITIES: Record<string, { title: string; line: string }> = {
   mitora: { title: "星見の夜更かし", line: "しーっ…星がすっごくきれい。今のうちに星座ノート、更新しちゃお。" },
@@ -6521,6 +6596,67 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     }
   }
 
+  // --- 🧣 おうちで寝たら あったか: a resident who sleeps under a
+  // roof (the house's beds, or the tent / lean-to) warms through in
+  // their sleep — the あったか buff settles on them and any さむい
+  // they carried into bed melts away (their chill minutes reset
+  // too, like every other warming). The grant refreshes while the
+  // sheltered sleep lasts, so they wake up still warm; and because
+  // the morning cold roll above already spares anyone carrying
+  // あったか, a night spent at home never turns into a cold.
+  // Sleeping outdoors earns nothing — that contrast is the point:
+  // this exists for the shivering outdoor sleeper's sake. Night
+  // sleepers, morning sleepers still in bed, a collapsed resident
+  // a friend carried to a bed, and naps taken indoors all count;
+  // before any shelter stands there is no roof to sleep under and
+  // nobody qualifies. The diary notes it once per sleep, on the
+  // fresh grant only — the per-tick refreshes stay silent.
+  {
+    const homeWarmed: { id: string; loc: SleepSpot }[] = [];
+    for (const r of residents) {
+      const id = r.id;
+      const napping = misc.napUntil > now.getTime() && misc.napIds.includes(id);
+      if (!isAsleep(id) && !napping) continue;
+      const loc: SleepSpot = collapsedNow.includes(id)
+        ? (collapsedSpotOf(id) ?? "outdoor")
+        : isAsleep(id)
+          ? locateResident(id, {
+              state: "asleep",
+              phase,
+              weather,
+              hour: opts.localHour,
+              localDate: opts.localDate,
+              sleepSpots,
+              buildStage,
+            })
+          : awakeLocOf(id);
+      if (loc === "outdoor") continue;
+      const hadWarm = hasStatusFx(misc, id, "warm");
+      if (hasStatusFx(misc, id, "chilly")) {
+        removeStatusFx(misc, id, "chilly");
+        misc.chillMins[id] = 0;
+      }
+      grantStatusFx(misc, id, "warm", 3, loc === "indoor" ? "おうち" : "テント");
+      miscDirty = true;
+      if (!hadWarm) homeWarmed.push({ id, loc });
+    }
+    for (const loc of ["indoor", "tent"] as const) {
+      const group = homeWarmed.filter((w) => w.loc === loc);
+      if (group.length === 0) continue;
+      const names = group.map((w) => NAMES[w.id as ResidentId]).join("、");
+      newEvents.push(
+        await addLog(
+          db, "status", "🧣 あったか",
+          loc === "indoor"
+            ? `${names}はおうちの布団の中でぬくぬく眠って、体があたたまった。`
+            : `${names}はテントの中でぬくぬく眠って、体があたたまった。`,
+          [],
+          group.map((w) => w.id),
+        ),
+      );
+    }
+  }
+
   // --- rainbow after the rain: when the sky clears (see the misc
   // block above), everyone looks up at a pale rainbow — once per day,
   // with a diary entry and an album memory.
@@ -7068,7 +7204,15 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
 
   // --- autonomous events
   const sinceEventMin = (now.getTime() - state.lastEventAt.getTime()) / 60_000;
-  let pending = parseJson<{ a: string; b: string } | null>(state.pendingReconcile ?? "null", null);
+  let pending = parseJson<{
+    a: string;
+    b: string;
+    shape?: FightShape;
+    theme?: FightTheme;
+    trigger?: string;
+    mediator?: string;
+    teary?: string;
+  } | null>(state.pendingReconcile ?? "null", null);
   // While a work job is being finished (the completion step at the
   // dispatch below), this holds the crew that set out for the job:
   // the gathering events prefer them when casting, so the haul is
@@ -7896,23 +8040,84 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     const place = placeName(loc);
     const a = residents.find((r) => r.id === p.a);
     const b = residents.find((r) => r.id === p.b);
+    // The make-up resolves the way the fight was fought: the theme
+    // names the settlement, the tears shape lets the other side come
+    // and apologize first, and a mediator who was there — one who
+    // calmed it down, or one who made it worse and owes an apology
+    // too — joins the scene when they are standing in the same place.
+    const shape = p.shape ?? "plain";
+    const theme = p.theme;
+    const settleHint = theme ? FIGHT_THEME_SETTLE[theme] : "半分こする";
+    const medRow =
+      p.mediator && (shape === "mediate" || shape === "mediate_mess") &&
+      awake.some((r) => r.id === p.mediator) && awakeLocOf(p.mediator) === loc
+        ? residentOf(p.mediator)
+        : undefined;
+    const medName = medRow ? NAMES[medRow.id as ResidentId] : "";
+    const tearyId = shape === "tears" && p.teary ? p.teary : undefined;
+    const tearyName = tearyId ? NAMES[tearyId as ResidentId] : "";
+    let situation =
+      `さっき喧嘩した${NAMES[p.a as ResidentId]}と${NAMES[p.b as ResidentId]}が、${place}でそっと顔を合わせて仲直りする場面。` +
+      (p.trigger ? `きっかけは「${p.trigger}」。` : "") +
+      `解決の落としどころは「${settleHint}」方向で。素直に謝って、最後は小さく笑い合うまで。`;
+    if (tearyId) {
+      situation += `この喧嘩では${tearyName}が泣きそうになったので、相手のほうが先にそっと歩み寄って謝る。${tearyName}は少し泣き笑いになる。`;
+    }
+    if (medRow && shape === "mediate") {
+      situation += `仲裁に入った${medName}もそばで見守っていて、最後に一言添える。${medName}のセリフも1行入れる。`;
+    }
+    if (medRow && shape === "mediate_mess") {
+      situation += `仲裁で余計にこじらせてしまった${medName}も来ていて、最初に小さく謝る。${medName}のセリフも1行入れる。`;
+    }
+    const proposeLine =
+      (theme ? FIGHT_THEME_RECONCILE_LINE[theme] : undefined) ??
+      "こっちこそ。…ねえ、半分こしよ？それなら喧嘩にならない。";
+    const agreeLine =
+      theme === "food" || !theme
+        ? "うん。半分こ、最強だな。"
+        : theme === "boast"
+          ? "うん。どっちもすごい。それで決まりだな。"
+          : "うん。そうしよう。それなら、もう喧嘩にならない。";
+    const fallbackLines: { speaker: string; text: string }[] =
+      tearyId
+        ? (() => {
+            const other = tearyId === p.a ? p.b : p.a;
+            return [
+              { speaker: other, text: "…さっきは言いすぎた。泣かせるつもりじゃなかったのに。ごめん。" },
+              { speaker: tearyId, text: "…ううん。こっちこそ、ごめん。…もう泣いてないから。" },
+              { speaker: other, text: "ほんと？…よかった。ねえ、仲直りしよ。" },
+            ];
+          })()
+        : [
+            { speaker: p.a, text: "…さっきは言いすぎた。ごめん。" },
+            { speaker: p.b, text: proposeLine },
+            { speaker: p.a, text: agreeLine },
+          ];
+    if (medRow && shape === "mediate_mess") {
+      fallbackLines.unshift({
+        speaker: medRow.id,
+        text: "あの…さっきは仲裁のつもりが、余計に騒がせてごめん。",
+      });
+    }
+    if (medRow && shape === "mediate") {
+      fallbackLines.push({ speaker: medRow.id, text: "よかった…。二人とも、もう大丈夫だね。" });
+    }
+    const participants = medRow
+      ? [residentOf(p.a), residentOf(p.b), medRow]
+      : [residentOf(p.a), residentOf(p.b)];
     const out = await genEventDialogue(ctx, {
-      participants: [residentOf(p.a), residentOf(p.b)],
-      situation: `さっき喧嘩した${NAMES[p.a as ResidentId]}と${NAMES[p.b as ResidentId]}が、${place}でそっと顔を合わせて仲直りする場面。素直に謝って、最後は小さく笑い合うまで。`,
+      participants,
+      situation,
       phase,
       weather,
       affinityNote: affinityNote(p.a, p.b),
       fallback: {
         narration: `${NAMES[p.a as ResidentId]}と${NAMES[p.b as ResidentId]}が、${place}でそっと顔を合わせた。しばらく黙って、それから小さく笑い合った。`,
-        lines: [
-          { speaker: p.a, text: "…さっきは言いすぎた。ごめん。" },
-          { speaker: p.b, text: "こっちこそ。…ねえ、半分こしよ？それなら喧嘩にならない。" },
-          { speaker: p.a, text: "うん。半分こ、最強だな。" },
-        ],
+        lines: fallbackLines,
       },
     });
     newEvents.push(
-      await addLog(db, "reconcile", "なかなおり", out.narration, out.lines, [p.a, p.b]),
+      await addLog(db, "reconcile", "なかなおり", out.narration, out.lines, participants.map((r) => r.id)),
     );
     // The make-up is remembered too — it softens the fight's memory
     // in later scenes (both notes coexist; the newer one is warmer).
@@ -8204,45 +8409,252 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     const group = pickLocGroup(2);
     if (!group) return false;
     const [a, b] = shuffle([...group.members]).slice(0, 2) as [ResidentRow, ResidentRow];
-    const trigger = pick(frontier ? FRONTIER_FIGHT_TRIGGERS : FIGHT_TRIGGERS);
+    const aName = NAMES[a.id as ResidentId];
+    const bName = NAMES[b.id as ResidentId];
+
+    // --- trigger draw, tilted by the day's context. Every theme is
+    // always possible; the pantry / item box contents, the weather,
+    // the season and the pair's location only change the weights,
+    // and a stocked pantry or box can put a REAL item on the table
+    // (the last of an actual stored food, a find someone brought
+    // home) as the thing being fought over.
+    const pool: { def: FightTriggerDef; w: number }[] = (
+      frontier ? FRONTIER_FIGHT_TRIGGERS : FIGHT_TRIGGERS
+    ).map((def) => ({ def, w: 1 }));
+    const themeW = (theme: FightTheme, mult: number) => {
+      for (const e of pool) if (e.def.theme === theme) e.w *= mult;
+    };
+    const stockedFood = (await db.select().from(schema.pantry)).filter((p) => p.qty > 0);
+    if (stockedFood.length > 0) {
+      themeW("food", 2.2);
+      const item = pick(stockedFood);
+      pool.push({ def: { theme: "food", text: `最後の${item.itemName}の取り合い` }, w: 2.6 });
+    }
+    const boxedItems = (await db.select().from(schema.itemBox)).filter((p) => p.qty > 0);
+    if (boxedItems.length > 0) {
+      themeW("found", 2);
+      const item = pick(boxedItems);
+      pool.push({ def: { theme: "found", text: `拾ってきた${item.itemName}は誰のものか論争` }, w: 2.4 });
+    }
+    if (weather === "snow") {
+      pool.push({ def: { theme: "rules", text: "雪だるまの目と鼻の付け方論争" }, w: 2.6 });
+    }
+    if (weather === "rain") {
+      pool.push({
+        def: { theme: "spot", text: frontier ? "雨宿りの小屋の場所取り" : "雨宿りの軒下の場所取り" },
+        w: 2.6,
+      });
+    }
+    const month = Number(opts.localDate.slice(5, 7));
+    if (month === 12 || month <= 2) themeW("spot", 1.5); // cold months: the warm spot matters
+    if (group.loc === "outdoor") themeW("found", 1.6);
+    else themeW("spot", 1.6);
+    let triggerDef: FightTriggerDef = pool[0]?.def ?? { theme: "food", text: "最後の一口の取り合い" };
+    {
+      const total = pool.reduce((s, e) => s + e.w, 0);
+      let roll = Math.random() * total;
+      for (const e of pool) {
+        roll -= e.w;
+        if (roll <= 0) { triggerDef = e.def; break; }
+      }
+    }
+    const trigger = triggerDef.text;
+    const theme = triggerDef.theme;
+    const settleHint = FIGHT_THEME_SETTLE[theme];
+
+    // --- shape draw. A plain row is still the most common arc; the
+    // mediation shapes only exist when a third resident is actually
+    // standing in the same place to step in.
+    const others = group.members.filter((r) => r.id !== a.id && r.id !== b.id);
+    const mediator = others.length > 0 ? pick(others) : undefined;
+    const shapePool: { shape: FightShape; w: number }[] = [
+      { shape: "plain", w: 34 },
+      { shape: "settle", w: 22 },
+      { shape: "tears", w: 18 },
+      ...(mediator
+        ? [
+            { shape: "mediate" as FightShape, w: 16 },
+            { shape: "mediate_mess" as FightShape, w: 10 },
+          ]
+        : []),
+    ];
+    let shape: FightShape = "plain";
+    {
+      const total = shapePool.reduce((s, e) => s + e.w, 0);
+      let roll = Math.random() * total;
+      for (const e of shapePool) {
+        roll -= e.w;
+        if (roll <= 0) { shape = e.shape; break; }
+      }
+    }
+    // The tears shape lands on whoever is already closer to tears.
+    const teary = shape === "tears" ? (a.mood <= b.mood ? a : b) : undefined;
+    const tearyOther = teary ? (teary.id === a.id ? b : a) : undefined;
+    const tearyName = teary ? NAMES[teary.id as ResidentId] : "";
+    const medName = mediator ? NAMES[mediator.id as ResidentId] : "";
+
+    const shapeSituation =
+      shape === "settle"
+        ? `言い合いの途中で一方が「${settleHint}」という解決策を提案し、二人ともそれを受け入れて、その場で収まる展開に。最後は少し照れくさそうに小さく笑い合う。3〜4行で。`
+        : shape === "tears"
+          ? `言い合いの途中で${tearyName}が泣きそうになって声が震える展開に。言いすぎた側ははっとして口ごもる。まだ謝りきる前に場面を終える（仲直りはまだ先）。3〜4行で。`
+          : shape === "mediate"
+            ? `そこへ居合わせた${medName}が割って入って仲裁し、言い合いは収まる展開に。ただ、二人ともまだ少しむっとしていて、ちゃんとした仲直りはまだ先。仲裁した${medName}のセリフも1〜2行入れる。全部で4〜5行。`
+            : shape === "mediate_mess"
+              ? `そこへ居合わせた${medName}が仲裁に入るが、言い方が裏目に出て余計にこじれ、三人でわあわあ言い合う展開に。${medName}のセリフも1〜2行入れる。全部で4〜5行。根は仲良し同士の小さな騒ぎ。`
+              : "意地の張り合いになるけれど、根は仲良し同士の小さな喧嘩。3〜4行で。";
+
+    const plainFallback = {
+      narration: `${trigger}で、${aName}と${bName}が言い合いになってしまった。庭の空気が少しだけピリッとしている。`,
+      lines: [
+        { speaker: a.id, text: "ちょっと、それはないんじゃない！？ずるいよ！" },
+        { speaker: b.id, text: "ずるくなんかない！ちゃんと順番だって…あーもう！" },
+        { speaker: a.id, text: "ふん！知らない！" },
+        { speaker: b.id, text: "こっちだって…ふん！" },
+      ],
+    };
+    const fallback =
+      shape === "settle"
+        ? {
+            narration: `${trigger}で、${aName}と${bName}が言い合いになった。けれど途中で分け方の相談になって、二人で「${settleHint}」ことに決めた。空気はもうピリッとしていない。`,
+            lines: [
+              { speaker: a.id, text: "ちょっと、それはないんじゃない！？ずるいよ！" },
+              { speaker: b.id, text: "ずるくなんかない！ちゃんと順番だって…あーもう！" },
+              { speaker: a.id, text: "…待って。喧嘩はやめよ。分け方、考えよ？" },
+              { speaker: b.id, text: "…うん。そうしよ。それなら喧嘩にならない。" },
+            ],
+          }
+        : shape === "tears" && teary && tearyOther
+          ? {
+              narration: `${trigger}で言い合いになって、${NAMES[teary.id as ResidentId]}が泣きそうになってしまった。言いすぎた空気が、その場に残っている。`,
+              lines: [
+                { speaker: tearyOther.id, text: "ちょっと、それはないんじゃない！？ずるいよ！" },
+                { speaker: teary.id, text: "ずるくなんか…ない…。" },
+                { speaker: tearyOther.id, text: "ふん！知らな…あれ？" },
+                { speaker: teary.id, text: "…っ。もう、知らない…。" },
+              ],
+            }
+          : shape === "mediate" && mediator
+            ? {
+                narration: `${trigger}で、${aName}と${bName}が言い合いになったところへ、${medName}が割って入った。言い合いは収まったけれど、二人ともまだ少しむっとしている。`,
+                lines: [
+                  { speaker: a.id, text: "ちょっと、それはないんじゃない！？ずるいよ！" },
+                  { speaker: b.id, text: "ずるくなんかない！ちゃんと順番だって…あーもう！" },
+                  { speaker: mediator.id, text: "はいはい、そこまで。…ねえ、少し落ち着いて話そ？" },
+                  { speaker: a.id, text: "…ふん。…わかった。" },
+                  { speaker: b.id, text: "…こっちだって、わかったよ。" },
+                ],
+              }
+            : shape === "mediate_mess" && mediator
+              ? {
+                  narration: `${trigger}の言い合いに${medName}が割って入ったが、余計にこじれて三人でわあわあ言い合う羽目になった。`,
+                  lines: [
+                    { speaker: a.id, text: "ちょっと、それはないんじゃない！？ずるいよ！" },
+                    { speaker: b.id, text: "ずるくなんかない！ちゃんと順番だって…あーもう！" },
+                    { speaker: mediator.id, text: "ま、まあまあ、二人とも落ち着いて…！" },
+                    { speaker: a.id, text: "ちょっと、味方するならちゃんと味方してよ！" },
+                    { speaker: b.id, text: "そうだよ、どっちつかずだよ！" },
+                    { speaker: mediator.id, text: "えっ、そっち！？わ、わたしまで怒られてる…！" },
+                  ],
+                }
+              : plainFallback;
+
+    const participants =
+      mediator && (shape === "mediate" || shape === "mediate_mess") ? [a, b, mediator] : [a, b];
     const out = await genEventDialogue(ctx, {
-      participants: [a, b],
-      situation: `「${trigger}」がきっかけで、${NAMES[a.id as ResidentId]}と${NAMES[b.id as ResidentId]}が言い合いになる場面。意地の張り合いになるけれど、根は仲良し同士の小さな喧嘩。3〜4行で。${frontier ? "ここは電気も冷蔵庫もない開拓地。プリンやゲームなど現代の食べ物・道具は存在しないので、絶対に持ち込まない。" : ""}`,
+      participants,
+      situation: `「${trigger}」がきっかけで、${aName}と${bName}が言い合いになる場面。${shapeSituation}${frontier ? "ここは電気も冷蔵庫もない開拓地。プリンやゲームなど現代の食べ物・道具は存在しないので、絶対に持ち込まない。" : ""}`,
       phase,
       weather,
       affinityNote: affinityNote(a.id, b.id),
-      fallback: {
-        narration: `${trigger}で、${NAMES[a.id as ResidentId]}と${NAMES[b.id as ResidentId]}が言い合いになってしまった。庭の空気が少しだけピリッとしている。`,
-        lines: [
-          { speaker: a.id, text: "ちょっと、それはないんじゃない！？ずるいよ！" },
-          { speaker: b.id, text: "ずるくなんかない！ちゃんと順番だって…あーもう！" },
-          { speaker: a.id, text: "ふん！知らない！" },
-          { speaker: b.id, text: "こっちだって…ふん！" },
-        ],
-      },
+      fallback,
     });
     newEvents.push(
-      await addLog(db, "fight", `けんか：${trigger}`, out.narration, out.lines, [a.id, b.id]),
+      await addLog(db, "fight", `けんか：${trigger}`, out.narration, out.lines, participants.map((r) => r.id)),
     );
+
+    if (shape === "settle") {
+      // Settled on the spot by the pair themselves: no pending
+      // reconciliation, only a small mood cost, and the pair keeps a
+      // warm memory of having worked it out together.
+      await remember(db, a.id, {
+        actor: b.id,
+        text: `「${trigger}」で${bName}と言い合ったけど、自分たちで解決した`,
+        feeling: "うれしい",
+        strength: 1,
+      });
+      await remember(db, b.id, {
+        actor: a.id,
+        text: `「${trigger}」で${aName}と言い合ったけど、自分たちで解決した`,
+        feeling: "うれしい",
+        strength: 1,
+      });
+      a.mood = clamp(a.mood - 4); await saveResident(db, a);
+      b.mood = clamp(b.mood - 4); await saveResident(db, b);
+      await bumpAffinity(db, a.id, b.id, 3);
+      didEvent = true;
+      return true;
+    }
+
     // A fight is remembered by both sides — the next scene with the
-    // other may start a little guarded until the make-up lands.
+    // other may start a little guarded until the make-up lands. The
+    // tears shape is remembered harder by the one who nearly cried:
+    // the extra mood drop can also push them under the big-crying
+    // threshold, in which case the cry pass picks it up on its own.
     await remember(db, a.id, {
       actor: b.id,
-      text: `「${trigger}」のことで${NAMES[b.id as ResidentId]}と言い合いになった`,
+      text:
+        teary && teary.id === a.id
+          ? `「${trigger}」のことで${bName}と言い合いになって、泣きそうになった`
+          : `「${trigger}」のことで${bName}と言い合いになった`,
       feeling: "かなしい",
-      strength: 2,
+      strength: teary && teary.id === a.id ? 3 : 2,
     });
     await remember(db, b.id, {
       actor: a.id,
-      text: `「${trigger}」のことで${NAMES[a.id as ResidentId]}と言い合いになった`,
+      text:
+        teary && teary.id === b.id
+          ? `「${trigger}」のことで${aName}と言い合いになって、泣きそうになった`
+          : `「${trigger}」のことで${aName}と言い合いになった`,
       feeling: "かなしい",
-      strength: 2,
+      strength: teary && teary.id === b.id ? 3 : 2,
     });
-    a.mood = clamp(a.mood - 13); await saveResident(db, a);
-    b.mood = clamp(b.mood - 13); await saveResident(db, b);
-    await bumpAffinity(db, a.id, b.id, -11);
+    const moodHit = shape === "mediate" ? 8 : shape === "mediate_mess" ? 15 : 13;
+    a.mood = clamp(a.mood - moodHit - (teary && teary.id === a.id ? 10 : 0)); await saveResident(db, a);
+    b.mood = clamp(b.mood - moodHit - (teary && teary.id === b.id ? 10 : 0)); await saveResident(db, b);
+    await bumpAffinity(db, a.id, b.id, shape === "mediate" ? -6 : shape === "mediate_mess" ? -13 : -11);
+    if (mediator && shape === "mediate") {
+      await remember(db, mediator.id, {
+        actor: a.id,
+        text: `${aName}と${bName}の喧嘩の仲裁に入った`,
+        feeling: "たのしい",
+        strength: 1,
+      });
+      mediator.mood = clamp(mediator.mood + 3); await saveResident(db, mediator);
+    }
+    if (mediator && shape === "mediate_mess") {
+      await remember(db, mediator.id, {
+        actor: a.id,
+        text: `${aName}と${bName}の仲裁に入ったのに、余計にこじれてしまった`,
+        feeling: "はずかしい",
+        strength: 2,
+      });
+      mediator.mood = clamp(mediator.mood - 6); await saveResident(db, mediator);
+    }
     await db.update(schema.worldState)
-      .set({ pendingReconcile: JSON.stringify({ a: a.id, b: b.id }) })
+      .set({
+        pendingReconcile: JSON.stringify({
+          a: a.id,
+          b: b.id,
+          shape,
+          theme,
+          trigger,
+          ...(mediator && (shape === "mediate" || shape === "mediate_mess")
+            ? { mediator: mediator.id }
+            : {}),
+          ...(teary ? { teary: teary.id } : {}),
+        }),
+      })
       .where(eq(schema.worldState.id, 1));
     didEvent = true;
     return true;
@@ -9321,61 +9733,75 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
   // lift to sleep) for each resident in turn, then little cloth goods
   // for the item box (giftable). Spinning and weaving are らかしゃ's;
   // anyone outside can help gather the fiber.
+  // Gather one outing's worth of plant fiber — the chain's first
+  // step, shared by doWeave's fallback and a direct spin ask.
+  const gatherFiberStep = async (gatherer: ResidentRow) => {
+    const lucky = fortuneOn("weave");
+    const n = 2 + (Math.random() < 0.4 ? 1 : 0) + (lucky ? 1 : 0);
+    kt.fiber += n;
+    ktDirty = true;
+    gainSkillXp(misc, gatherer.id, "observing");
+    miscDirty = true;
+    const out = await genEventDialogue(ctx, {
+      participants: [gatherer],
+      situation: `${NAMES[gatherer.id as ResidentId]}が川べりや草原で、からむしや麻のような丈夫な草の茎を集めて、繊維をとっている場面。布を作るための最初の一歩。短い一言を1行。`,
+      phase,
+      weather,
+      fallback: {
+        narration: `${NAMES[gatherer.id as ResidentId]}が丈夫な草の茎を集めて、繊維をとった。布づくりの最初の一歩。`,
+        lines: [{ speaker: gatherer.id, text: gatherer.id === "rakasha" ? "この茎、ほぐすと丈夫な糸になりそうです…。" : "らかしゃー、この草、布になるんだって！" }],
+      },
+    });
+    newEvents.push(await addLog(db, "weave", `繊維あつめ：🌾繊維 +${n}`, out.narration, out.lines, [gatherer.id]));
+    didEvent = true;
+    return true;
+  };
+
+  // Spin fiber into thread — らかしゃ's own step of the chain.
+  // Assumes fiber >= 2 and らかしゃ awake; shared by doWeave (the
+  // chain's second step) and doSpin (a direct "make thread" ask).
+  const spinThreadStep = async (rakasha: ResidentRow) => {
+    const lucky = fortuneOn("weave");
+    kt.fiber -= 2;
+    let n = 1 + (lucky ? 1 : 0);
+    let scrap = false;
+    if (!kt.milestones.yarnScrap) {
+      const row = await itemBoxTake(db, "毛糸の切れ端");
+      if (row) {
+        scrap = true;
+        n += 1;
+        kt.milestones.yarnScrap = opts.localDate;
+      }
+    }
+    kt.thread += n;
+    ktDirty = true;
+    gainSkillXp(misc, rakasha.id, "cooking");
+    miscDirty = true;
+    const out = await genEventDialogue(ctx, {
+      participants: [rakasha],
+      situation: `らかしゃが、ほぐした繊維をよって、糸を紡いでいる場面。${scrap ? "持ち物箱にあった「毛糸の切れ端」もつないで使った。" : ""}おっとり丁寧に、くるくると。短い一言を1行。`,
+      phase,
+      weather,
+      fallback: {
+        narration: `らかしゃが繊維をよって、糸を紡いだ。${scrap ? "持ち物箱の毛糸の切れ端も、つないで糸にした。" : ""}`,
+        lines: [{ speaker: "rakasha", text: "くるくる…ゆっくり紡げば、ちゃんと糸になりますね。" }],
+      },
+    });
+    newEvents.push(await addLog(db, "weave", `糸紡ぎ：🧵糸 +${n}`, out.narration, out.lines, ["rakasha"]));
+    didEvent = true;
+    return true;
+  };
+
   const doWeave = async () => {
     if (!frontier || phase === "night" || !buildUnlocked(buildStage, "workbench")) return false;
     const rakasha = awake.find((r) => r.id === "rakasha");
-    const lucky = fortuneOn("weave");
     if (kt.fiber < 2 || !rakasha) {
       if (outdoorAwake.length === 0) return false;
       const gatherer = outdoorAwake.find((r) => r.id === "rakasha") ?? pick(outdoorAwake);
-      const n = 2 + (Math.random() < 0.4 ? 1 : 0) + (lucky ? 1 : 0);
-      kt.fiber += n;
-      ktDirty = true;
-      gainSkillXp(misc, gatherer.id, "observing");
-      miscDirty = true;
-      const out = await genEventDialogue(ctx, {
-        participants: [gatherer],
-        situation: `${NAMES[gatherer.id as ResidentId]}が川べりや草原で、からむしや麻のような丈夫な草の茎を集めて、繊維をとっている場面。布を作るための最初の一歩。短い一言を1行。`,
-        phase,
-        weather,
-        fallback: {
-          narration: `${NAMES[gatherer.id as ResidentId]}が丈夫な草の茎を集めて、繊維をとった。布づくりの最初の一歩。`,
-          lines: [{ speaker: gatherer.id, text: gatherer.id === "rakasha" ? "この茎、ほぐすと丈夫な糸になりそうです…。" : "らかしゃー、この草、布になるんだって！" }],
-        },
-      });
-      newEvents.push(await addLog(db, "weave", `繊維あつめ：🌾繊維 +${n}`, out.narration, out.lines, [gatherer.id]));
-      didEvent = true;
-      return true;
+      return gatherFiberStep(gatherer);
     }
     if (kt.thread < 2) {
-      kt.fiber -= 2;
-      let n = 1 + (lucky ? 1 : 0);
-      let scrap = false;
-      if (!kt.milestones.yarnScrap) {
-        const row = await itemBoxTake(db, "毛糸の切れ端");
-        if (row) {
-          scrap = true;
-          n += 1;
-          kt.milestones.yarnScrap = opts.localDate;
-        }
-      }
-      kt.thread += n;
-      ktDirty = true;
-      gainSkillXp(misc, rakasha.id, "cooking");
-      miscDirty = true;
-      const out = await genEventDialogue(ctx, {
-        participants: [rakasha],
-        situation: `らかしゃが、ほぐした繊維をよって、糸を紡いでいる場面。${scrap ? "持ち物箱にあった「毛糸の切れ端」もつないで使った。" : ""}おっとり丁寧に、くるくると。短い一言を1行。`,
-        phase,
-        weather,
-        fallback: {
-          narration: `らかしゃが繊維をよって、糸を紡いだ。${scrap ? "持ち物箱の毛糸の切れ端も、つないで糸にした。" : ""}`,
-          lines: [{ speaker: "rakasha", text: "くるくる…ゆっくり紡げば、ちゃんと糸になりますね。" }],
-        },
-      });
-      newEvents.push(await addLog(db, "weave", `糸紡ぎ：🧵糸 +${n}`, out.narration, out.lines, ["rakasha"]));
-      didEvent = true;
-      return true;
+      return spinThreadStep(rakasha);
     }
     kt.thread -= 2;
     const order = ["mekabu", "mozuku", "mitora", "nox", "rakasha"];
@@ -9446,6 +9872,21 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     await saveResident(db, rakasha);
     didEvent = true;
     return true;
+  };
+
+  // --- 糸紡ぎだけ (a direct "make thread" ask — a world prompt or
+  // debug force): spin thread NOW, not whichever step the chain
+  // happens to sit on. Unlike doWeave this never stops at gathering
+  // and never moves on to weaving cloth: if the fiber stock is
+  // short, らかしゃ first gathers stems herself and then spins
+  // with what she brought back, so the ask ends with thread in
+  // hand (both steps file their own diary entries, as usual).
+  const doSpin = async () => {
+    if (!frontier || phase === "night" || !buildUnlocked(buildStage, "workbench")) return false;
+    const rakasha = awake.find((r) => r.id === "rakasha");
+    if (!rakasha) return false;
+    if (kt.fiber < 2) await gatherFiberStep(rakasha);
+    return spinThreadStep(rakasha);
   };
 
   // --- みとらの探検: beyond the cave — the deep woods, the river's
@@ -10335,6 +10776,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       case "hut": await doHut(); break;
       case "craft": await doCraft(); break;
       case "weave": await doWeave(); break;
+      case "spin": await doSpin(); break;
       case "fiber": await doFiber(); break;
       case "explore": await doExplore(true); break;
       case "fortune": await doFortune(true); break;
@@ -11545,6 +11987,17 @@ function detectWorldIntent(prompt: string, frontier: boolean): WorldIntent {
   } else if (/採集|きのみ|木の実|山菜|きのこ|キノコ/.test(prompt)) {
     intent.activity = frontier ? "forage" : "pickup";
     intent.activityLabel = "採集";
+  } else if (/糸を紡|糸紡ぎ|糸作り|糸を作|糸つく|糸にして/.test(prompt) && frontier) {
+    // 糸作って: thread itself, not the whole cloth chain — a
+    // dedicated spin dispatch (doSpin), so the ask ends with
+    // thread made even when the chain is sitting on the weaving
+    // step (where plain 布づくり would weave a blanket instead).
+    // Sits above the 繊維 branch: an explicit thread-making ask
+    // names its product, where bare 繊維 only names the material.
+    intent.activity = "spin";
+    intent.activityLabel = "糸紡ぎ";
+    intent.gate = "workbench";
+    intent.gateName = "作業台";
   } else if (/繊維/.test(prompt)) {
     // Fiber for the cloth chain: its own gathering trip (a work
     // job), never the generic 集めて → pickup round below — the
@@ -11618,9 +12071,10 @@ function detectWorldIntent(prompt: string, frontier: boolean): WorldIntent {
 // the two passes from fighting:
 //   1. Canon hard guards win over everything — 木の実・きのみ is
 //      always gathering (never logging), an explicit 石拾い・石集め
-//      is always stone-gathering. Those disambiguations were fixed
-//      by hand after real misroutes; they are not the judge's to
-//      undo.
+//      is always stone-gathering, and an explicit 糸作り・糸紡ぎ is
+//      always thread-spinning (never mere fiber gathering). Those
+//      disambiguations were fixed by hand after real misroutes;
+//      they are not the judge's to undo.
 //   2. A high-confidence judged activity wins over the keyword
 //      pass: the judge sees the object and the context (「作って」
 //      with food is cooking, with a building is construction),
@@ -11640,7 +12094,7 @@ const worldIntentJudgeSchema = z.object({
   activity: z.enum([
     "none", "fishing", "farm", "cooking", "building", "hideandseek", "tag",
     "cave", "explore", "forage", "logging", "stone", "pickup", "fiber",
-    "snowman", "nap", "craft", "weave", "fortune",
+    "snowman", "nap", "craft", "weave", "spin", "fortune",
   ]),
   weather: z.enum(["none", "sunny", "rain", "snow"]),
   rainbow: z.boolean(),
@@ -11677,6 +12131,7 @@ async function judgeWorldIntent(
         "- pickup: 落ち物を拾う・ものを集める・探し物・宝探し（対象が木・石・食べ物でない汎用の収集）",
         "- snowman: 雪だるまを作る / nap: お昼寝・休んで寝る",
         "- craft: 工作・道具作り（斧や道具など小物を作る）/ weave: 布を織る・布作り / fortune: ノクスに占ってもらう",
+        "- spin: 糸を紡ぐ・糸を作る（布の材料になる糸そのものを作ること。布や毛布を織るのは weave、繊維を採ってくるだけなら fiber）",
         "判定の優先順位と注意:",
         "- 対象物が決め手: 「作って」でも対象が食事なら cooking、建物・施設なら building、道具・小物なら craft、雪だるまなら snowman。対象が木・枝なら logging、石なら stone、食べられる自然のものなら forage",
         "- 木の実・きのみは forage であって logging ではない",
@@ -11731,6 +12186,10 @@ function intentFromSemantic(
       return frontier
         ? mk("weave", "布づくり", "workbench", "作業台")
         : { intent: {}, unfulfilledLabel: "布づくり" };
+    case "spin":
+      return frontier
+        ? mk("spin", "糸紡ぎ", "workbench", "作業台")
+        : { intent: {}, unfulfilledLabel: "糸紡ぎ" };
     case "fortune":
       return frontier ? mk("fortune", "ノクスの占い") : { intent: {}, unfulfilledLabel: "占い" };
     default: return { intent: {} };
@@ -11759,6 +12218,7 @@ async function resolveWorldIntent(
   let guard: SemanticActivity | null = null;
   if (/木の実|きのみ|キノミ/.test(prompt)) guard = "forage";
   else if (/石拾い|石集め|石を拾|石を集め/.test(prompt)) guard = "stone";
+  else if (/糸を紡|糸紡ぎ|糸作り|糸を作|糸つく/.test(prompt)) guard = "spin";
   else if (/繊維/.test(prompt)) guard = "fiber";
 
   let unfulfilledLabel: string | null = null;
@@ -12438,8 +12898,8 @@ async function applyJudgedGift(
 
 // ------------------------------------------------- talk directives
 // A clear action instruction inside a one-to-one talk （寝なさい・
-// 起きて・食べて・こっち来て) must change the world, not only the
-// reply. The reply-only pattern is the failure this guards against:
+// 起きて・食べて・こっち来て・糸作って) must change the world, not
+// only the reply. The reply-only pattern is the failure this guards against:
 // 「寝なさい」 answered with おやすみ lines while the resident
 // stayed awake — and could be picked up a minute later, wide awake
 // and shouting. The line between an instruction and ordinary chat
@@ -12447,16 +12907,17 @@ async function applyJudgedGift(
 // it on their own, everything else goes to the model judge, and a
 // failed judgment means no directive (plain chat — a state change
 // is never guessed).
-type TalkDirective = "sleep" | "wake" | "eat" | "come";
+type TalkDirective = "sleep" | "wake" | "eat" | "come" | "spin";
 
 const talkDirectiveSchema = z.object({
-  directive: z.enum(["sleep", "wake", "eat", "come", "none"]),
+  directive: z.enum(["sleep", "wake", "eat", "come", "spin", "none"]),
 });
 
 async function judgeTalkDirective(ctx: Ctx, message: string): Promise<TalkDirective | null> {
   if (/寝なさい|寝て|眠って|眠りなさい|寝る時間|もう寝/.test(message)) return "sleep";
   if (/起きて|起きなさい|目を覚ま|目覚め/.test(message)) return "wake";
   if (/こっち(に)?来て|こっち来|おいで|近くに来て/.test(message)) return "come";
+  if (/糸を紡|糸紡ぎ|糸作って|糸を作って|糸作り|糸を作る|糸つくって|糸にして/.test(message)) return "spin";
   try {
     const out = await ctx.inference.complete(
       [
@@ -12466,6 +12927,7 @@ async function judgeTalkDirective(ctx: Ctx, message: string): Promise<TalkDirect
         "- wake: 起きる・目覚めるよう促す指示",
         "- eat: 今ある食べ物を、今その場で食べるよう促す指示（料理を作る依頼、食べ物の感想・質問は none）",
         "- come: 自分のいる場所（庭）へ来る・出てくるよう促す指示",
+        "- spin: 糸を紡ぐ・糸を作るよう頼む指示（糸そのものを作る依頼。布や毛布を織る依頼、糸についての質問・感想は none）",
         "- none: 雑談・質問・感想・挨拶・願望など、上記以外すべて",
         "迷ったら none を選んでください。",
       ].join("\n"),
@@ -12545,7 +13007,7 @@ export const Actions = {
   }),
 
   talkToCharacter: defineAction({
-    description: "The user speaks to one resident; the resident replies in character and the exchange is saved to the diary. A clear action instruction in the message （寝なさい・起きて・食べて・こっち来て — judged semantically, with decisive imperative keyword forms settled directly) is executed for real before the reply is written: sleep starts an actual nap span (or sends a night owl back to bed for the night via applyTonight), wake clears a nap / records a startled span / pulls the morning wake-up forward, eat consumes a real pantry item and restores hunger, and come records a real outing span that moves the resident into the garden. When the instruction cannot be carried out (already asleep, collapsed and unwakeable, too full, no food in the pantry, already outside), the state is left alone and the reply says so — the diary never claims an action that did not happen. Ordinary chat and feelings stay words-only. The optional bystander is cast only from residents at the same place as the target who are not collapsed (a collapsed resident never joins another's conversation); a same-place resident in ordinary sleep may join as sleep-talk only, never as an awake observer.",
+    description: "The user speaks to one resident; the resident replies in character and the exchange is saved to the diary. A clear action instruction in the message （寝なさい・起きて・食べて・こっち来て・糸作って — judged semantically, with decisive imperative keyword forms settled directly) is executed for real before the reply is written: sleep starts an actual nap span (or sends a night owl back to bed for the night via applyTonight), wake clears a nap / records a startled span / pulls the morning wake-up forward, eat consumes a real pantry item and restores hunger, come records a real outing span that moves the resident into the garden, and a thread-making ask （糸作って・糸を紡いで） to らかしゃ makes her really spin thread into the frontier cloth stock — the tick's own spin step run on the spot (fiber −2 → thread +1, the yarn-scrap bonus included; when the fiber stock is short she gathers stems first and then spins, filing the usual 繊維あつめ / 糸紡ぎ diary entries). When the instruction cannot be carried out (already asleep, collapsed and unwakeable, too full, no food in the pantry, already outside, a spin ask to anyone but らかしゃ, or no workbench / cloth chain yet), the state is left alone and the reply says so — the diary never claims an action that did not happen. Ordinary chat and feelings stay words-only. The optional bystander is cast only from residents at the same place as the target who are not collapsed (a collapsed resident never joins another's conversation); a same-place resident in ordinary sleep may join as sleep-talk only, never as an awake observer.",
     request: z.object({
       characterId: z.enum(RESIDENT_IDS),
       message: z.string().trim().min(1).max(200),
@@ -12790,6 +13252,82 @@ export const Actions = {
             forcedFallback = {
               narration: `${name}が庭へ出てきた。`,
               lines: [{ speaker: args.characterId, text: COME_FALLBACKS[args.characterId] }],
+            };
+          }
+        }
+      } else if (directive === "spin") {
+        // 糸作って: thread-spinning is らかしゃ's work, and being
+        // asked must move the real stock (繊維→糸), exactly as the
+        // tick's own spin step does — same costs, same diary
+        // entries. When the fiber stock is short she gathers stems
+        // first and spins with what she brought back, so the ask
+        // still ends with thread made. Every other outcome is
+        // stated honestly and changes nothing.
+        if (args.characterId !== "rakasha") {
+          directiveNote = `実際に起きたこと: 糸紡ぎはらかしゃの仕事で、${name}は糸を紡げなかった。紡いだとは絶対に書かず、「らかしゃに頼んでみて」という旨の返事にすること。`;
+        } else if (collapsed) {
+          directiveNote = `実際に起きたこと: らかしゃは元気切れで深く眠っていて（気絶）、糸は紡げなかった。紡いだとは書かない。`;
+        } else if (sleeping) {
+          directiveNote = `実際に起きたこと: らかしゃは眠っていて、糸は紡げなかった。紡いだとは書かず、眠ったままの様子として書くこと。`;
+        } else if (tick.phase === "night") {
+          directiveNote = `実際に起きたこと: 夜は糸紡ぎもお休みで、らかしゃは糸を紡がなかった。紡いだとは書かず、「明日ね」という旨の返事にすること。`;
+        } else {
+          const kt = await loadKaitaku(db);
+          if (kt.cycle === 0) {
+            directiveNote = `実際に起きたこと: 今の庭には布づくりの仕組み（繊維から糸を紡ぐ暮らし）がなく、らかしゃは糸を紡げなかった。紡いだとは書かない。`;
+          } else if (!buildUnlocked(tick.buildStage, "workbench")) {
+            directiveNote = `実際に起きたこと: まだ作業台がないので、らかしゃは糸を紡げなかった。紡いだとは書かず、「作業台ができたら紡ぐね」という旨の返事にすること。`;
+          } else {
+            const [spinSt] = await db.select().from(schema.worldState).limit(1);
+            const spinMisc = parseMisc(spinSt?.miscState);
+            const lucky =
+              !!kt.fortune && kt.fortune.day === args.localDate && kt.fortune.act === "weave";
+            let gathered = 0;
+            if (kt.fiber < 2) {
+              gathered = 2 + (Math.random() < 0.4 ? 1 : 0) + (lucky ? 1 : 0);
+              kt.fiber += gathered;
+              gainSkillXp(spinMisc, "rakasha", "observing");
+              await addLog(
+                db,
+                "weave",
+                `繊維あつめ：🌾繊維 +${gathered}`,
+                "らかしゃが丈夫な草の茎を集めて、繊維をとった。糸を紡ぐための準備。",
+                [{ speaker: "rakasha", text: "糸を紡ぐ前に、まず繊維を集めてきますね。" }],
+                ["rakasha"],
+              );
+            }
+            kt.fiber -= 2;
+            let spun = 1 + (lucky ? 1 : 0);
+            let scrap = false;
+            if (!kt.milestones.yarnScrap) {
+              const row = await itemBoxTake(db, "毛糸の切れ端");
+              if (row) {
+                scrap = true;
+                spun += 1;
+                kt.milestones.yarnScrap = args.localDate;
+              }
+            }
+            kt.thread += spun;
+            gainSkillXp(spinMisc, "rakasha", "cooking");
+            await saveKaitaku(db, kt);
+            if (spinSt) {
+              await db
+                .update(schema.worldState)
+                .set({ miscState: JSON.stringify(spinMisc) })
+                .where(eq(schema.worldState.id, 1));
+            }
+            await addLog(
+              db,
+              "weave",
+              `糸紡ぎ：🧵糸 +${spun}`,
+              `らかしゃが繊維をよって、糸を紡いだ。${scrap ? "持ち物箱の毛糸の切れ端も、つないで糸にした。" : ""}`,
+              [{ speaker: "rakasha", text: "くるくる…ゆっくり紡げば、ちゃんと糸になりますね。" }],
+              ["rakasha"],
+            );
+            directiveNote = `実際に起きたこと: らかしゃは頼まれて本当に糸を紡いだ（🧵糸 +${spun}）。${gathered > 0 ? `繊維が足りなかったので、先に草の茎を集めて繊維を${gathered}ぶん取ってから紡いだ。` : ""}紡ぎたての糸を見せながら、嬉しそうに報告する返事にすること。`;
+            forcedFallback = {
+              narration: `らかしゃが繊維をよって、糸を紡いだ。`,
+              lines: [{ speaker: "rakasha", text: "できましたよ。くるくる紡いだ糸、見てください。" }],
             };
           }
         }
@@ -13633,7 +14171,7 @@ export const Actions = {
   }),
 
   postWorldPrompt: defineAction({
-    description: "The user posts a prompt to the whole garden (weather, an event, a wish); the world reacts with a short scene saved to the diary. The wish's intent is judged semantically (a model judgment merged with the keyword pass under fixed priority rules), so phrasing variants — ご飯作って・何か食べて・魚を釣ってきて — still count: a prompt asking for a concrete activity （釣り・畑仕事・料理・工事・かくれんぼ・おにごっこ・拾い物・石拾い・小枝集め・木集め・伐採・採集・探検・洞窟・雪だるま・お昼寝・工作・布づくり・占い） runs that activity as a real event through the land's own machinery (participants, item box, pantry, materials, progress), and a prompt naming the sky （雨・雪・晴れ・虹・流れ星） changes the world's actual weather state for the day. A request no event can honour gets an honest could-not reaction; the diary scene only ever claims what really happened. The prompt's own diary row is filed before anything it triggers runs (its reaction text is filled in afterwards), so in the newest-first diary a cause never sorts after its effect. A clear go-to-sleep instruction is likewise executed rather than merely answered: everyone genuinely awake goes to sleep for real (nap spans by day, tonight's bed for the night owls), and an explicit wake instruction in the morning pulls the woken residents' wake-up forward in state as well as in the scene. A resident left behind by a fired activity because they are worn out (energy nearly 0 — not collapsed, but their body will not follow) answers in that vein: that they wanted to go but are too tired to move and will rest / cheer from here, never as if they had joined in. Gathering work （伐採・採集・洞窟探検・釣り・探検） is the one exception to the instant pattern: the prompt only starts a job — everyone who is free goes out together on a real outing span (anyone asleep, collapsed or worn out stays behind; being busy is a fine excuse), the prompt's own scene narrates the setting-out and never the results, and the haul (materials / pantry / finds) plus the work's own diary entry land minutes later, when a tick at or after the job's due time runs the event for real. While a job is pending, another gathering wish starts nothing and the scene honestly says the crew is already out working. A wish naming something that warms the body （湯たんぽ・毛布・カイロ・温かい飲み物） or asking to warm the residents is a delivery, not an activity: the thing is actually delivered before the scene is written — everyone asleep and everyone carrying the さむい status receives it （さむい lifted, the あったか status granted for the night, chill minutes reset; on a mild day with nobody asleep or cold it is shared with everyone awake), the item itself is left in the item box as せんせいのお届け物, and each warmed sleeper keeps a resident memory of it. Sleepers are warmed in their sleep, never woken by the delivery.",
+    description: "The user posts a prompt to the whole garden (weather, an event, a wish); the world reacts with a short scene saved to the diary. The wish's intent is judged semantically (a model judgment merged with the keyword pass under fixed priority rules), so phrasing variants — ご飯作って・何か食べて・魚を釣ってきて — still count: a prompt asking for a concrete activity （釣り・畑仕事・料理・工事・かくれんぼ・おにごっこ・拾い物・石拾い・小枝集め・木集め・伐採・採集・探検・洞窟・雪だるま・お昼寝・工作・布づくり・糸紡ぎ・占い） runs that activity as a real event through the land's own machinery (participants, item box, pantry, materials, progress) — a thread-making ask （糸作って・糸を紡いで） is its own activity, not the whole cloth chain: らかしゃ spins thread specifically (gathering fiber first when the stock is short), and never weaves cloth instead, and a prompt naming the sky （雨・雪・晴れ・虹・流れ星） changes the world's actual weather state for the day. A request no event can honour gets an honest could-not reaction; the diary scene only ever claims what really happened. The prompt's own diary row is filed before anything it triggers runs (its reaction text is filled in afterwards), so in the newest-first diary a cause never sorts after its effect. A clear go-to-sleep instruction is likewise executed rather than merely answered: everyone genuinely awake goes to sleep for real (nap spans by day, tonight's bed for the night owls), and an explicit wake instruction in the morning pulls the woken residents' wake-up forward in state as well as in the scene. A resident left behind by a fired activity because they are worn out (energy nearly 0 — not collapsed, but their body will not follow) answers in that vein: that they wanted to go but are too tired to move and will rest / cheer from here, never as if they had joined in. Gathering work （伐採・採集・洞窟探検・釣り・探検） is the one exception to the instant pattern: the prompt only starts a job — everyone who is free goes out together on a real outing span (anyone asleep, collapsed or worn out stays behind; being busy is a fine excuse), the prompt's own scene narrates the setting-out and never the results, and the haul (materials / pantry / finds) plus the work's own diary entry land minutes later, when a tick at or after the job's due time runs the event for real. While a job is pending, another gathering wish starts nothing and the scene honestly says the crew is already out working. A wish naming something that warms the body （湯たんぽ・毛布・カイロ・温かい飲み物） or asking to warm the residents is a delivery, not an activity: the thing is actually delivered before the scene is written — everyone asleep and everyone carrying the さむい status receives it （さむい lifted, the あったか status granted for the night, chill minutes reset; on a mild day with nobody asleep or cold it is shared with everyone awake), the item itself is left in the item box as せんせいのお届け物, and each warmed sleeper keeps a resident memory of it. Sleepers are warmed in their sleep, never woken by the delivery.",
     request: z.object({
       prompt: z.string().trim().min(1).max(200),
       localHour: z.number().int().min(0).max(23),
@@ -13774,8 +14312,14 @@ export const Actions = {
       }
       const tick = await runTick(ctx, db, { localHour: args.localHour, localDate: args.localDate });
       const allNewEvents = [...(activityTick?.newEvents ?? []), ...tick.newEvents];
+      // A spin ask files under the diary kind "weave" (its entries
+      // are the chain's 糸紡ぎ / 繊維あつめ records); prefer the
+      // 糸紡ぎ entry itself when both steps ran.
       const firedEvent = intent.activity
-        ? allNewEvents.find((e) => e.kind === intent.activity)
+        ? intent.activity === "spin"
+          ? (allNewEvents.find((e) => e.kind === "weave" && e.title.includes("糸紡ぎ")) ??
+            allNewEvents.find((e) => e.kind === "weave"))
+          : allNewEvents.find((e) => e.kind === intent.activity)
         : undefined;
       const rainbowFired = rainbowWished && allNewEvents.some((e) => e.kind === "rainbow");
       const starFired = starWished && allNewEvents.some((e) => e.kind === "shootingstar");
@@ -14916,7 +15460,7 @@ export const Actions = {
   debugForceEvent: defineAction({
     description: "Debug: force one autonomous event to fire right now (conversation / cooking / fight / reconcile / party / fishing with a guaranteed big catch / hide-and-seek / tag / snowman / farm care / building / companion visit / afternoon nap / puddle play / shooting star, and on a frontier land: logging / forage / cave / smithing / preserve / boar / raw meal before the camp / twig hut / もづく's craft / らかしゃ's cloth / みとら's exploring / ノクス's fortune). Reports honestly when the event's own conditions prevent it.",
     request: z.object({
-      kind: z.enum(["conversation", "cooking", "fight", "reconcile", "party", "fishing", "hideandseek", "tag", "snowman", "farm", "building", "companion", "nap", "puddle", "shootingstar", "pickup", "peergift", "traveler", "shop", "birthday", "logging", "forage", "cave", "smithing", "preserve", "boar", "meal", "hut", "craft", "weave", "explore", "fortune"]),
+      kind: z.enum(["conversation", "cooking", "fight", "reconcile", "party", "fishing", "hideandseek", "tag", "snowman", "farm", "building", "companion", "nap", "puddle", "shootingstar", "pickup", "peergift", "traveler", "shop", "birthday", "logging", "forage", "cave", "smithing", "preserve", "boar", "meal", "hut", "craft", "weave", "spin", "explore", "fortune"]),
       localHour: z.number().int().min(0).max(23),
       localDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
     }),
@@ -14940,10 +15484,11 @@ export const Actions = {
         logging: "伐採", forage: "採集", cave: "洞窟探検（遺物確定・最深部のみ）", smithing: "鍛冶（道具の進化）",
         preserve: "保存食づくり", boar: "畑荒らし（畑と柵の工事中のみ）",
         meal: "そのまま食べる（焚き火の前のみ）", hut: "枝の簡易小屋（焚き火の前のみ）", craft: "もづくの工作",
-        weave: "らかしゃの布づくり（作業台のあと）", explore: "みとらの探検", fortune: "ノクスの占い",
+        weave: "らかしゃの布づくり（作業台のあと）", spin: "らかしゃの糸紡ぎ（作業台のあと）",
+        explore: "みとらの探検", fortune: "ノクスの占い",
       };
       // Some forced kinds file under a different diary kind.
-      const diaryKind = args.kind === "peergift" ? "gift" : args.kind === "birthday" ? "party" : args.kind;
+      const diaryKind = args.kind === "peergift" ? "gift" : args.kind === "birthday" ? "party" : args.kind === "spin" ? "weave" : args.kind;
       const entry = tick.newEvents.find((e) => e.kind === diaryKind) ?? null;
       const fired = !!entry;
       await debugLog(db, `イベント「${labels[args.kind]}」を強制発火した${fired ? "" : "（条件が合わず、発火しなかった）"}。`);

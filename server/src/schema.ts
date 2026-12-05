@@ -22,7 +22,7 @@ export const worldState = sqliteTable("world_state", {
   id: integer("id").primaryKey(),
   lastTickAt: integer("last_tick_at", { mode: "timestamp_ms" }).notNull(),
   lastEventAt: integer("last_event_at", { mode: "timestamp_ms" }).notNull(),
-  pendingReconcile: text("pending_reconcile"), // JSON {a,b,since} | null
+  pendingReconcile: text("pending_reconcile"), // JSON {a,b,shape?,theme?,trigger?,mediator?,teary?} | null
   nightKey: text("night_key"), // viewer-local date string of the current night roll
   nightOwls: text("night_owls").notNull().default("[]"), // JSON array of resident ids
   weather: text("weather"), // sunny | rain | snow — rolled once per viewer-local date
