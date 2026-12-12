@@ -10,8 +10,8 @@
 // User interactions (talk / gift / world prompt) also generate dialogue
 // through ctx.inference and move stats too.
 
-import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, asc, desc, eq, gt } from "drizzle-orm";
+import { defineAction, InferenceSchemaError, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
+import { and, asc, desc, eq, gt, inArray, notInArray, type SQL } from "drizzle-orm";
 import * as schema from "./schema";
 
 function getDb(ctx: Ctx) {
@@ -101,6 +101,7 @@ const residentOutSchema = z.object({
   energy: z.number(),
   mood: z.number(),
   bond: z.number(),
+  temperature: z.number(), // 体温 in ℃, 0.1 precision (barometer gauge)
   state: z.enum(["awake", "asleep", "nightowl", "startled"]),
   location: z.enum(["indoor", "tent", "outdoor"]),
   cold: z.boolean(), // 風邪気味 (caught sleeping out in the rain last night)
@@ -147,22 +148,44 @@ const memorySchema = z.object({
     // building's current adopted painting instead of a built-in one.
     slot: z.string().optional(),
     bgUrl: z.string().optional(), // adopted generated painting for `stage`, resolved per read
+    // For せんせい's illustrations (kind "illustration"): the stored
+    // blob key of the generated picture, and its URL resolved per
+    // read. The album card shows the picture itself instead of the
+    // pixel-sprite re-enactment other memories get.
+    imageKey: z.string().optional(),
+    imageUrl: z.string().optional(),
   }),
   created_at: z.string(),
 });
+
+// How many letters the page shows (newest first). getWorld sends only
+// these; the stored history (up to 30) stays in misc_state.
+const LETTERS_SHOWN = 6;
 
 const worldResponse = z.object({
   phase: z.enum(["morning", "day", "evening", "night"]),
   weather: z.enum(["sunny", "rain", "snow"]),
   forecast: z.enum(["sunny", "rain", "snow"]), // tomorrow's calendar weather roll
+  // The garden calendar （庭の暦） today: the garden's own month /
+  // day and season (the garden's year turns in 24 real days — see
+  // gardenDateOf). The header displays it and the garden's seasonal
+  // tint follows it.
+  garden: z.object({
+    month: z.number(),
+    day: z.number(),
+    season: z.enum(["spring", "summer", "autumn", "winter"]),
+    seasonLabel: z.string(),
+  }),
   rainbow: z.boolean(), // a rainbow appeared today (rain -> sunny transition)
   snowman: z.boolean(),
   // A companion （相棒） is visiting right now: which one, and whose
   // partner it is. Visitors have no stats and no sleep rolls.
   visitor: z.object({ kind: z.enum(["cat", "bot"]), ownerId: z.string() }).nullable(),
   napping: z.array(z.string()), // residents currently in an afternoon nap
+  resting: z.array(z.string()), // residents worn out and resting at home (おうちでひと休み)
   // Residents currently collapsed （気絶）: asleep where they fell
-  // (carriedBy ""), or at the bed spot a friend carried them to.
+  // (carriedBy ""), or at the bed spot a friend — or せんせい, via
+  // the おうち button (carriedBy "sensei") — carried them to.
   collapsed: z.array(z.object({ id: z.string(), carriedBy: z.string(), spot: z.string() })),
   // Residents in a big-crying fit right now (live span): who is
   // crying, which same-place friend is comforting them ("" = alone),
@@ -181,7 +204,10 @@ const worldResponse = z.object({
       shared: z.boolean(),
     }),
   ),
-  // Letters from residents to せんせい (newest first).
+  // Letters from residents to せんせい (newest first; the newest
+  // LETTERS_SHOWN only — what the letters section displays).
+  // lettersUnreplied counts every stored letter still awaiting a reply.
+  lettersUnreplied: z.number(),
   letters: z.array(
     z.object({
       id: z.number(),
@@ -196,7 +222,7 @@ const worldResponse = z.object({
   // A lost item glittering somewhere in the garden (tap to pick up).
   lostItem: z.object({ itemName: z.string(), spot: z.string() }).nullable(),
   // A small garden creature currently visiting.
-  creature: z.object({ kind: z.enum(["butterfly", "bird", "frog"]) }).nullable(),
+  creature: z.object({ kind: z.enum(["butterfly", "bird", "frog", "gull", "hermit", "crab", "fennec", "lizard", "sandbird"]) }).nullable(),
   // Promises between residents (pending ones first in display order).
   promises: z.array(
     z.object({
@@ -216,6 +242,13 @@ const worldResponse = z.object({
     planted: z.object({ name: z.string(), stage: z.number() }).nullable(),
     luck: z.record(z.string(), z.number()),
   }),
+  // Gifts waiting by a sleeping resident's pillow, not yet
+  // discovered (aggregated per item). The scene shows a 🎁 by the
+  // sleeper; the detail panel lists the pile.
+  pillowGifts: z.record(
+    z.string(),
+    z.array(z.object({ itemName: z.string(), count: z.number() })),
+  ),
   // The item box （持ち物箱）: found things with provenance. Gifts
   // are drawn from here and the pantry — nothing is bottomless.
   itemBox: z.array(
@@ -276,7 +309,14 @@ const worldResponse = z.object({
   deliveryUsedToday: z.boolean(),
   residents: z.array(residentOutSchema),
   affinities: z.array(z.object({ a: z.string(), b: z.string(), value: z.number() })),
+  // The diary: the newest LOG_HEAD entries in full (the first page),
+  // plus the id + kind of the newest LOG_MAX so the client can filter,
+  // count and page; older pages come from getLogEntries on demand.
+  // latestSpeech is the newest entry within LOG_MAX that has a resident
+  // line (the scenes' speech bubbles), whether or not it is in log.
   log: z.array(logEntrySchema),
+  logIndex: z.array(z.object({ id: z.number(), kind: z.string() })),
+  latestSpeech: logEntrySchema.nullable(),
   gifts: z.array(
     z.object({
       id: z.number(),
@@ -296,7 +336,10 @@ const worldResponse = z.object({
     }),
   ),
   counts: z.array(z.object({ characterId: z.string(), kind: z.string(), count: z.number() })),
+  // The album: the first page (ALBUM_HEAD) of cards in full, and every
+  // card id in display order; getAlbumCards resolves the rest on demand.
   memories: z.array(memorySchema),
+  albumIds: z.array(z.number()),
   // Building stages: how many projects are complete, the current
   // project's progress, and what has been built so far.
   build: z.object({
@@ -350,16 +393,81 @@ const worldResponse = z.object({
     // verified (the client drives the generate + verify actions).
     // A global stage id (cycle * 100 + stage).
     bgPending: z.number().nullable(),
+    // 描き直し: a user-requested repaint of the current stage's
+    // painting is in flight (bgPending is its stage) — the current
+    // painting stays on screen until the new one is adopted and
+    // anchor-measured. bgRedrawNote is the viewer's note for it;
+    // bgRedrawFailed says the last repaint gave up and the current
+    // painting stayed.
+    bgRedrawing: z.boolean(),
+    bgRedrawNote: z.string().nullable(),
+    bgRedrawFailed: z.boolean(),
+    // Local stage numbers whose served painting needs its layout
+    // (re)measured: anchors never measured on THIS painting (missing,
+    // or left over from a painting it replaced), or a painting that
+    // should show the farm but whose anchors have no farm beds. The
+    // client measures the displayed one via remeasureStageAnchors.
+    bgMeasure: z.array(z.string()),
+    // Paintings to (re)measure by global stage id, with the URL to
+    // measure: the current land's bgMeasure stages, plus any stage a
+    // transition gate is waiting on (the next stage's painting, or
+    // the bare painting of a land whose departure is prepared) —
+    // those are not in bgUrls, which only covers the lived land.
+    // A `recovery` entry is a painting whose ordinary re-measure
+    // budget is spent but whose anchors are still unbound: the
+    // driver retries it slowly (server-gated cooldown + daily cap),
+    // and `recoveryTry` is how many recovery attempts it has already
+    // had today, so the driver can tell a fresh due-ness from the
+    // one it already fired.
+    bgMeasureGids: z.array(
+      z.object({ gid: z.number(), url: z.string(), recovery: z.boolean(), recoveryTry: z.number() }),
+    ),
+    // Anchor-measurement diagnostics per served painting (local stage
+    // key): whether the layout in force was measured on THIS painting
+    // (bound), how many measurement attempts this painting has spent,
+    // whether the automatic re-measure budget is used up, and the last
+    // failure's reason ("inference" = the vision call errored,
+    // "unusable" = it answered but nothing usable came back) with its
+    // time. failDetail refines an "inference" reason with the
+    // exception's safe classification ("schema" = the structured
+    // answer failed validation, "timeout" = the call ran out of
+    // time, …) so the two can be told apart. Lets the debug panel
+    // say "measurement failed — built-in layout in use" with the
+    // reason, instead of the fallback to the default layout staying
+    // silent.
+    bgAnchorDiag: z.record(
+      z.string(),
+      z.object({
+        bound: z.boolean(),
+        tries: z.number(),
+        capReached: z.boolean(),
+        failReason: z.enum(["inference", "unusable"]).nullable(),
+        failDetail: z.string().nullable(),
+        failAt: z.number().nullable(),
+        // Slow automatic recovery (for a cap-reached, still unbound
+        // painting): recovery attempts already made today, when the
+        // next one becomes due (epoch ms; null = none recorded for
+        // this painting), and whether today's recovery budget is
+        // spent.
+        recoveryCount: z.number(),
+        recoveryNextAt: z.number().nullable(),
+        recoveryCapped: z.boolean(),
+      }),
+    ),
     gid: z.number(), // the current global stage id
     unlocked: z.array(z.string()), // facility keys standing right now (garden + frontier keys)
   }),
   // 開拓編: which land the world is on and the frontier's state.
   kaitaku: z.object({
     cycle: z.number(), // 0 = the original garden
+    theme: z.enum(["forest", "seaside", "desert"]), // this land's theme （森の土地 / 海辺の入江 / 砂漠とオアシスの土地）, chosen at departure
     active: z.boolean(), // living on a frontier land right now
     unlocked: z.boolean(), // 「開拓に出る / 次の土地へ」 is offered
     naturalUnlocked: z.boolean(),
     unlockForce: z.boolean().nullable(),
+    // A departure that has been confirmed but not yet taken: the
+    // move waits until the new land's painting + anchors are ready.
+    departure: z.object({ theme: z.enum(["forest", "seaside", "desert"]) }).nullable(),
     day: z.number(), // 開拓N日目 (0 in the original garden)
     arrivedDay: z.string(),
     variant: z.number(),
@@ -369,7 +477,47 @@ const worldResponse = z.object({
     hutDay: z.string(), // when it went up ("" = never on this land)
     fortune: z.object({ act: z.string(), label: z.string(), by: z.string() }).nullable(), // ノクスの占い (today)
     cloth: z.object({ fiber: z.number(), thread: z.number(), cloth: z.number(), blankets: z.array(z.string()) }),
+    brew: z.object({
+      barrels: z.number(), // 立っている醸造樽の数 (0..上限)
+      maxBarrels: z.number(), // 樽の上限（3＋醸造小屋で+2）
+      fermenting: z.array(z.object({ drink: z.string(), readyDay: z.string() })), // 樽ごとに発酵中の仕込み
+      drinks: z.number(), // 持ち物箱で出番を待つ完成した飲み物の本数
+    }),
+    // 暮らしの工事: resident-proposed additions on a completed land.
+    life: z.object({
+      proposals: z.array(
+        z.object({
+          key: z.string(),
+          name: z.string(),
+          emoji: z.string(),
+          desc: z.string(),
+          proposer: z.string(),
+          needs: z.array(z.object({ key: z.string(), need: z.number(), have: z.number() })),
+        }),
+      ),
+      current: z
+        .object({
+          key: z.string(),
+          name: z.string(),
+          emoji: z.string(),
+          desc: z.string(),
+          proposer: z.string(),
+          progress: z.number(),
+          needs: z.array(z.object({ key: z.string(), need: z.number(), have: z.number() })),
+        })
+        .nullable(),
+      done: z.array(z.object({ key: z.string(), name: z.string(), emoji: z.string() })),
+    }),
     tentTier: z.number(), // the camp shelter's visual tier: 0 = branch-and-leaf lean-to (no cloth woven yet on this land), 1 = canvas tent
+    // おうちの段階開発 (cycle 3+ lands): the house's staged growth —
+    // stage = finished stages, stages = the three stage names.
+    house: z
+      .object({
+        stage: z.number(),
+        total: z.number(),
+        stages: z.array(z.object({ name: z.string(), emoji: z.string() })),
+      })
+      .nullable(),
     gadgets: z.array(z.string()),
     explored: z.array(z.string()),
     cleared: z.number(),
@@ -382,7 +530,7 @@ const worldResponse = z.object({
     needs: z.array(z.object({ key: z.string(), need: z.number(), have: z.number() })),
     completed: z.boolean(),
     completedDay: z.string(),
-    history: z.array(z.object({ cycle: z.number(), arrivedDay: z.string(), completedDay: z.string() })),
+    history: z.array(z.object({ cycle: z.number(), arrivedDay: z.string(), completedDay: z.string(), theme: z.enum(["forest", "seaside", "desert"]) })),
     // A gathering job in progress （作業中）: the crew is out
     // working; the haul lands at dueAt, not before.
     workJob: z.object({ kind: z.string(), label: z.string(), crew: z.array(z.string()), dueAt: z.number() }).nullable(),
@@ -401,7 +549,171 @@ const worldResponse = z.object({
 // ---------------------------------------------------------------- utils
 
 const clamp = (v: number) => Math.max(0, Math.min(100, Math.round(v)));
+
+// ------------------------------------------------------- body temperature
+// 体温バロメータ: each resident carries a body temperature, held in
+// hundredths of a degree (3650 = 36.50℃) so the slow drift stays
+// exact in integer math; the API exposes it rounded to 0.1℃.
+// Baseline / comfort centre is 36.5℃; the value is clamped to
+// 34.0–38.5℃. Zones for the gauge and the 🥶/🥵 markers: at or
+// below 35.4℃ the resident is さむい (cold), 35.5–37.2℃ is
+// ちょうどいい (comfortable), at or above 37.3℃ they are あつい
+// (hot). Far outside the comfort band the temperature also taxes
+// the body: the natural energy drain accelerates (×1.5 / ×2, see
+// TEMP_DRAIN_* below) — but temperature alone never faints anyone;
+// energy 0 stays the only road to a collapse. Temperature is never
+// written directly by events: it only
+// drifts, tick by tick, toward the environmental target computed in
+// runTick (see tempTargetOf there) at at most 0.5℃ per hour — and
+// at up to 1.0℃ per hour while resting at home under a roof, where
+// the body settles back sooner (see HOME_REST_RATE_PER_HOUR). The one
+// exception is a pond dunking （水落下）, which is part of the touch
+// handling itself: the dunk chills the body at once and leaves the
+// resident soaked, and the soaked window then lowers the drift
+// target in tempTargetOf until they dry (see below).
+const TEMP_BASE = 3650; // 36.5℃
+const TEMP_MIN = 3400; // 34.0℃
+const TEMP_MAX = 3850; // 38.5℃
+const TEMP_COLD = 3540; // ≤ 35.4℃: さむい
+const TEMP_HOT = 3730; // ≥ 37.3℃: あつい
+const TEMP_RATE_PER_HOUR = 50; // 0.5℃/h, in hundredths
+const SPLASH_TEMP_DROP = 60; // 水落下1回: −0.6℃ at once (hundredths)
+// 💦 水遊び: a resident whose body has run hot (あつい zone) can
+// cool off on their own by playing in the water — a longer soak
+// than a dunk, so the immediate chill is a touch deeper, and the
+// soaked window below then keeps the drift target low while they
+// dry, exactly as after a dunking.
+const WATERPLAY_TEMP_DROP = 80; // 水遊び1回: −0.8℃ at once (hundredths)
+const SOAKED_TARGET_DROP = 50; // びしょ濡れ中: drift target −0.5℃ (hundredths)
+const SOAKED_WINDOW_MS = 60 * 60_000; // soaked for 60 min after a dunking
+const SOAKED_DRY_WINDOW_MS = 30 * 60_000; // under a roof / at the fire it dries in 30 min
+// 🔥 焚き火のそば: beside the bonfire the drift target sits a full
+// +1.2℃ above what the weather alone would give (replacing the old
+// token +0.2℃), so even a rain / winter day outdoors can warm a
+// resident back into the comfort band at the fire — and while the
+// target is above the body, the warming runs at twice the usual
+// pace (1.0℃/h at most). Cooling at the fire keeps the normal rate.
+const FIRE_TARGET_BONUS = 120; // +1.2℃, in hundredths
+const FIRE_WARM_RATE_PER_HOUR = TEMP_RATE_PER_HOUR * 2; // 1.0℃/h
+// 🏠 おうちで休むと治りが早い: a resident resting under a roof
+// (asleep / napping / in a rest span / collapsed in the house or
+// the tent) recovers toward the indoor target at double the usual
+// pace (1.0℃/h) — a fever or a chill earned outside settles in
+// about half the time once they are tucked in at home. Merely
+// standing indoors while awake and active keeps the normal pace;
+// it is the resting that speeds the mending.
+const HOME_REST_RATE_PER_HOUR = TEMP_RATE_PER_HOUR * 2; // 1.0℃/h
+// 🔥🥵 火の上に持ち続ける: while せんせい holds a resident over the
+// bonfire itself (the client owns the held position and reports the
+// span through reportFireHold), the body heats FAST — about +1.0℃
+// per real minute, applied by the tick in real-time proportion —
+// under the usual 38.5℃ clamp, and the resident carries the
+// 🥵あちあち status for as long as they stay up there. Leaving the
+// fire removes the status; the gained heat stays. The sulk side
+// settles from the very first moment and then CONTINUOUSLY while
+// the hold lasts: the first rough touch settles the instant the
+// hold begins (0 s — being put over the fire is already hot, so
+// the anger starts at once, applied by reportFireHold as it opens
+// the span), and every further full 15 s over the fire settles
+// one more in the existing すね積み streak (tier + mood cost),
+// applied by the tick as each 15 s boundary passes — 0 s = 1,
+// 15 s = 2, 30 s = 3 settlements, so a 30 s roast already reaches
+// tier 3 (💢ぷんぷん) and 45 s is four — and letting go settles
+// nothing extra (the unsettled remainder is simply forgiven,
+// never double-counted). No burns, no injuries: the clamp and
+// the hot band's energy drain are the only teeth, exactly as the
+// design settled.
+const FIRE_HOLD_RATE_PER_HOUR = 6000; // +1.0℃/min, in hundredths per hour
+const FIRE_HOLD_STREAK_MIN_MS = 15_000; // the opening instant plus each full 15 s held over the fire → one rough touch each
+const FIRE_HOLD_STALE_MS = 10 * 60_000; // a hold span whose close report never arrived is dropped after 10 min
+const FIRE_HOLD_MOOD_BASE = 5; // one rough touch's base mood cost (the dizzy / splash scale)
+const clampTemp = (v: number) => Math.max(TEMP_MIN, Math.min(TEMP_MAX, Math.round(v)));
+// 体温×元気ドレイン: temperature ALONE never faints anyone — the
+// only road to a collapse stays energy reaching 0. What an extreme
+// temperature does is make the natural energy drain run faster
+// (寒さ・暑さで体力を消耗する): at or below 35.0℃ / at or above
+// 37.5℃ the awake + night-owl drain is ×1.5, and at or below
+// 34.5℃ / at or above 38.0℃ it is ×2. The multiplier is applied to
+// the drain amount inside the tick's segment billing, BEFORE the
+// night-owl floor guard clamps it, so every existing protection
+// (OWL_ENERGY_FLOOR, sleep recovery, the slept-through floor)
+// keeps working exactly as before. The 34.5 / 38.0 lines are also
+// the gauge's 危険 (danger) lines on the client.
+const TEMP_DRAIN_COLD = 3500; // ≤ 35.0℃: drain ×1.5
+const TEMP_DRAIN_COLD_SEVERE = 3450; // ≤ 34.5℃: drain ×2 (危険域)
+const TEMP_DRAIN_HOT = 3750; // ≥ 37.5℃: drain ×1.5
+const TEMP_DRAIN_HOT_SEVERE = 3800; // ≥ 38.0℃: drain ×2 (危険域)
+const tempDrainMult = (temp: number): number => {
+  if (temp <= TEMP_DRAIN_COLD_SEVERE || temp >= TEMP_DRAIN_HOT_SEVERE) return 2;
+  if (temp <= TEMP_DRAIN_COLD || temp >= TEMP_DRAIN_HOT) return 1.5;
+  return 1;
+};
 const pick = <T,>(arr: readonly T[]): T => arr[Math.floor(Math.random() * arr.length)] as T;
+
+// Fixed-line pools （固定文レパートリー): a canned line for a situation
+// may be a single string or a pool of variants in the resident's own
+// voice. pickLine draws from a shuffle bag: every variant in the pool
+// is heard once before any of them repeats, and the first draw of a
+// fresh bag never repeats the last line of the previous one. (Plain
+// random-with-no-immediate-repeat cycled a 3-line pool visibly —
+// せんせい's 「あんまり増えてない気がする」, 2026-12-11.) The pools
+// themselves keep their original line first; the extra variants are
+// merged in by addLineVariants and its siblings in the
+// 固定文レパートリー sections further down.
+type LinePool = string | readonly string[];
+const lastPickedFromBag = new WeakMap<readonly unknown[], unknown>();
+const pickBags = new WeakMap<readonly unknown[], unknown[]>();
+// Shuffle-bag draw over any variant pool (lines, dream scenes,
+// letters): every variant is used once before any repeats.
+function pickBag<T>(pool: readonly T[]): T {
+  if (pool.length <= 1) return pool[0] as T;
+  let bag = pickBags.get(pool) as T[] | undefined;
+  if (!bag || bag.length === 0) {
+    bag = [...pool];
+    for (let i = bag.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [bag[i], bag[j]] = [bag[j] as T, bag[i] as T];
+    }
+    // Draws pop from the end of the bag; keep the previous bag's
+    // last variant from opening the new one.
+    const last = lastPickedFromBag.get(pool);
+    if (last !== undefined && bag[bag.length - 1] === last) {
+      [bag[0], bag[bag.length - 1]] = [bag[bag.length - 1] as T, bag[0] as T];
+    }
+    pickBags.set(pool, bag);
+  }
+  const drawn = bag.pop() as T;
+  lastPickedFromBag.set(pool, drawn);
+  return drawn;
+}
+const pickLine = (pool: LinePool): string =>
+  typeof pool === "string" ? pool : pickBag(pool);
+// A fallback line that draws from its pool only when its text is
+// actually read — i.e. only when generation failed and the fixed
+// line will be shown. Eager draws for fallbacks that generation
+// then replaced would burn shuffle-bag variants nobody ever heard.
+const lazyFixedLine = (speaker: string, pool: LinePool): Line => {
+  let drawn: string | undefined;
+  return {
+    speaker,
+    get text() {
+      drawn ??= pickLine(pool);
+      return drawn;
+    },
+  };
+};
+// Same lazy draw for object pools (dream scenes): the variant is
+// picked only when the fallback line is actually read.
+const lazyBagLine = <T,>(speaker: string, pool: readonly T[], textOf: (v: T) => string): Line => {
+  let drawn: string | undefined;
+  return {
+    speaker,
+    get text() {
+      drawn ??= textOf(pickBag(pool));
+      return drawn;
+    },
+  };
+};
 const shuffle = <T,>(arr: T[]): T[] => {
   const a = [...arr];
   for (let i = a.length - 1; i > 0; i--) {
@@ -410,6 +722,36 @@ const shuffle = <T,>(arr: T[]): T[] => {
   }
   return a;
 };
+
+// Best-effort paths (vision measurements, verification, the digest…)
+// fall back on failure by design; this leaves a trace in the runtime
+// log so a pass that fails every time is visible instead of silent.
+// Only the error's type name is logged — never its message, which
+// can embed request details.
+function noteSilentFailure(where: string, e: unknown): void {
+  const kind = e instanceof Error ? e.name : typeof e;
+  console.warn(`[hakoniwa] ${where} failed (${kind}); fell back`);
+}
+
+// Classify an inference failure into a short, safe code that may be
+// STORED (in the anchor-failure record) and shown in the debug panel:
+// "schema" for a structured-output validation failure, "timeout" /
+// "budget" / "cap" for this file's own inference-budget wrapper (its
+// messages are generated here and carry no request data — only the
+// classification is kept, never the message), otherwise the error's
+// bare type name. Lets a later reader tell a validation failure from
+// a timeout without the message or any request detail being kept.
+function inferenceErrorDetail(e: unknown): string {
+  if (InferenceSchemaError.is(e)) return "schema";
+  if (e instanceof Error) {
+    if (/inference timed out/.test(e.message)) return "timeout";
+    if (/inference budget spent/.test(e.message)) return "budget";
+    if (/daily visitor cap/.test(e.message)) return "cap";
+    const name = e.name.replace(/[^A-Za-z0-9_$.-]/g, "").slice(0, 40);
+    return name || "Error";
+  }
+  return typeof e;
+}
 
 function parseJson<T>(text: string, fallback: T): T {
   try {
@@ -434,7 +776,9 @@ function toLogOut(row: typeof schema.worldLog.$inferSelect): LogEntryOut {
 // ---------------------------------------------------------------- seed
 
 async function ensureSeeded(db: Db) {
-  const existing = await db.select().from(schema.worldState).limit(1);
+  // Existence check only: the full row carries every large JSON column
+  // (misc / kaitaku / paintings), and runTickInner reads it right after.
+  const existing = await db.select({ id: schema.worldState.id }).from(schema.worldState).limit(1);
   if (existing.length > 0) return;
   const now = new Date();
   await db.insert(schema.worldState).values({
@@ -452,6 +796,7 @@ async function ensureSeeded(db: Db) {
       hunger: 62 + Math.floor(Math.random() * 20),
       energy: 70 + Math.floor(Math.random() * 20),
       mood: 60 + Math.floor(Math.random() * 15),
+      temperature: TEMP_BASE,
     });
   }
   for (let i = 0; i < RESIDENT_IDS.length; i++) {
@@ -487,6 +832,14 @@ interface ResidentRow {
   energy: number;
   mood: number;
   bond: number;
+  temp: number; // 体温, hundredths of a degree (3650 = 36.50℃)
+  // Transient per-tick annotations for the generation context
+  // (statLine), set by runTick's temperature drift and never
+  // persisted: fireWarming = beside the bonfire with the drift
+  // target above the body (warming up at the fire right now);
+  // overFire = currently held over the bonfire itself by せんせい.
+  fireWarming?: boolean;
+  overFire?: boolean;
 }
 
 async function loadResidents(db: Db): Promise<ResidentRow[]> {
@@ -495,15 +848,15 @@ async function loadResidents(db: Db): Promise<ResidentRow[]> {
   return RESIDENT_IDS.map((id) => {
     const r = byId.get(id);
     return r
-      ? { id, hunger: r.hunger, energy: r.energy, mood: r.mood, bond: r.bond }
-      : { id, hunger: 70, energy: 80, mood: 65, bond: 50 };
+      ? { id, hunger: r.hunger, energy: r.energy, mood: r.mood, bond: r.bond, temp: clampTemp(r.temperature ?? TEMP_BASE) }
+      : { id, hunger: 70, energy: 80, mood: 65, bond: 50, temp: TEMP_BASE };
   });
 }
 
 async function saveResident(db: Db, r: ResidentRow) {
   await db
     .update(schema.residents)
-    .set({ hunger: clamp(r.hunger), energy: clamp(r.energy), mood: clamp(r.mood), bond: clamp(r.bond) })
+    .set({ hunger: clamp(r.hunger), energy: clamp(r.energy), mood: clamp(r.mood), bond: clamp(r.bond), temperature: clampTemp(r.temp) })
     .where(eq(schema.residents.id, r.id));
 }
 
@@ -770,17 +1123,36 @@ const WEATHER_LABEL: Record<Weather, string> = { sunny: "晴れ", rain: "雨", s
 
 const FISH_KINDS = ["あゆ", "ふな", "にじます", "こい", "わかさぎ", "やまめ"];
 const BIG_FISH = ["にじます", "こい", "やまめ"]; // 大物: a catch of these becomes a memory
-const CROP_KINDS = ["トマト", "にんじん", "かぼちゃ", "キャベツ", "だいこん"];
+// 海辺の入江: the sea is the larder — its own fish, its own shore
+// forage, and the sunken ship's relics (see SEA_RELICS below).
+const SEA_FISH = ["あじ", "さば", "いわし", "たい", "すずき", "あなご"];
+const SEA_BIG_FISH = ["たい", "すずき", "ぶり"]; // 大物: a catch of these becomes a memory
+const SEA_HAND_FISH = ["かに", "小さなあじ", "しらす", "えび"]; // 手づかみ at the shore
+const SEA_SMALL_FISH = ["あじ", "いわし", "しらす"];
+const SEA_OFFSHORE_FISH = ["かつお", "まぐろ"]; // 沖の魚 (the "upstream" slot, by boat)
+// 砂漠とオアシスの土地: the oasis spring is the larder — its own
+// fish in the spring, dates and cactus fruit on the palms, and the
+// ruins' relics (see DESERT_RELICS below).
+const DESERT_FISH = ["ティラピア", "泉の小魚", "泉ふな", "ひげ魚", "月魚", "砂底の小魚"];
+const DESERT_BIG_FISH = ["ティラピア", "月魚", "大泉魚"]; // 大物: a catch of these becomes a memory
+const DESERT_HAND_FISH = ["泉えび", "泉の小魚", "小さなティラピア", "沢がに"]; // 手づかみ at the spring
+const DESERT_SMALL_FISH = ["泉の小魚", "泉えび", "小さなティラピア"];
+const DESERT_OFFSHORE_FISH = ["地底湖の魚", "大泉魚"]; // 水源の魚 (the "upstream" slot, at the spring's source)
+const CROP_KINDS = ["トマト", "にんじん", "かぼちゃ", "キャベツ", "だいこん", "麦"];
 // 開拓編: what foraging brings back, and what the cave hides.
 const FORAGE_KINDS = ["どんぐり", "クルミ", "栗", "野いちご", "山ぶどう", "しいたけ", "なめこ", "ぜんまい", "よもぎ", "せり"];
+const SEA_FORAGE_KINDS = ["わかめ", "ひじき", "あおさ", "あさり", "しじみ", "はまぼうふう", "はまなすの実", "浜グミ", "もずく", "とろろ昆布"];
+const DESERT_FORAGE_KINDS = ["デーツ", "サボテンの実", "砂漠メロン", "砂漠のハーブ", "ヤシの実", "なつめ", "アロエの葉", "砂漠のミント"];
 // 開拓編 序盤（焚き火の前）: the woods mostly give fruit and nuts that
 // can be eaten just as they are. Mushrooms, ぜんまい, chestnuts and
 // acorns still turn up now and then, but they wait in the pantry for
 // the camp's fire.
 const EARLY_FORAGE = ["野いちご", "山ぶどう", "クルミ", "桑の実", "あけび", "グミの実", "せり", "よもぎ"];
+const SEA_EARLY_FORAGE = ["はまぼうふう", "はまなすの実", "浜グミ", "あさり", "わかめ", "もずく"];
+const DESERT_EARLY_FORAGE = ["デーツ", "砂漠メロン", "サボテンの実", "ヤシの実", "なつめ", "砂漠のハーブ"];
 // What can be eaten without a fire: the fruit / nuts / tender greens
 // above, and whatever small fish were caught by hand.
-const RAW_FORAGE = new Set([...EARLY_FORAGE, "こけもも", "やまもも", "さるなし"]);
+const RAW_FORAGE = new Set([...EARLY_FORAGE, ...SEA_EARLY_FORAGE, ...DESERT_EARLY_FORAGE, "こけもも", "やまもも", "さるなし", "砂丘ベリー", "大粒デーツ", "サボテンの花"]);
 // 手づかみ: before the first rod, only small fish can be caught by hand.
 const HAND_FISH = ["ふな", "どじょう", "小さなあゆ", "はや"];
 // 枝の簡易小屋: built from the early wood （小枝） before the camp.
@@ -803,14 +1175,52 @@ const EXPLORE_PLACES: Record<ExploreKey, { name: string; desc: string }> = {
   farshore: { name: "対岸", desc: "丸太橋を渡った先の、まだ誰も歩いていない対岸" },
   hill: { name: "丘の大木", desc: "開拓地を見渡せる丘の上の大木" },
 };
+// 海辺の入江: the same four outing slots, in the cove's geography —
+// the deep-water slot is a boat trip offshore instead of upstream.
+const SEASIDE_EXPLORE_PLACES: Record<ExploreKey, { name: string; desc: string }> = {
+  forest: { name: "岬の松林", desc: "入江を見渡せる岬の松林と、流木の積もった岩場" },
+  upstream: { name: "沖", desc: "小舟で漕ぎ出す沖。大きな魚の群れと、遠くに沈船の影" },
+  farshore: { name: "入江の向こう岸", desc: "桟橋を渡った先の、まだ誰も歩いていない岩場と砂浜" },
+  hill: { name: "岬の高台", desc: "入江を一望できる岬の高台" },
+};
+// 砂漠とオアシスの土地: the same four outing slots, in the oasis's
+// geography — the deep slot follows the water channel to the
+// spring's source instead of upstream / offshore.
+const DESERT_EXPLORE_PLACES: Record<ExploreKey, { name: string; desc: string }> = {
+  forest: { name: "ヤシの林", desc: "泉のほとりのナツメヤシの林と、古い石垣のある林" },
+  upstream: { name: "水源の岩場", desc: "水路をたどった先の、泉の水源の岩場と地下水の湧き口" },
+  farshore: { name: "砂丘の向こう", desc: "水路を渡った先の、砂丘の向こうの畑地と岩場" },
+  hill: { name: "遺跡の高台", desc: "遺跡の岩山の上、オアシスと砂丘を一望できる高台" },
+};
 const FOREST_RARE = ["たらの芽", "こしあぶら", "まいたけ"];
+const SEA_FOREST_RARE = ["岩のり", "ほや", "とこぶし"]; // 岬の松林〜岩場の珍味
+const DESERT_FOREST_RARE = ["大粒デーツ", "ヤシの新芽", "砂漠のトリュフ"]; // ヤシの林の珍味
 const UPSTREAM_FISH = ["いわな", "あまご"];
 const FARSHORE_FORAGE = ["こけもも", "やまもも", "さるなし"];
+const SEA_FARSHORE_FORAGE = ["岩のり", "うに", "さざえ"];
+const DESERT_FARSHORE_FORAGE = ["砂丘ベリー", "大粒デーツ", "サボテンの花"];
 // らかしゃの布小物（毛布が全員にいきわたったあと）: kept in the item box, giftable.
 const CLOTH_GOODS = ["布のハンカチ", "布の小物入れ", "布のリボン", "布のお守り袋"];
 const CAVE_LAYER_LABEL = ["", "入口", "鉱脈層", "最深部"];
 const CAVE_GEMS = ["水晶", "紫水晶", "琥珀"];
 const CAVE_FOSSILS = ["貝の化石", "葉っぱの化石", "小さな骨の化石"];
+// 海辺の入江: what the sea cave and the sunken ship hide instead.
+const SEA_CAVE_FINDS: { name: string; kind: string }[] = [
+  { name: "真珠", kind: "gem" },
+  { name: "アンモナイトの化石", kind: "fossil" },
+  { name: "貝の化石", kind: "fossil" },
+  { name: "きれいな貝殻", kind: "gem" },
+];
+// 砂漠とオアシスの土地: what the ruins' excavation pit hides instead.
+const DESERT_CAVE_FINDS: { name: string; kind: string }[] = [
+  { name: "砂漠のバラ", kind: "gem" },
+  { name: "古代魚の化石", kind: "fossil" },
+  { name: "貝の化石", kind: "fossil" },
+  { name: "きれいな石英", kind: "gem" },
+];
+// 砂漠とオアシスの土地: the ruins' cave layers, in the excavation's
+// own words （入口の広間 → 祭壇の間 → 星図の間）.
+const DESERT_CAVE_LAYER_LABEL = ["", "入口の広間", "祭壇の間", "星図の間"];
 // Relics of the old divided world （分割界）: kept on the field
 // guide's special page; めかぶ goes wild for every one of them.
 const RELICS: { name: string; desc: string }[] = [
@@ -822,9 +1232,101 @@ const RELICS: { name: string; desc: string }[] = [
   { name: "古いネジの小箱", desc: "大きさの違うネジがぎっしり詰まった金属の小箱" },
 ];
 
+// 海辺の入江: relics of the sea — things the sunken ship and the
+// tide kept. めかぶ goes just as wild for these.
+const SEA_RELICS: { name: string; desc: string }[] = [
+  { name: "錆びた舵輪", desc: "大きな船の舵輪。錆びて重いけれど、確かに船を進めてきた形をしている" },
+  { name: "ガラスの浮き玉", desc: "青緑色のガラスの玉。昔の漁の道具らしい。光に透かすと海の色" },
+  { name: "船の鐘のかけら", desc: "緑青のふいた真鍮の鐘。そっと揺らすと、今でも小さく鳴る" },
+  { name: "古い羅針盤", desc: "針がいつも同じ方角を指す羅針盤。誰かをどこかへ連れて行ったのかも" },
+  { name: "錨のかけら", desc: "大きな錨の先の部分。海の底で長く眠っていた重さがある" },
+  { name: "瓶入りの手紙", desc: "読めない文字の手紙が入ったガラスの瓶。どこか遠くから流れ着いた" },
+];
+
+// 砂漠とオアシスの土地: relics of the ruins — things the sand and
+// the excavation pit kept. めかぶ goes just as wild for these.
+const DESERT_RELICS: { name: string; desc: string }[] = [
+  { name: "砂に埋もれた歯車", desc: "砂の中から出てきた精密な歯車。乾いた砂に守られて、錆びずに残っていた" },
+  { name: "星図の石板", desc: "星の並びが刻まれた重い石板。遺跡の星図の間とつながる古代の記録らしい" },
+  { name: "古代のレンズ", desc: "分厚いガラスのレンズ。光を集めると、遠くの星まで届きそう" },
+  { name: "読めない碑文のタブレット", desc: "読めない文字がびっしり刻まれた粘土板。誰かの大切な記録だったのかも" },
+  { name: "古代の日時計", desc: "石に刻まれた日時計。影の落ち方が、今の太陽と少しだけずれている" },
+  { name: "ガラスの器", desc: "砂から掘り出された薄いガラスの器。割れずに残っていたのが奇跡みたい" },
+];
+
+// ------------------------------------------------------------ garden calendar
+// 庭の暦: the garden's year turns faster than the real one — one
+// garden year is 24 real days, one garden month is 2 real days
+// (30 garden days), so each real day advances the garden date by 15
+// garden days and a season turns every 6 real days. The anchor is
+// fixed: the real 2026-12-03 is the garden's December 1 (so the real
+// 2026-12-05 is already the garden's January 1, deep in winter; the
+// garden's spring begins around the real 12-09, its summer around
+// 12-15). Everything that depends on a season reads THIS calendar:
+// the weather roll (snow only in the garden's winter, the garden's
+// summer leaning to shower rain), the cold judgements, the seasonal
+// rites and the season named in generated context. Things tied to
+// real dates — diary dates, birthdays, fermentation and frontier
+// day counts — keep the real localDate and never consult this
+// calendar.
+const GARDEN_ANCHOR_REAL = "2026-12-03"; // = the garden's Dec 1
+const GARDEN_DAYS_PER_REAL_DAY = 15; // 30 garden days per 2 real days
+
+type GardenSeason = "spring" | "summer" | "autumn" | "winter";
+const GARDEN_SEASON_JA: Record<GardenSeason, string> = {
+  spring: "春",
+  summer: "夏",
+  autumn: "秋",
+  winter: "冬",
+};
+
+interface GardenDate {
+  year: number; // garden year (the anchor December belongs to year 0)
+  month: number; // 1..12
+  day: number; // 1..30
+  season: GardenSeason;
+}
+
+function gardenFromTotalDays(total: number): GardenDate {
+  const year = Math.floor(total / 360);
+  const doy = total - year * 360; // 0-based day of the garden year
+  const month = Math.floor(doy / 30) + 1;
+  const day = (doy % 30) + 1;
+  const season: GardenSeason =
+    month >= 3 && month <= 5
+      ? "spring"
+      : month >= 6 && month <= 8
+        ? "summer"
+        : month >= 9 && month <= 11
+          ? "autumn"
+          : "winter";
+  return { year, month, day, season };
+}
+
+// The garden date a real local date falls in. The anchor is
+// December 1, i.e. 330 garden days into its year (30-day months).
+function gardenDateOf(localDate: string): GardenDate {
+  const anchor = new Date(`${GARDEN_ANCHOR_REAL}T00:00:00`).getTime();
+  const t = new Date(`${localDate}T00:00:00`).getTime();
+  const realDays = Math.round((t - anchor) / 86_400_000);
+  return gardenFromTotalDays(330 + realDays * GARDEN_DAYS_PER_REAL_DAY);
+}
+
+// The garden's date for an instant, at sub-day resolution: garden
+// time runs 15x, so a full garden day sweeps past every 1.6 real
+// hours. Rites keyed to specific garden days （七夕 7/5-9) need
+// this — at whole-real-day steps the garden's day-of-month would
+// only ever land on 1 or 16 and such a rite could never match.
+function gardenNowOf(now: Date): GardenDate {
+  const anchor = new Date(`${GARDEN_ANCHOR_REAL}T00:00:00`).getTime();
+  const gardenMs = 330 * 86_400_000 + (now.getTime() - anchor) * GARDEN_DAYS_PER_REAL_DAY;
+  return gardenFromTotalDays(Math.floor(gardenMs / 86_400_000));
+}
+
 // Deterministic per-date weather roll (same date -> same weather for every
-// reader). Snow only in the real winter months (Dec-Feb) so it never looks
-// wrong; rain is possible any time of year.
+// reader). The season comes from the garden calendar: snow falls only in
+// the garden's winter; the garden's summer leans to rain (evening
+// showers, 夕立）; rain is possible in any season.
 function rollWeather(localDate: string): Weather {
   let h = 2166136261;
   for (let i = 0; i < localDate.length; i++) {
@@ -832,10 +1334,14 @@ function rollWeather(localDate: string): Weather {
     h = Math.imul(h, 16777619);
   }
   const r = ((h >>> 0) % 1000) / 1000;
-  const month = Number(localDate.slice(5, 7));
-  const winter = month === 12 || month === 1 || month === 2;
-  if (winter && r < 0.22) return "snow";
-  if (r < (winter ? 0.48 : 0.3)) return "rain";
+  const season = gardenDateOf(localDate).season;
+  if (season === "winter") {
+    if (r < 0.22) return "snow";
+    if (r < 0.48) return "rain";
+    return "sunny";
+  }
+  if (season === "summer" && r < 0.38) return "rain"; // 夕立の多い季節
+  if (r < 0.3) return "rain";
   return "sunny";
 }
 
@@ -947,6 +1453,124 @@ const KAITAKU_FACILITY_OF: Record<string, string> = {
   treehouse: "stargazer",
 };
 
+// ------------------------------------------------------------ 土地のテーマ
+// Every frontier land has a theme, chosen by せんせい at departure:
+// the familiar 森の土地 (forest), the 海辺の入江 (seaside cove), or
+// the 砂漠とオアシスの土地 (desert oasis). The theme is recorded
+// per cycle (KaitakuState.theme, and in the history), and the next
+// departure offers the choice again. All themes run the SAME ten
+// project slots — same keys, same spots, same facility roles — so
+// every existing system (facility gating, the cave's depth ladder,
+// the design meetings, the painting chain) works unchanged; what
+// differs is the projects' names and flavour, the land's painting,
+// its weather-of-the-water （川の増水 vs 潮の満ち引き vs 砂嵐）,
+// its fish, forage, creatures and relics. A land's global stage
+// ids are cycle * GID_STRIDE + stage, so the third cycle's desert
+// land lives at 300-310 exactly like the second cycle's seaside
+// land lived at 200-210.
+type LandTheme = "forest" | "seaside" | "desert";
+// Stored-theme parsing: anything that is not a known theme reads
+// as the original forest land, so older saves keep working.
+function parseLandTheme(v: unknown): LandTheme {
+  return v === "seaside" ? "seaside" : v === "desert" ? "desert" : "forest";
+}
+// The seaside cove's ten projects, in the same slot order as the
+// forest's (camp → workbench → storehouse → crossing → field →
+// smithy → cabin → deck → cave works → the final landmark).
+export const SEASIDE_PROJECTS: readonly KaitakuProjectDef[] = [
+  { key: "camp", name: "浜の野営地", emoji: "🔥", desc: "流木の焚き火とテントの輪。焚き火で料理と松明づくりができる", spot: "bonfire", need: { wood: 8, stone: 4 } },
+  { key: "kbench", name: "流木の作業台", emoji: "🔨", desc: "以後の工事が少し速くなる", spot: "bench", need: { wood: 12, stone: 2 } },
+  { key: "storehouse", name: "塩蔵と干物棚", emoji: "🧺", desc: "塩蔵と干物棚で海の幸の保存食が作れる。ちゃんとした調理場にもなる", spot: "kitchen", need: { wood: 16, stone: 6 } },
+  { key: "logbridge", name: "桟橋", emoji: "🌉", desc: "満潮の日でも沖の岩場や入江の向こう岸へ渡れる", spot: "bridge", need: { wood: 20, stone: 4 } },
+  { key: "field", name: "潮風の畑と海藻干し場", emoji: "🌱", desc: "畑と水やり・収穫。海藻干し場で海の幸も干せる", spot: "farm", need: { wood: 18, stone: 6 } },
+  { key: "smithy", name: "鍛冶場", emoji: "⚒️", desc: "貝殻と流木の小屋の鍛冶場。鉱石で斧・ツルハシ・釣り竿を銅や鉄に進化できる", spot: "smithy", need: { wood: 10, stone: 20, clay: 4 } },
+  { key: "cabin", name: "海の見える小屋", emoji: "🏠", desc: "室内ビューと布団。波の音を聞きながら眠れる", spot: "house", need: { wood: 30, stone: 12, copper: 3 } },
+  { key: "futondeck", name: "浜辺の布団デッキ", emoji: "🛏️", desc: "外寝スポットが立派な布団デッキに", spot: "deck", need: { wood: 20, stone: 4 } },
+  { key: "mineshaft", name: "海食洞窟の整備", emoji: "🕳️", desc: "海食洞窟を整備して安全に奥へ。鉄の道具と小舟で沖の沈船まで行ける", spot: "cave", need: { wood: 16, stone: 10, iron: 4 } },
+  { key: "stargazer", name: "灯台", emoji: "🗼", desc: "入江の岬に立つ灯台。完成で開拓完了", spot: "treehouse", need: { wood: 34, stone: 6, copper: 4, iron: 4 } },
+];
+// 砂漠とオアシスの土地: the oasis's ten projects, in the same slot
+// order as the forest's and the cove's (camp → workbench →
+// storehouse → crossing → field → smithy → cabin → deck → cave
+// works → the final landmark). The crossing slot is the well and
+// its water channel （井戸と水路）: once it stands, the field land
+// beyond the spring can be reached even on a sandstorm day. The
+// cave slot is the ruins' excavation pit （遺跡の整備）, and the
+// final landmark is the star tower （星の塔）.
+export const DESERT_PROJECTS: readonly KaitakuProjectDef[] = [
+  { key: "camp", name: "オアシスの野営地", emoji: "🔥", desc: "泉のほとりのテントと焚き火。焚き火で料理と松明づくりができる", spot: "bonfire", need: { wood: 8, stone: 4 } },
+  { key: "kbench", name: "ヤシ木陰の作業台", emoji: "🔨", desc: "以後の工事が少し速くなる", spot: "bench", need: { wood: 12, stone: 2 } },
+  { key: "storehouse", name: "石蔵とデーツ干し棚", emoji: "🧺", desc: "石蔵と干し棚でデーツや干し物の保存食が作れる。ちゃんとした調理場にもなる", spot: "kitchen", need: { wood: 16, stone: 6 } },
+  { key: "logbridge", name: "井戸と水路", emoji: "🌉", desc: "井戸と水路が開通すると、砂嵐の日でも泉の向こうの畑地へ行ける", spot: "bridge", need: { wood: 20, stone: 4 } },
+  { key: "field", name: "灌漑畑とデーツ干し場", emoji: "🌱", desc: "水路で潤う畑と水やり・収穫。デーツ干し場で実りも干せる", spot: "farm", need: { wood: 18, stone: 6 } },
+  { key: "smithy", name: "鍛冶場（遺跡石の小屋）", emoji: "⚒️", desc: "遺跡の石で組んだ小屋の鍛冶場。鉱石で斧・ツルハシ・釣り竿を銅や鉄に進化できる", spot: "smithy", need: { wood: 10, stone: 20, clay: 4 } },
+  { key: "cabin", name: "砂丘の見える小屋", emoji: "🏠", desc: "室内ビューと布団。窓から砂丘と星空が見える", spot: "house", need: { wood: 30, stone: 12, copper: 3 } },
+  { key: "futondeck", name: "星見デッキの寝台", emoji: "🛏️", desc: "外寝スポットが星空のいちばん近くの寝台デッキに", spot: "deck", need: { wood: 20, stone: 4 } },
+  { key: "mineshaft", name: "遺跡の整備", emoji: "🕳️", desc: "遺跡の発掘坑を整備して安全に奥へ。鉄のツルハシがあれば星図の間へ行ける", spot: "cave", need: { wood: 16, stone: 10, iron: 4 } },
+  { key: "stargazer", name: "星の塔", emoji: "🌟", desc: "遺跡の岩山のふもとに立つ星見の塔。完成で開拓完了", spot: "treehouse", need: { wood: 34, stone: 6, copper: 4, iron: 4 } },
+];
+const KAITAKU_PROJECTS_BY_THEME: Record<LandTheme, readonly KaitakuProjectDef[]> = {
+  forest: KAITAKU_PROJECTS,
+  seaside: SEASIDE_PROJECTS,
+  desert: DESERT_PROJECTS,
+};
+function projectsOfTheme(theme: LandTheme): readonly KaitakuProjectDef[] {
+  return KAITAKU_PROJECTS_BY_THEME[theme];
+}
+
+// ------------------------------------------------------------ 暮らしの工事
+// After a frontier land's ten projects are all complete, the land
+// stops being a construction site and becomes a home — but life
+// keeps suggesting small additions. Residents propose them one at a
+// time (up to three waiting), せんせい adopts one, and it is built
+// with the same materials-and-work loop as the frontier projects.
+// A finished facility stays on the land for good: it is woven into
+// the land's painting through the same verified regeneration gate
+// as a project completion, and each carries one light, real effect
+// (a bath that warms, a brewhouse that holds two more barrels…).
+// There is no end state: proposals keep arriving while the pool
+// lasts, and the 再出発 (next land) choice stays exactly as it was.
+interface LifeProjectDef {
+  key: string;
+  name: string;
+  emoji: string;
+  desc: string; // what it brings (panel + celebration wording)
+  proposer: ResidentId;
+  need: Partial<Record<MaterialKey, number>>;
+  scene: string; // English scene description for the stage painting + its landmark check
+  pitch: string; // the proposer's fallback pitch line
+}
+export const LIFE_PROJECTS: readonly LifeProjectDef[] = [
+  { key: "onsen", name: "露天風呂", emoji: "♨️", desc: "川辺の露天風呂。夕方に浸かると「あったか」がつく", proposer: "mitora", need: { wood: 12, stone: 10, clay: 4 }, scene: "an open-air hot spring bath built of stacked stones with gentle steam rising, set beside the river", pitch: "ねえねえ、川辺に露天風呂作らない？星を見ながら浸かれるやつ！絶対気持ちいいよ！" },
+  { key: "brewhouse", name: "醸造小屋", emoji: "🍺", desc: "醸造小屋。醸造樽があと2つ置けるようになる（上限+2）", proposer: "mozuku", need: { wood: 16, stone: 6 }, scene: "a small brewing hut with wooden barrels lined up beside it and a little chimney", pitch: "醸造小屋がほしいなー！樽を並べておける小屋！もっとたくさん仕込めるようになるよー！" },
+  { key: "stardome", name: "星見ドーム", emoji: "🔭", desc: "星見ドーム。流れ星の夜に新しい星座が見つかりやすくなる", proposer: "nox", need: { wood: 12, stone: 8, copper: 3 }, scene: "a small round stargazing dome with an open slit in its roof, on a slight rise", pitch: "…星見ドームを。空と向き合う場所があれば、流れ星の夜はもっと豊かになる。" },
+  { key: "library", name: "図書室の増築", emoji: "📚", desc: "おうちに小さな図書室。本と静けさの場所が増える", proposer: "rakasha", need: { wood: 14, stone: 4 }, scene: "a small library annex added onto the cabin, with a round window and bookshelves visible inside", pitch: "おうちに、小さな図書室を増やせたら…。本を並べて、静かに過ごせる場所がほしいんです。" },
+  { key: "workshop", name: "工房の拡張", emoji: "🔧", desc: "工房の拡張。これからの暮らしの工事が少し速く進む", proposer: "mekabu", need: { wood: 14, stone: 8, copper: 2 }, scene: "an expanded workshop lean-to beside the workbench, with tool racks and a small forge corner", pitch: "工房、もっと広くしたいじゃん！工具も材料も並べられて、工事がはかどるやつ、ぼくが作るよ！" },
+  { key: "dryroof", name: "干し棚の屋根", emoji: "🐟", desc: "干し棚に屋根。一度に作れる保存食が少し増える", proposer: "rakasha", need: { wood: 8, stone: 2 }, scene: "a small slanted roof over the drying racks by the storehouse, sheltering rows of drying fish and herbs", pitch: "干し棚に屋根があると、雨の日も干し物が守れます。保存食づくりも、少し捗るはずです。" },
+  { key: "pier", name: "川向こうの桟橋", emoji: "🎣", desc: "川に伸びる桟橋。釣りの当たりが少し良くなる", proposer: "mitora", need: { wood: 12, stone: 4 }, scene: "a wooden fishing pier reaching out over the river from the near bank", pitch: "川に桟橋があったら、もっと深いところまで糸が届くよ！大物、釣っちゃうかも！" },
+  { key: "treebeds", name: "ツリーハウスの寝台増築", emoji: "🛏️", desc: "ツリーハウスに寝台。星空のいちばん近くで眠れる", proposer: "mozuku", need: { wood: 12, stone: 2 }, scene: "a couple of cozy sleeping berths added under the treehouse platform, with little blankets folded on them", pitch: "ツリーハウスに寝台を増やしたいなー！星空の真下で寝られる場所、絶対すてきだよー！" },
+  { key: "flowerbed", name: "花畑とベンチ", emoji: "🌼", desc: "花畑とベンチ。みんなの機嫌が穏やかに保たれやすくなる", proposer: "nox", need: { wood: 6, stone: 4 }, scene: "a patch of colorful flower beds with a small wooden bench beside them", pitch: "…花畑と、ベンチをひとつ。座って花を見る時間も、暮らしのうちだと思う。" },
+  { key: "gate", name: "門と看板", emoji: "🚪", desc: "土地の入口に門と看板。旅人が立ち寄りやすくなる", proposer: "mekabu", need: { wood: 10, stone: 4 }, scene: "a simple wooden gate at the clearing's entrance with a carved signboard hanging from it", pitch: "入口に門と看板、作ろうよ！『ここがぼくたちのおうち』って分かるやつ！かっこいいじゃん！" },
+];
+const LIFE_PROJECT_BY_KEY: Record<string, LifeProjectDef> = Object.fromEntries(
+  LIFE_PROJECTS.map((p) => [p.key, p]),
+);
+function lifeDef(key: string): LifeProjectDef | undefined {
+  return LIFE_PROJECT_BY_KEY[key];
+}
+function lifeHas(kt: KaitakuState, key: string): boolean {
+  return kt.lifeDone.includes(key);
+}
+// How many brewing barrels this land can hold: the base three, plus
+// two more once the 醸造小屋 (a 暮らしの工事 facility) stands.
+function brewMaxBarrels(kt: KaitakuState): number {
+  return BREW_MAX_BARRELS + (lifeHas(kt, "brewhouse") ? 2 : 0);
+}
+// How long after a life work completes before the next proposal
+// arrives, and the spacing between proposal arrivals.
+const LIFE_PAUSE_AFTER_COMPLETE_MS = 6 * 3_600_000;
+const LIFE_PROPOSAL_GAP_MS = 4 * 3_600_000;
+
 // Land variations for each new frontier: the river's course, the
 // forest's density and where the cave opens differ a little from
 // land to land. variant = (cycle - 1) % length. Odd variants mirror
@@ -970,9 +1594,68 @@ const LAND_VARIANTS: { ja: string; en: string }[] = [
   },
 ];
 
+// 海辺の入江: the seaside theme's own land variations — the cove's
+// shape, which shore the sea cave opens on, and what grows behind
+// the beach differ a little from cove to cove.
+const SEASIDE_VARIANTS: { ja: string; en: string }[] = [
+  {
+    ja: "右手に砂浜の入江が広がり、左奥の岬の岩場に海食洞窟が口を開ける、松林に囲まれた海辺の荒野",
+    en: "A sandy cove beach curves along the right side of the picture, calm sea water shining beyond it. In the upper left, a rocky point holds a dark sea-cave entrance at the water's edge. A pine grove edges the clearing behind the beach.",
+  },
+  {
+    ja: "左手に岩場の多い入江と小さな砂浜、右奥の崖に海食洞窟がある、海辺の荒野",
+    en: "A rocky cove with a small sandy beach spreads along the left side of the picture. In the upper right, a low cliff holds a dark sea-cave entrance. Weathered rocks and driftwood scatter the shore; sparse pines stand behind.",
+  },
+  {
+    ja: "右手に遠浅の入江と干潟が広がり、左奥の岬に海食洞窟がある、葦原の海辺の荒野",
+    en: "A shallow cove with wide tidal flats spreads along the right side of the picture. In the upper left, a grassy point holds a dark sea-cave entrance. Reed beds and beach grass cover the shore behind the sand.",
+  },
+  {
+    ja: "左手に白い砂浜と青い入江、右奥の岩山に海食洞窟がある、草原の海辺の荒野",
+    en: "A white sandy beach and a bright blue cove fill the left side of the picture. In the upper right, a rocky hill holds a dark sea-cave entrance. Wild grass and low shrubs cover the clearing behind the beach.",
+  },
+];
+
+// 砂漠とオアシスの土地: the desert theme's own land variations —
+// the dune shapes, the mesa's profile and the palm grove's density
+// differ a little from oasis to oasis. Every variation keeps the
+// land's fixed geography (the design memo's canon): the spring on
+// the RIGHT side, the ruins' rocky mesa in the UPPER LEFT, the palm
+// grove from the lower left toward the center, the camp plaza at
+// the center, and the dunes across the whole back.
+const DESERT_VARIANTS: { ja: string; en: string }[] = [
+  {
+    ja: "右手にオアシスの泉が広がり、左奥の岩山（メサ）のふもとに古代遺跡があり、左手前から中央にヤシの林、中央に野営地の広場、奥一面に砂丘が連なる砂漠の荒野",
+    en: "A clear oasis spring spreads on the right side of the picture, its water shining in the sun. In the upper left, a rocky mesa holds the stone ruins of an ancient site at its foot. A grove of date palms stands from the lower left toward the center, the camp plaza opens at the center, and smooth sand dunes stretch across the whole back of the picture.",
+  },
+  {
+    ja: "右手に三日月形の泉、左奥の二つ峰の岩山に遺跡、左手前から中央に背の高いヤシの林、中央に広場、奥一面に波打つ砂丘の砂漠の荒野",
+    en: "A crescent-shaped oasis spring lies on the right side of the picture. In the upper left, a twin-peaked rocky mesa holds ancient stone ruins at its foot. Tall date palms stand from the lower left toward the center, the camp plaza opens at the center, and rippled sand dunes stretch across the whole back of the picture.",
+  },
+  {
+    ja: "右手に岩に囲まれた深い泉、左奥の台形の岩山に遺跡、左手前から中央にまばらなヤシとサボテン、中央に広場、奥一面に白い砂丘の砂漠の荒野",
+    en: "A deep oasis spring ringed with rocks lies on the right side of the picture. In the upper left, a flat-topped rocky mesa holds ancient stone ruins at its foot. Sparse date palms and a few cacti stand from the lower left toward the center, the camp plaza opens at the center, and pale white sand dunes stretch across the whole back of the picture.",
+  },
+  {
+    ja: "右手に水路の伸びる泉、左奥の崩れた岩山に遺跡、左手前から中央に実のなるヤシの林、中央に広場、奥一面に夕日に染まる砂丘の砂漠の荒野",
+    en: "An oasis spring with a small water channel lies on the right side of the picture. In the upper left, a weathered rocky mesa holds ancient stone ruins at its foot. Fruiting date palms stand from the lower left toward the center, the camp plaza opens at the center, and golden sand dunes stretch across the whole back of the picture.",
+  },
+];
+
+function variantsOfTheme(theme: LandTheme): { ja: string; en: string }[] {
+  return theme === "seaside" ? SEASIDE_VARIANTS : theme === "desert" ? DESERT_VARIANTS : LAND_VARIANTS;
+}
+
 interface KaitakuState {
   cycle: number; // 0 = the original garden
+  theme: LandTheme; // this land's theme, chosen at departure (cycle 0 keeps "forest")
   unlockForce: boolean | null; // debug: force the 開拓に出る unlock on / off (null = natural)
+  // A confirmed departure whose move has NOT happened yet: the new
+  // land's bare-stage painting (and its anchor measurement) must be
+  // adopted before the world actually moves — until then everyone
+  // keeps living on the current land. Set by startKaitaku, consumed
+  // by processStageGates, which performs the move itself.
+  departure: { theme: LandTheme } | null;
   arrivedDay: string; // localDate of arrival on this land (= 開拓1日目)
   variant: number;
   materials: Record<MaterialKey, number>;
@@ -990,7 +1673,7 @@ interface KaitakuState {
   completedDay: string; // localDate 開拓完了 on this land ("" = not yet)
   relicReact: string[]; // relics めかぶ hasn't seen yet
   prevGid: number; // final global stage id of the previous land (album 「前の庭」)
-  history: { cycle: number; arrivedDay: string; completedDay: string }[];
+  history: { cycle: number; arrivedDay: string; completedDay: string; theme: LandTheme }[];
   // --- 開拓ポリッシュ (2026-12-01)
   // localDate もづく made each first stone tool ("" = still by hand:
   // the tool's effective tier is 0 until then).
@@ -1001,12 +1684,38 @@ interface KaitakuState {
   fiber: number; // らかしゃの布づくり: plant fiber → thread → cloth
   thread: number;
   cloth: number;
-  blankets: string[]; // residents who own a cloth blanket (they travel with them)
+  blankets: string[]; // residents who own a cloth blanket on THIS land (blankets do NOT travel: a departure leaves them behind — せんせい's decision 2026-12-07)
+  // --- 醸造 (2026-12-05): brewing barrels もづく builds at the
+  // workbench (wood 10 + clay 2 each), then batches of beer / tonic
+  // fermented overnight into the item box. Up to three barrels
+  // stand on a land, and each barrel ferments its own batch.
+  brewBarrels: number; // 醸造樽の数 (0..BREW_MAX_BARRELS)
+  brews: { drink: string; readyDay: string; by: string }[]; // one fermenting batch per busy barrel
+  brewTotal: number; // batches finished on this land
   gadgets: string[]; // もづくのひらめき工作 on this land
   dismantled: string[]; // relics whose spare parts もづく turned into material
   explored: string[]; // explore places visited on this land
   mekabuCheerDay: string; // localDate of めかぶのかけ声 (once a day)
   fireWarmDay: string; // localDate of 焚き火で温まる (once a day)
+  // --- 暮らしの工事 (2026-12-05): resident-proposed additions on a
+  // completed land. Waiting proposals are pool keys (at most three);
+  // the adopted one is built like a project; finished ones stay on
+  // the land (and in its painting) for good.
+  lifeProposals: string[]; // LIFE_PROJECTS keys waiting for adoption
+  lifeCurrent: { key: string; progress: number } | null; // the adopted work being built
+  lifeDone: string[]; // LIFE_PROJECTS keys standing on this land
+  lifeNextAt: number; // epoch ms: the next proposal may arrive at/after this
+  lifeCursor: number; // next pool index to offer (the rotation)
+  // --- おうちの段階開発 (2026-12-09, せんせい's decision): on lands
+  // from cycle 3 on, the house (the cabin slot) is built in three
+  // stages — 土台と骨組み → 壁と屋根 → 内装と仕上げ — each with its
+  // own progress, material share and celebration, instead of
+  // standing finished the moment its project completes. houseStage
+  // counts the finished house stages (0..3); the current stage's
+  // progress rides on world_state.build_progress, exactly like a
+  // project's. Lands before cycle 3 (and the original garden) keep
+  // the one-shot house, exactly as they were built.
+  houseStage: number; // 0..3
 }
 
 // The tool tier that is actually in hand: 0 (素手) on a frontier land
@@ -1033,9 +1742,28 @@ function parseKaitaku(text: string | null | undefined): KaitakuState {
     for (const k of TOOL_KEYS) tools[k] = Math.max(1, Math.min(3, Math.floor(num((raw.tools as Record<string, unknown>)[k], 1))));
   }
   const arr = <T,>(v: unknown, ok: (x: unknown) => x is T): T[] => (Array.isArray(v) ? v.filter(ok) : []);
+  // 暮らしの工事 state (pool keys only; the definitions live in
+  // LIFE_PROJECTS). Parsed before the brewing fields because the
+  // 醸造小屋 raises the barrel cap the clamps below must respect.
+  const lifeKeySet = new Set(LIFE_PROJECTS.map((p) => p.key));
+  const lifeDone = arr(raw.lifeDone, (x): x is string => typeof x === "string" && lifeKeySet.has(x));
+  const lifeProposals = arr(raw.lifeProposals, (x): x is string => typeof x === "string" && lifeKeySet.has(x))
+    .filter((k) => !lifeDone.includes(k))
+    .slice(0, 3);
+  const lifeCurrent = ((): KaitakuState["lifeCurrent"] => {
+    const c = raw.lifeCurrent;
+    if (!c || typeof c.key !== "string" || !lifeKeySet.has(c.key) || lifeDone.includes(c.key)) return null;
+    return { key: c.key, progress: Math.max(0, Math.min(99, Math.floor(num(c.progress)))) };
+  })();
+  const brewCap = BREW_MAX_BARRELS + (lifeDone.includes("brewhouse") ? 2 : 0);
   return {
     cycle: Math.max(0, Math.floor(num(raw.cycle))),
+    theme: parseLandTheme(raw.theme),
     unlockForce: raw.unlockForce === true ? true : raw.unlockForce === false ? false : null,
+    departure:
+      raw.departure && typeof raw.departure === "object"
+        ? { theme: parseLandTheme((raw.departure as { theme?: unknown }).theme) }
+        : null,
     arrivedDay: str(raw.arrivedDay),
     variant: Math.max(0, Math.floor(num(raw.variant))),
     materials,
@@ -1064,7 +1792,12 @@ function parseKaitaku(text: string | null | undefined): KaitakuState {
     relicReact: arr(raw.relicReact, (x): x is string => typeof x === "string"),
     prevGid: Math.max(0, Math.floor(num(raw.prevGid, 10))),
     history: arr(raw.history, (x): x is KaitakuState["history"][number] =>
-      !!x && typeof (x as { cycle?: unknown }).cycle === "number"),
+      !!x && typeof (x as { cycle?: unknown }).cycle === "number").map((h) => ({
+      cycle: h.cycle,
+      arrivedDay: typeof h.arrivedDay === "string" ? h.arrivedDay : "",
+      completedDay: typeof h.completedDay === "string" ? h.completedDay : "",
+      theme: parseLandTheme((h as { theme?: unknown }).theme),
+    })),
     made: (() => {
       const m = (raw.made && typeof raw.made === "object" ? raw.made : {}) as Record<string, unknown>;
       // A tool already upgraded at the smithy was obviously made.
@@ -1081,6 +1814,39 @@ function parseKaitaku(text: string | null | undefined): KaitakuState {
     fiber: Math.max(0, Math.floor(num(raw.fiber))),
     thread: Math.max(0, Math.floor(num(raw.thread))),
     cloth: Math.max(0, Math.floor(num(raw.cloth))),
+    // 醸造 state, migrated from the single-barrel shape: a stored
+    // brewBarrel flag counts as one barrel and a stored single
+    // brew as that barrel's batch. (The legacy field names are read
+    // through a loose view — they no longer exist on KaitakuState.)
+    brewBarrels: (() => {
+      const legacy = raw as { brewBarrel?: unknown; brew?: unknown };
+      const listed = Array.isArray(raw.brews) ? raw.brews.length : legacy.brew ? 1 : 0;
+      const counted = Math.max(
+        Math.floor(num(raw.brewBarrels, legacy.brewBarrel === true ? 1 : 0)),
+        Math.min(listed, brewCap),
+      );
+      return Math.max(0, Math.min(brewCap, counted));
+    })(),
+    brews: (() => {
+      const legacy = raw as { brew?: unknown };
+      const one = (x: unknown) =>
+        x && typeof (x as { drink?: unknown }).drink === "string" && typeof (x as { readyDay?: unknown }).readyDay === "string"
+          ? { drink: (x as { drink: string }).drink, readyDay: (x as { readyDay: string }).readyDay, by: str((x as { by?: unknown }).by) }
+          : null;
+      const list = Array.isArray(raw.brews) ? raw.brews.map(one).filter((x) => x !== null) : [];
+      if (list.length === 0 && legacy.brew) {
+        const migrated = one(legacy.brew);
+        if (migrated) list.push(migrated);
+      }
+      return list.slice(0, brewCap);
+    })(),
+    brewTotal: Math.max(0, Math.floor(num(raw.brewTotal))),
+    lifeProposals,
+    lifeCurrent,
+    lifeDone,
+    lifeNextAt: Math.max(0, num(raw.lifeNextAt)),
+    lifeCursor: Math.max(0, Math.floor(num(raw.lifeCursor))) % LIFE_PROJECTS.length,
+    houseStage: Math.max(0, Math.min(3, Math.floor(num(raw.houseStage)))),
     blankets: arr(raw.blankets, (x): x is string => typeof x === "string"),
     gadgets: arr(raw.gadgets, (x): x is string => typeof x === "string"),
     dismantled: arr(raw.dismantled, (x): x is string => typeof x === "string"),
@@ -1091,14 +1857,14 @@ function parseKaitaku(text: string | null | undefined): KaitakuState {
 }
 
 async function loadKaitaku(db: Db): Promise<KaitakuState> {
-  const [st] = await db.select().from(schema.worldState).limit(1);
+  const st = await loadWorld(db);
   const kt = parseKaitaku(st?.kaitakuState);
-  ACTIVE_CYCLE = kt.cycle;
+  setActiveLand(kt);
   return kt;
 }
 
 async function saveKaitaku(db: Db, kt: KaitakuState) {
-  await db.update(schema.worldState).set({ kaitakuState: JSON.stringify(kt) }).where(eq(schema.worldState.id, 1));
+  await patchWorld(db, { kaitakuState: JSON.stringify(kt) });
 }
 
 // The land the world currently lives on. Refreshed from world_state
@@ -1107,9 +1873,27 @@ async function saveKaitaku(db: Db, kt: KaitakuState) {
 // buildUnlocked(stage, "pond") and friends — answer for the land on
 // screen. There is one world per space, so every request agrees.
 let ACTIVE_CYCLE = 0;
+let ACTIVE_THEME: LandTheme = "forest";
+
+function setActiveLand(kt: KaitakuState) {
+  ACTIVE_CYCLE = kt.cycle;
+  ACTIVE_THEME = kt.theme;
+}
+
+// The theme of any past or present land, from the recorded history
+// (paintings and landmarks are resolved per land long after the
+// world has moved on).
+function themeForCycle(kt: KaitakuState, cycle: number): LandTheme {
+  if (cycle === kt.cycle) return kt.theme;
+  // A land whose departure is being prepared already has a theme:
+  // its bare-stage painting is generated and checked against it
+  // before the move happens.
+  if (kt.departure && cycle === kt.cycle + 1) return kt.departure.theme;
+  return kt.history.find((h) => h.cycle === cycle)?.theme ?? "forest";
+}
 
 function activeProjects(): readonly ProjectDef[] {
-  return ACTIVE_CYCLE > 0 ? KAITAKU_PROJECTS : BUILD_PROJECTS;
+  return ACTIVE_CYCLE > 0 ? projectsOfTheme(ACTIVE_THEME) : BUILD_PROJECTS;
 }
 
 function gidOf(stage: number, cycle = ACTIVE_CYCLE): number {
@@ -1139,9 +1923,15 @@ function caveDepthFor(kt: KaitakuState, stage: number): number {
 // work (the amount a typical session advances it).
 function materialShortfall(kt: KaitakuState, stage: number): MaterialKey[] {
   if (kt.cycle === 0 || stage >= KAITAKU_PROJECTS.length) return [];
-  const p = KAITAKU_PROJECTS[stage] as KaitakuProjectDef;
+  const p = projectsOfTheme(kt.theme)[stage] as KaitakuProjectDef;
+  // おうちの段階開発: while the cabin is being built in stages, the
+  // shortfall that steers gathering is the CURRENT house stage's
+  // share of the need, not the whole house's.
+  const stagedHouse =
+    houseStagedLand(kt) && stage === cabinIndexOf(kt.theme) && houseStageOf(kt, stage) < HOUSE_STAGE_TOTAL;
+  const stageNeed = stagedHouse ? houseStageNeed(kt, houseStageOf(kt, stage)) : null;
   return MATERIAL_KEYS.filter((m) => {
-    const need = p.need[m] ?? 0;
+    const need = stageNeed ? (stageNeed[m] ?? 0) : (p.need[m] ?? 0);
     return need > 0 && kt.materials[m] < Math.ceil(need * 0.1);
   });
 }
@@ -1150,7 +1940,7 @@ function materialShortfall(kt: KaitakuState, stage: number): MaterialKey[] {
 // `want`; consumes exactly the materials that advance uses.
 function consumeForProgress(kt: KaitakuState, stage: number, want: number): number {
   if (kt.cycle === 0 || stage >= KAITAKU_PROJECTS.length) return want;
-  const p = KAITAKU_PROJECTS[stage] as KaitakuProjectDef;
+  const p = projectsOfTheme(kt.theme)[stage] as KaitakuProjectDef;
   let allowed = want;
   for (const m of MATERIAL_KEYS) {
     const need = p.need[m] ?? 0;
@@ -1161,6 +1951,39 @@ function consumeForProgress(kt: KaitakuState, stage: number, want: number): numb
   if (allowed <= 0) return 0;
   for (const m of MATERIAL_KEYS) {
     const need = p.need[m] ?? 0;
+    if (need <= 0) continue;
+    kt.materials[m] = Math.max(0, kt.materials[m] - Math.ceil((need * allowed) / 100));
+  }
+  return allowed;
+}
+
+// 暮らしの工事: materials the adopted life work still wants for its
+// next ~10% (same steering rule as a frontier project).
+function lifeShortfall(kt: KaitakuState): MaterialKey[] {
+  const def = kt.lifeCurrent ? lifeDef(kt.lifeCurrent.key) : undefined;
+  if (kt.cycle === 0 || !def) return [];
+  return MATERIAL_KEYS.filter((m) => {
+    const need = def.need[m] ?? 0;
+    return need > 0 && kt.materials[m] < Math.ceil(need * 0.1);
+  });
+}
+
+// 暮らしの工事: how far (in %) the stock lets the adopted life work
+// advance, capped at `want`; consumes exactly what that advance uses
+// (consumeForProgress for life works).
+function consumeForLifeProgress(kt: KaitakuState, want: number): number {
+  const def = kt.lifeCurrent ? lifeDef(kt.lifeCurrent.key) : undefined;
+  if (kt.cycle === 0 || !def) return want;
+  let allowed = want;
+  for (const m of MATERIAL_KEYS) {
+    const need = def.need[m] ?? 0;
+    if (need <= 0) continue;
+    allowed = Math.min(allowed, Math.floor((kt.materials[m] / need) * 100));
+  }
+  allowed = Math.max(0, allowed);
+  if (allowed <= 0) return 0;
+  for (const m of MATERIAL_KEYS) {
+    const need = def.need[m] ?? 0;
     if (need <= 0) continue;
     kt.materials[m] = Math.max(0, kt.materials[m] - Math.ceil((need * allowed) / 100));
   }
@@ -1179,7 +2002,7 @@ function buildUnlocked(stage: number, key: string): boolean {
   if (ACTIVE_CYCLE > 0) {
     if (key === "pond" || key === "river") return true;
     const mapped = KAITAKU_FACILITY_OF[key] ?? key;
-    const idx = KAITAKU_PROJECTS.findIndex((p) => p.key === mapped);
+    const idx = projectsOfTheme(ACTIVE_THEME).findIndex((p) => p.key === mapped);
     return idx >= 0 && stage > idx;
   }
   const idx = BUILD_PROJECTS.findIndex((p) => p.key === key);
@@ -1230,10 +2053,14 @@ const MATERIAL_KEYWORDS = [
 //                         tooth gets an extra mood bonus
 //   drink （温かい飲み物・汁物） mood mid, and counts as cold care
 //                         (same careForCold path as warm food). Coffee
-//                         and energy drinks also give energy +5, but a
-//                         gift can never fill energy: the post-gift
-//                         value is capped at 90 — sleep stays the main
-//                         way to recover energy.
+//                         also gives energy +5, but a gift can never
+//                         fill energy: the post-gift value is capped
+//                         at 90 — sleep stays the main way to recover
+//                         energy. 栄養ドリンク is the exception in
+//                         size, not in kind: its energy recovery is
+//                         floored well above +5 (see
+//                         TONIC_ENERGY_FLOOR), it grants 🧣あったか,
+//                         and it never causes a night owl.
 //   thing （おもちゃ・工具・本などの物） mood mid, bond small; when the
 //                         item matches the recipient's tastes (below)
 //                         mood big + bond mid instead.
@@ -1262,9 +2089,33 @@ const DRINK_KEYWORDS = [
   "お茶", "紅茶", "緑茶", "麦茶", "ココア", "ミルクティー", "スープ",
   "味噌汁", "みそ汁", "ポタージュ", "甘酒", "白湯", "ハーブティー",
   "ホットミルク", "牛乳", "コーヒー", "カフェオレ", "栄養ドリンク",
-  "エナジードリンク",
+  "エナジードリンク", "ビール",
 ];
 const ENERGY_DRINK_KEYWORDS = ["コーヒー", "カフェオレ", "栄養ドリンク", "エナジー"];
+
+// 栄養ドリンク (the brewed tonic, and エナジードリンク under the
+// same name family) is NOT a caffeine night-owl drink — せんせい
+// settled this: drinking one never makes the drinker a night owl
+// (no forced-owl steering, and the drinker is steered OUT of
+// tonight's owl roll like a sleepy drink's drinker is), the energy
+// recovery is solid enough to feel, and it warms the drinker
+// through （🧣あったか, same status as every other warming).
+// Coffee keeps the old energizing behaviour; only the tonic is
+// carved out.
+function isTonicItem(itemName: string): boolean {
+  return itemName.includes("栄養ドリンク") || itemName.includes("エナジードリンク");
+}
+// The tonic's deterministic energy floor per judged strength tier
+// (the review's own number can only raise it). Normal tier's 25
+// deliberately exceeds the normal tier clamp — the tonic's whole
+// point is a recovery you can feel; the per-tier energy CAP still
+// applies on top, so sleep stays the main way back to full.
+const TONIC_ENERGY_FLOOR: Record<GiftStrength, number> = {
+  weak: 12,
+  normal: 25,
+  strong: 35,
+  extreme: 50,
+};
 const MEAL_KEYWORDS = [
   "おにぎり", "パン", "ごはん", "ご飯", "定食", "カレー", "ラーメン",
   "うどん", "そば", "パスタ", "サンドイッチ", "ハンバーガー", "寿司",
@@ -1337,6 +2188,9 @@ function classifyGift(
 //   (100) items — an extreme energizer's real signature is the state
 //   effect instead: its drinker (and anyone who shared it) stays up
 //   as a night owl tonight, riding the existing owl machinery.
+//   栄養ドリンク never rides that machinery (see isTonicItem): no
+//   night owl at any tier, no caffeine crash — instead its energy
+//   floor (TONIC_ENERGY_FLOOR) and a 🧣あったか are guaranteed.
 // - Two dislike floors are deterministic, because the user named
 //   them: めかぶ × わかめ (name-origin association) and らかしゃ ×
 //   激辛 (the sweet tooth's opposite). The review can find more
@@ -1402,19 +2256,55 @@ function dislikeFloorOf(itemName: string, characterId: ResidentId): string | nul
   return null;
 }
 
+// ------------------------------------------------------------ pillow gifts
+// Aggregation helpers for the gifts waiting by a sleeper's pillow
+// (see MiscState.pillowGifts). A pile is summarised as
+// 「わかめ×7、もずく×8」; its headline — the item the wake-up
+// reaction is judged on — is a deterministically disliked item when
+// the pile holds one (that is the discovery that lands hardest),
+// otherwise the biggest stack.
+interface PillowPileEntry {
+  itemName: string;
+  count: number;
+  isFood: boolean;
+  provenance: string;
+}
+
+function pillowPileOf(list: PillowGift[]): PillowPileEntry[] {
+  const byName = new Map<string, PillowPileEntry>();
+  for (const g of list) {
+    const cur = byName.get(g.itemName);
+    if (cur) cur.count += 1;
+    else byName.set(g.itemName, { itemName: g.itemName, count: 1, isFood: g.isFood, provenance: g.provenance });
+  }
+  return [...byName.values()].sort((a, b) => b.count - a.count);
+}
+
+function pillowSummary(list: PillowGift[]): string {
+  return pillowPileOf(list)
+    .map((e) => (e.count > 1 ? `${e.itemName}×${e.count}` : e.itemName))
+    .join("、");
+}
+
+function pillowHeadline(list: PillowGift[], characterId: ResidentId): PillowPileEntry {
+  const pile = pillowPileOf(list);
+  const disliked = pile.find((e) => dislikeFloorOf(e.itemName, characterId) !== null);
+  return disliked ?? (pile[0] as PillowPileEntry);
+}
+
 // Tastes and name-origin associations the review judges by, beyond
 // the keyword favourites: likes, dislikes, and the associations a
 // resident's name carries.
 const GIFT_TASTES: Record<ResidentId, string> = {
   mekabu:
-    "好き: 工具・機械・分解できるもの。苦手: 自分の名前の由来であるワカメ（めかぶはワカメの根元部分）や海藻そのものを食べ物として渡されると、しょんぼりする。じっと待つだけの退屈なものも少し苦手。",
+    "好き: 工具・機械・分解できるもの。苦手: 自分の名前の由来であるワカメ（めかぶはワカメの根元部分）や海藻そのものを食べ物として渡されると、しょんぼりする。じっと待つだけの退屈なものも少し苦手。ビールは大好物で、『労働をいたわる神の水』と呼んで愛飲している。",
   mozuku:
-    "好き: 工作材料・キット・作れるもの。苦手: 自分と同名の海藻「もずく」を食べ物として渡されると、ちょっと複雑な気持ちになる。壊れたもの・ぐちゃぐちゃなものは平気（直したくなる）。",
+    "好き: 工作材料・キット・作れるもの。苦手: 自分と同名の海藻「もずく」を食べ物として渡されると、ちょっと複雑な気持ちになる。壊れたもの・ぐちゃぐちゃなものは平気（直したくなる）。ビールは大好物で、『労働をいたわる神の水』と呼んで愛飲している。",
   rakasha:
-    "好き: 本・ノート・お茶・甘いもの全般（超甘党）。苦手: 激辛など辛いもの全般、大きな音の出るもの、苦い薬。",
+    "好き: 本・ノート・お茶・甘いもの全般（超甘党）。苦手: 激辛など辛いもの全般、大きな音の出るもの、苦い薬。ビールは大好物で、『労働をいたわる神の水』と呼んで愛飲している（薬の苦さとは別物）。",
   mitora:
-    "好き: 星・宇宙・謎・新しいもの。苦手: 退屈で変化のないもの、苦いもの。曇り空の日は星が見えず少し残念がる。",
-  nox: "好き: 天秤・砂時計など左右や半分が釣り合うもの、白黒のもの。苦手: 極端に片方へ偏ったもの（片方だけ大きい・片方だけしかない等）。",
+    "好き: 星・宇宙・謎・新しいもの。苦手: 退屈で変化のないもの、苦いもの。ただしビールは大好物で、『労働をいたわる神の水』と呼んで愛飲している（ビールの苦みは大人の味として好き）。",
+  nox: "好き: 天秤・砂時計など左右や半分が釣り合うもの、白黒のもの。苦手: 極端に片方へ偏ったもの（片方だけ大きい・片方だけしかない等）。ビールは大好物で、『労働をいたわる神の水』と呼んで愛飲している。",
 };
 
 const GIFT_SPECIALS = [
@@ -1454,12 +2344,11 @@ const giftReviewSchema = z.object({
 });
 type GiftReview = z.infer<typeof giftReviewSchema>;
 
+// The season a real date falls in — the garden calendar's season,
+// not the real one (see gardenDateOf). Generated context, the cold
+// judgements and the gift review all read the season through here.
 function seasonOf(localDate: string): string {
-  const m = Number(localDate.slice(5, 7));
-  if (m >= 3 && m <= 5) return "春";
-  if (m >= 6 && m <= 8) return "夏";
-  if (m >= 9 && m <= 11) return "秋";
-  return "冬";
+  return GARDEN_SEASON_JA[gardenDateOf(localDate).season];
 }
 
 // The night a gift given at (localDate, localHour) belongs to: before
@@ -1503,9 +2392,10 @@ async function reviewGift(
           "この贈り物を審査してください:",
           "- category: アイテムそのものの分類（meal ごはん / sweet 甘いもの / drink 飲み物 / pretty きれいなもの / thing 物 / material 建築資材 / other その他）。",
           "- strength: 薄い weak / 普通 normal / 強い strong / 規格外 extreme。「100倍濃縮」「激辛」「特大」「大量」「高カフェイン」のような極端な修飾があれば、それに見合う強さにすること。",
-          "- hunger / energy / mood: 受け取った子への効果量（整数）。目安は普通の強さで meal は hunger 30 前後、sweet は mood 14 前後、drink は mood 10 前後（コーヒー等の覚醒系は energy 5 前後）。強さが上がれば増え、規格外なら枠を大きく超えてよい。苦手なものなら mood はマイナスにする。",
+          "- hunger / energy / mood: 受け取った子への効果量（整数）。目安は普通の強さで meal は hunger 30 前後、sweet は mood 14 前後、drink は mood 10 前後（コーヒー等の覚醒系は energy 5 前後）。ただし栄養ドリンクは別格: 元気がはっきり回復する飲み物なので energy は 25 前後（強さに応じて増減）、体も温まる。強さが上がれば増え、規格外なら枠を大きく超えてよい。苦手なものなら mood はマイナスにする。",
           "- verdict: その子の好み・苦手・名前や由来の連想から判定（liked / neutral / disliked）。名前の由来にまつわる連想（例: めかぶはワカメの根元部分→わかめは複雑、もずくは海藻の名前→同名の食べ物は複雑）は必ず拾うこと。disliked の場合はしょんぼりした反応になる。",
-          "- specials: 当てはまる特殊効果を全部（なければ空）。nightowl=カフェイン等で今夜眠れなくなる / share=量や性質上みんなに分け合える / sleepy=ホットミルクやハーブティー等で眠くなる / spicy=辛すぎて水が欲しくなる / size-big・size-small=ファンタジー系で体が大きく・小さくなる / smelly=納豆やくさや等においが強い / concert=鈴や楽器など音の出るもの / feast=ホールケーキや鍋など大人数で食べる大きな共有食 / alarm=目覚まし時計など翌朝の起床に関わるもの / reading=本やマンガなど読み物 / seed=植物の種 / fortune=おみくじやフォーチュンクッキーなど運勢が決まるもの / wear=帽子やマントなど身につけるもの。",
+          "- ビール（お酒）は全員の大好物: 住民は全員、電子年齢300歳の大人で、ビールを『労働をいたわる神の水』として愛飲している。ビールは verdict を必ず liked にすること（苦さ・大人の味を理由に disliked や neutral にしない）。mood は drink の目安より大きめにし、reaction は嬉しそうにすること。",
+          "- specials: 当てはまる特殊効果を全部（なければ空）。nightowl=カフェイン等で今夜眠れなくなる（ただし栄養ドリンクは例外: 元気は回復するが夜ふかしにはならず、体が温まる飲み物なので nightowl は付けないこと） / share=量や性質上みんなに分け合える / sleepy=ホットミルクやハーブティー等で眠くなる / spicy=辛すぎて水が欲しくなる / size-big・size-small=ファンタジー系で体が大きく・小さくなる / smelly=納豆やくさや等においが強い / concert=鈴や楽器など音の出るもの / feast=ホールケーキや鍋など大人数で食べる大きな共有食 / alarm=目覚まし時計など翌朝の起床に関わるもの / reading=本やマンガなど読み物 / seed=植物の種 / fortune=おみくじやフォーチュンクッキーなど運勢が決まるもの / wear=帽子やマントなど身につけるもの。",
           "- luck: fortune の場合のみ、その日の運勢を -2（凶）〜+2（大吉）で。それ以外は 0。",
           "- alsoLikes: このアイテム（におい・味・性質）を他の住民のうち好みそうな子の id を最大2人まで（いなければ空）。",
           "- reason: なぜその効果になったか、記録に残す短い理由（40字程度）。連想が理由なら、その連想を書くこと。",
@@ -1540,12 +2430,15 @@ const STATUS_FX_DEFS: Record<string, { label: string; emoji: string; tone: "buff
   warm: { label: "あったか", emoji: "🧣", tone: "buff" },
   refreshed: { label: "スッキリ", emoji: "✨", tone: "buff" },
   fragrant: { label: "いい香り", emoji: "🌸", tone: "buff" },
+  tipsy: { label: "ほろ酔い", emoji: "🍺", tone: "buff" },
+  drunk: { label: "べろべろ", emoji: "🥴", tone: "neutral" },
   sleepy: { label: "眠気", emoji: "🥱", tone: "debuff" },
   tummy: { label: "お腹の不調", emoji: "😣", tone: "debuff" },
   sulky: { label: "しょんぼり", emoji: "😞", tone: "debuff" },
   grumpy: { label: "ぷんぷん", emoji: "💢", tone: "debuff" },
   crash: { label: "カフェイン切れ", emoji: "😩", tone: "debuff" },
   chilly: { label: "さむい", emoji: "🥶", tone: "debuff" },
+  hot: { label: "あちあち", emoji: "🥵", tone: "debuff" },
 };
 
 type StatusFxOut = { key: string; label: string; tone: string; emoji: string; source: string };
@@ -1573,6 +2466,49 @@ function hasStatusFx(misc: MiscState, id: string, key: string): boolean {
 
 function removeStatusFx(misc: MiscState, id: string, key: string) {
   if (misc.statusFx[id]) misc.statusFx[id] = misc.statusFx[id].filter((e) => e.key !== key);
+}
+
+// ------------------------------------------------------------ beer & 酔い
+// Beer is EVERY resident's favourite — the user settled it: the
+// residents are all electronic-age 300 (grown-ups, however chibi
+// they look), and beer is 「労働をいたわる神の水」 to them. The
+// gift review is told so (GIFT_TASTES + the review prompt), and the
+// deterministic floor in applyJudgedGift makes sure a review can
+// never call beer disliked. Drinking beer — a judged gift, a peer
+// gift, the evening 乾杯 — grants the ほろ酔い status: while it
+// lasts, mood drifts toward the cheerful end (see the decay loop).
+// A further drink while already tipsy deepens it to べろべろ: the
+// mood target rises again, the client sways the sprite wider, and
+// the drinker dozes off far more readily (the afternoon nap takes
+// them; one more cup after that also brings 眠気）. Energy drinks
+// never do any of this — the status is alcohol-only.
+const ALCOHOL_KEYWORDS = ["ビール", "日本酒", "ワイン", "ウイスキー", "焼酎", "シャンパン", "梅酒", "お酒"];
+
+function isAlcoholItem(itemName: string): boolean {
+  if (itemName.includes("甘酒")) return false; // amazake is sweet rice drink, not booze
+  return ALCOHOL_KEYWORDS.some((k) => itemName.includes(k));
+}
+
+// 0 = sober, 1 = ほろ酔い, 2 = べろべろ.
+function tipsyLevel(misc: MiscState, id: string): 0 | 1 | 2 {
+  if (hasStatusFx(misc, id, "drunk")) return 2;
+  if (hasStatusFx(misc, id, "tipsy")) return 1;
+  return 0;
+}
+
+function grantTipsy(misc: MiscState, id: string, source: string) {
+  const lv = tipsyLevel(misc, id);
+  if (lv === 2) {
+    // Already deep: another cup only keeps them there — and brings
+    // the sleepiness that comes with it.
+    grantStatusFx(misc, id, "drunk", 3, source);
+    grantStatusFx(misc, id, "sleepy", 3, source);
+  } else if (lv === 1) {
+    removeStatusFx(misc, id, "tipsy");
+    grantStatusFx(misc, id, "drunk", 3, source);
+  } else {
+    grantStatusFx(misc, id, "tipsy", 3, source);
+  }
 }
 
 // The unified "what's on this resident right now" view: timed
@@ -1696,6 +2632,101 @@ async function pantryTakeOne(db: Db, itemName: string): Promise<boolean> {
   return true;
 }
 
+// ------------------------------------------------------------ 醸造
+// Brewing on the frontier: もづく builds 醸造樽 (brewing barrels)
+// at the workbench out of wood and clay; a batch can then be
+// started from pantry stock — beer from the field's wheat （麦×2),
+// a tonic from foraged greens and berries (採集×2). A batch ferments
+// overnight and lands in the item box the next day as finished
+// drinks (giftable, and shared in the evening 乾杯）. A land holds
+// up to BREW_MAX_BARRELS barrels and each barrel ferments its own
+// batch, so several drinks can be on the go at once. The state
+// transition lives here so the tick's brewing event and a direct
+// talk ask run exactly the same step.
+type BrewDrink = "beer" | "tonic";
+const BREW_META: Record<BrewDrink, { name: string; emoji: string }> = {
+  beer: { name: "ビール", emoji: "🍺" },
+  tonic: { name: "栄養ドリンク", emoji: "🧃" },
+};
+const BREW_BARREL_COST: Partial<Record<MaterialKey, number>> = { wood: 10, clay: 2 };
+const BREW_MAX_BARRELS = 3;
+
+type BrewStepResult =
+  | { type: "barrel"; count: number }
+  | { type: "barrelsFull" } // a barrel was asked for but all 3 already stand — nothing changed
+  | { type: "started"; drink: BrewDrink; used: string[] }
+  | { type: "shortMaterials" }
+  | { type: "allFermenting"; drinks: string[] } // every barrel is busy — nothing changed
+  | { type: "shortIngredients"; drink: BrewDrink };
+
+// buildBarrel: the ask was for another barrel itself (「醸造樽を
+// 作って」). Without it, the ask is for a batch — and with no barrel
+// standing yet, a batch ask builds the first barrel, as it always
+// has. A barrel ask at the cap returns barrelsFull and touches
+// nothing, so the caller can say so honestly.
+async function applyBrewStep(
+  db: Db,
+  kt: KaitakuState,
+  want: BrewDrink | null,
+  localDate: string,
+  by: string,
+  buildBarrel = false,
+): Promise<BrewStepResult> {
+  if (buildBarrel || kt.brewBarrels <= 0) {
+    if (kt.brewBarrels >= brewMaxBarrels(kt)) return { type: "barrelsFull" };
+    if (
+      kt.materials.wood < (BREW_BARREL_COST.wood ?? 0) ||
+      kt.materials.clay < (BREW_BARREL_COST.clay ?? 0)
+    ) {
+      return { type: "shortMaterials" };
+    }
+    kt.materials.wood -= BREW_BARREL_COST.wood ?? 0;
+    kt.materials.clay -= BREW_BARREL_COST.clay ?? 0;
+    kt.brewBarrels += 1;
+    return { type: "barrel", count: kt.brewBarrels };
+  }
+  if (kt.brews.length >= kt.brewBarrels) {
+    return { type: "allFermenting", drinks: kt.brews.map((b) => b.drink) };
+  }
+  const rows = await db.select().from(schema.pantry);
+  const wheat = rows
+    .filter((r) => r.itemName === "麦" && r.kind === "crop")
+    .reduce((s, r) => s + Math.max(0, r.qty), 0);
+  const forageQty = rows
+    .filter((r) => r.kind === "forage")
+    .reduce((s, r) => s + Math.max(0, r.qty), 0);
+  const canBeer = wheat >= 2;
+  const canTonic = forageQty >= 2;
+  const drink: BrewDrink | null =
+    want === "beer"
+      ? canBeer
+        ? "beer"
+        : null
+      : want === "tonic"
+        ? canTonic
+          ? "tonic"
+          : null
+        : canBeer
+          ? "beer"
+          : canTonic
+            ? "tonic"
+            : null;
+  if (!drink) return { type: "shortIngredients", drink: want ?? "beer" };
+  const used: string[] = [];
+  if (drink === "beer") {
+    for (let i = 0; i < 2; i++) {
+      if (await pantryTakeOne(db, "麦")) used.push("麦");
+    }
+  } else {
+    for (let i = 0; i < 2; i++) {
+      const name = await pantryTake(db, "forage");
+      if (name) used.push(name);
+    }
+  }
+  kt.brews.push({ drink, readyDay: nextDateStr(localDate), by });
+  return { type: "started", drink, used };
+}
+
 const GIFT_STAT_META = {
   hunger: { icon: "🍙", label: "お腹" },
   energy: { icon: "⚡", label: "元気" },
@@ -1704,7 +2735,7 @@ const GIFT_STAT_META = {
 } as const;
 type GiftStat = keyof typeof GIFT_STAT_META;
 
-const CHEER_FALLBACKS: Record<ResidentId, string> = {
+const CHEER_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "おう！応援ありがと！ぼく、もっと頑張るよ！",
   mozuku: "応援ありがとー！もづく、やる気出てきたー！",
   rakasha: "応援、ありがとうございます。少しずつ、形にしていきますね。",
@@ -1740,6 +2771,20 @@ const OUTDOOR_SLEEP_WEIGHT: Record<ResidentId, number> = {
   mitora: 0.4,
   nox: 0.12,
 };
+
+// ------------------------------------------------------------ お泊まり会
+// Once the house stands, the tent would otherwise gather dust — so
+// on a clear, starry night the whole sleeping crew sometimes camps
+// in the tent anyway (the night roll puts every sleeper on a "tent"
+// spot). The night's dreams lean toward the stars, nightmares get
+// rarer, and the morning after lands brighter (+mood, an episodic
+// memory, an album card). A completed 星見ドーム (the stardome life
+// project) makes the crew keener to sleep under the sky, so the
+// roll succeeds far more often while it stands.
+const SLEEPOVER_CHANCE = 0.15;
+const SLEEPOVER_CHANCE_STARDOME = 0.45;
+const SLEEPOVER_NIGHTMARE_CHANCE = 0.08; // vs the usual 0.15
+const SLEEPOVER_MORNING_MOOD = 6;
 
 // ------------------------------------------------------------ colds
 // The one gap in the weather gate: someone fell asleep outside on a
@@ -1844,11 +2889,33 @@ interface MiscState {
   // after the fix moves the current night's already-rolled outdoor
   // sleepers into the tent and stamps this true (see runTick).
   tentSleepRepairDone: boolean;
-  // Wet-nap rescue: a napper a friend has carried in out of the
-  // rain/snow (see the rescue block in runTick). While a span is
-  // live their place is the indoor sleeping spot, even if the
-  // outing that took them outside is still running.
+  // One-time repair stamp for the blanket carryover fix (2026-12-07):
+  // blankets wove on a previous land wrongly traveled to the current
+  // (seaside, cycle 2) land. The repair clears the current land's
+  // blankets once and stamps this true, so blankets woven on THIS
+  // land afterwards are never touched by it.
+  blanketCarryoverRepairDone: boolean;
+  // Wet-nap shelter: a napper whose place is the indoor sleeping
+  // spot — carried in out of the rain/snow by a friend (the wet-nap
+  // rescue / cold carry in runTick, or a carry instruction), or put
+  // down for a nap by a sleep instruction on a wet day while a roof
+  // stands (the nap then opens sheltered, with its outing span
+  // ended). While a span is live their place is under the roof,
+  // even if the outing that took them outside is still running.
   napShelter: { id: string; untilMs: number }[];
+  // Indoors stays （おうちにいる）: spans during which an AWAKE
+  // resident stays under the roof because せんせい told them to go
+  // inside (a talk instruction, or a world prompt to everyone /
+  // the named ones). While a span is live their place is under the
+  // roof — the house once it stands, the tent before it — judged
+  // in locateResident alongside the home rests, ahead of outings,
+  // the ordinary hash split and the night-owl spots. Entering ends
+  // any outing / thrown-out span for that resident; going out on
+  // an outing (an event, a work crew, a come instruction, being
+  // thrown out) ends the stay. With no roof standing the span
+  // means nothing. This is the state that was missing when
+  // 「おうちにはいろう」 only ever produced an agreeing reply.
+  indoors: { id: string; untilMs: number }[];
   // Cold exposure （🥶 さむい）: minutes spent awake outdoors in
   // cold conditions (snow, rain — wet cold — or a winter day) on
   // chillDay. Crossing the grant threshold applies the chilly
@@ -1869,6 +2936,13 @@ interface MiscState {
   collapseZeroSince: Record<string, number>; // id -> epoch ms energy first hit 0 while awake
   collapseGraceUntil: Record<string, number>; // id -> epoch ms: no new collapse before this
   collapseLastAt: number; // epoch ms of the most recent fall, garden-wide (spacing guard)
+  // Home rests （おうちでひと休み）: spans during which a worn-out
+  // resident is resting at home (see RestSpan). A span is removed
+  // once a tick has observed its end, which arms the rest grace
+  // window — the same anti-loop shape as the collapses, and just
+  // as deliberately without a once-a-day stamp.
+  rests: RestSpan[];
+  restGraceUntil: Record<string, number>; // id -> epoch ms: no new home rest before this
   // Puddles after the rain: visible until puddleUntil (epoch ms); the
   // puddle-play moment fires at most once per clearing (puddleFiredAt).
   puddleUntil: number;
@@ -1887,6 +2961,15 @@ interface MiscState {
   // they fire at most once and only face-to-face.
   dreamNight: string;
   dreams: DreamEntry[];
+  // お泊まり会 (tent sleepover): tentNight is the nightKey of the
+  // most recent night the whole sleeping crew camped in the tent
+  // even though the house stands; tentMorningDay is the localDate
+  // its morning-after bonus already ran; tentForced is a debug
+  // reservation that makes the next eligible clear night a
+  // sleepover for sure (consumed when it fires).
+  tentNight: string;
+  tentMorningDay: string;
+  tentForced: boolean;
   // Letters （お手紙）: letters residents wrote to せんせい. A reply
   // raises the writer's bond; the writer's reaction to a reply can
   // fire as a small event the next day (reacted flag).
@@ -1925,6 +3008,20 @@ interface MiscState {
   fxMorning: { day: string; sleepyIds: string[]; spicyIds: string[]; applied: boolean };
   fxAlarm: { day: string; ids: string[] };
   fxPlanted: { name: string; plantedDay: string } | null;
+  // Pillow gifts （枕元の贈り物）: gifts せんせい left beside a
+  // SLEEPING resident's pillow (the giveItem sleeping path). The
+  // recipient has not noticed them yet: they wait here until the
+  // first tick that finds the resident awake, when the discovery
+  // reaction fires (judged like a waking gift, filed to the diary).
+  // While they wait, the pile can also slip into that night's dream
+  // (pillowDreamNight remembers which night already dreamed it, per
+  // resident). pillowBackfillDone stamps the one-time rebuild of
+  // this list from the diary's own 「枕元に…置いた」 gift entries —
+  // piles placed before this state existed (the diary is the only
+  // record they were sleeping gifts).
+  pillowGifts: Record<string, PillowGift[]>;
+  pillowDreamNight: Record<string, string>;
+  pillowBackfillDone: boolean;
   // Buff / debuff base （状態効果）: timed status effects per resident,
   // granted by judged gifts, events and the weather chains. Same-key
   // effects refresh instead of stacking; expiry is noted in the
@@ -1941,6 +3038,31 @@ interface MiscState {
   // rampage vents the count one level on the spot (see the tantrum
   // block), a stomp leaves it standing.
   roughStreak: Record<string, { count: number; lastMs: number }>;
+  // Soaked （びしょ濡れ）: the last pond dunking's window per
+  // resident (see touchCharacter's splash block). While now is
+  // inside the window the temperature drift target sits 0.5℃ lower
+  // in tempTargetOf; under a roof (house / tent) or beside the
+  // bonfire the resident dries faster and the window effectively
+  // closes SOAKED_DRY_WINDOW_MS after the dunk instead.
+  soakedUntil: Record<string, { atMs: number; untilMs: number }>;
+  // Held over the fire （火の上に持ち続け）: live spans of a resident
+  // せんせい is currently holding over the bonfire, id -> the span
+  // { sinceMs: the ms the hold over the fire began, settled: how
+  // many rough-touch settlements have already been accounted for
+  // this span — slot 0 is the opening instant itself, then one per
+  // full 15 s — initialSettled: whether slot 0 (the opening
+  // instant's settlement) has been accounted yet, peakTemp: the
+  // highest body temperature (hundredths of a degree) the tick has
+  // heated the resident to during this span, 0 while none has been
+  // recorded — the roasting episode memory quotes it } (reported
+  // by the client through reportFireHold, which owns the held
+  // position). While a span is live the tick heats the body fast,
+  // keeps the 🥵あちあち status on, and settles one rough touch
+  // at the opening instant and per full 15 s of holding after it
+  // (see settleFireHoldStreak); closing the span settles nothing
+  // more. A span whose close never arrives is dropped by the tick
+  // after FIRE_HOLD_STALE_MS.
+  fireHold: Record<string, { sinceMs: number; settled: number; initialSettled: boolean; peakTemp: number }>;
   // Big crying （大泣き）: live spans of a resident whose mood hit
   // rock bottom and who broke down sobbing where they stood (see
   // CrySpan), plus the per-resident cooldown after a fit ends —
@@ -1950,10 +3072,10 @@ interface MiscState {
   crySpans: CrySpan[];
   cryCooldownUntil: Record<string, number>; // id -> epoch ms
   owlDebuffDay: string; // localDate the post-night-owl 眠気 was applied
+  sleepSettleDay: string; // localDate the morning sleep settlement last ran
   // Item box （持ち物箱）: the shared stock of things residents found
   // and brought back. Gifts are drawn from here (and the pantry);
   // provenance (who found it, where) travels with the row.
-  itemBoxDay: string; // localDate the pickup roll last ran (chain guard)
   peerGiftDay: string; // localDate peer gifts last happened
   peerGiftCount: number; // peer gifts already given that day (max 2)
   deliveryDay: string; // localDate せんせい last used the お届け物 route
@@ -2010,8 +3132,18 @@ interface CollapseSpan {
   fromMs: number;
   untilMs: number;
   spot: string; // SleepSpot where they fell
-  carriedBy: string; // rescuer id, "" = nobody carried them
+  carriedBy: string; // rescuer id | "sensei" （おうちボタン), "" = nobody carried them
   carriedSpot: string; // SleepSpot they were carried to ("" until carried)
+}
+
+// A home-rest span （おうちでひと休み）: a resident whose energy ran
+// low went home to lie down for a while (see the rest block in
+// runTick). Billed as sleep, placed under the roof, out of every
+// event cast — the gentle step BEFORE the collapse at empty.
+interface RestSpan {
+  id: string;
+  fromMs: number;
+  untilMs: number;
 }
 
 // One timed buff / debuff on a resident.
@@ -2078,6 +3210,17 @@ interface WorkJob {
   natural: boolean; // fishing: roll at natural odds, as a prompted trip does
 }
 
+// One gift waiting by a sleeping resident's pillow (see
+// MiscState.pillowGifts): what it is, whether it was handed over as
+// food, where it came from, and the localDate it was placed. The
+// discovery reaction is generated when the resident wakes.
+interface PillowGift {
+  itemName: string;
+  isFood: boolean;
+  provenance: string;
+  day: string; // localDate placed by the pillow
+}
+
 interface DreamEntry {
   ids: string[]; // dreamer(s): 1 = solo dream, 2 = shared dream
   shared: boolean;
@@ -2092,7 +3235,91 @@ interface DreamEntry {
   comforted: boolean; // the nightmare comfort moment has fired (or had nobody to fire with)
 }
 
+// ------------------------------------------------- world_state gateway
+// The one way in and out of the world_state row. loadWorld reads it;
+// patchWorld writes it column by column — and misc_state key by key.
+//
+// misc_state holds dozens of unrelated keys (spans, day guards, books,
+// letters…). Every writer used to stringify its whole parsed copy back,
+// so a writer holding an older copy rewound every key it had not even
+// touched. patchWorld instead works out which top-level keys the caller
+// actually changed since it parsed them (parseMisc remembers a
+// per-object baseline), re-reads the stored misc_state, and lays only
+// those keys over it. With nothing else writing in between, the stored
+// text is byte-for-byte what a whole-object write produced — the JSON's
+// shape and meaning are unchanged, and parseMisc's compatibility reads
+// stay exactly as they were.
+type WorldRow = typeof schema.worldState.$inferSelect;
+type WorldPatch = Partial<Omit<WorldRow, "id" | "miscState">> & {
+  // The caller's parsed (and mutated) misc object — never a string.
+  misc?: MiscState;
+};
+
+async function loadWorld(db: Db): Promise<WorldRow | undefined> {
+  const [row] = await db.select().from(schema.worldState).limit(1);
+  return row;
+}
+
+// Per parsed misc object: each top-level key's serialized value as of
+// the parse (or as of this object's last patchWorld write).
+const miscBaseline = new WeakMap<MiscState, Record<string, string | undefined>>();
+function miscSnapshot(misc: MiscState): Record<string, string | undefined> {
+  const snap: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(misc)) snap[k] = JSON.stringify(v);
+  return snap;
+}
+
+// Writes the given columns of the world_state row. `misc` writes only
+// the keys changed since that object was parsed. `onlyIf` adds a guard
+// to the UPDATE (a compare-and-swap on a column's stored text); the
+// result says whether the row was written.
+async function patchWorld(db: Db, patch: WorldPatch, opts?: { onlyIf?: SQL }): Promise<boolean> {
+  const { misc, ...cols } = patch;
+  const set: Partial<WorldRow> = { ...cols };
+  let miscAfter: Record<string, string | undefined> | null = null;
+  if (misc) {
+    const base = miscBaseline.get(misc);
+    const after = miscSnapshot(misc);
+    // An object parseMisc never saw has no baseline: every key counts
+    // as changed (the old whole-object write).
+    const changed = Object.keys(after).filter((k) => !base || base[k] !== after[k]);
+    if (changed.length > 0) {
+      const [cur] = await db
+        .select({ miscState: schema.worldState.miscState })
+        .from(schema.worldState)
+        .where(eq(schema.worldState.id, 1))
+        .limit(1);
+      const merged = parseMiscFields(cur?.miscState) as unknown as Record<string, unknown>;
+      const mine = misc as unknown as Record<string, unknown>;
+      for (const k of changed) merged[k] = mine[k];
+      set.miscState = JSON.stringify(merged);
+      miscAfter = after;
+    }
+  }
+  if (Object.keys(set).length === 0) return true;
+  if (opts?.onlyIf) {
+    const rows = await db
+      .update(schema.worldState)
+      .set(set)
+      .where(and(eq(schema.worldState.id, 1), opts.onlyIf))
+      .returning({ id: schema.worldState.id });
+    if (rows.length === 0) return false;
+  } else {
+    await db.update(schema.worldState).set(set).where(eq(schema.worldState.id, 1));
+  }
+  // The written keys are this object's new baseline: a later patch of
+  // the same object writes only what changed after this one.
+  if (misc && miscAfter) miscBaseline.set(misc, miscAfter);
+  return true;
+}
+
 function parseMisc(text: string | null | undefined): MiscState {
+  const misc = parseMiscFields(text);
+  miscBaseline.set(misc, miscSnapshot(misc));
+  return misc;
+}
+
+function parseMiscFields(text: string | null | undefined): MiscState {
   const raw = parseJson<Partial<MiscState> | null>(text ?? "null", null) ?? {};
   return {
     fishMisses: typeof raw.fishMisses === "number" && raw.fishMisses > 0 ? Math.floor(raw.fishMisses) : 0,
@@ -2134,6 +3361,7 @@ function parseMisc(text: string | null | undefined): MiscState {
           .slice(-10)
       : [],
     tentSleepRepairDone: raw.tentSleepRepairDone === true,
+    blanketCarryoverRepairDone: raw.blanketCarryoverRepairDone === true,
     thrownOut: Array.isArray(raw.thrownOut)
       ? raw.thrownOut
           .filter(
@@ -2148,6 +3376,18 @@ function parseMisc(text: string | null | undefined): MiscState {
       : [],
     napShelter: Array.isArray(raw.napShelter)
       ? raw.napShelter
+          .filter(
+            (o): o is { id: string; untilMs: number } =>
+              !!o &&
+              typeof o === "object" &&
+              typeof (o as { id: unknown }).id === "string" &&
+              (RESIDENT_IDS as readonly string[]).includes((o as { id: string }).id) &&
+              typeof (o as { untilMs: unknown }).untilMs === "number",
+          )
+          .slice(-10)
+      : [],
+    indoors: Array.isArray(raw.indoors)
+      ? raw.indoors
           .filter(
             (o): o is { id: string; untilMs: number } =>
               !!o &&
@@ -2206,10 +3446,36 @@ function parseMisc(text: string | null | undefined): MiscState {
           )
         : {},
     collapseLastAt: typeof raw.collapseLastAt === "number" && raw.collapseLastAt > 0 ? raw.collapseLastAt : 0,
+    rests: Array.isArray(raw.rests)
+      ? raw.rests
+          .filter(
+            (s): s is RestSpan =>
+              !!s &&
+              typeof s === "object" &&
+              typeof (s as RestSpan).id === "string" &&
+              (RESIDENT_IDS as readonly string[]).includes((s as RestSpan).id) &&
+              typeof (s as RestSpan).fromMs === "number" &&
+              typeof (s as RestSpan).untilMs === "number" &&
+              (s as RestSpan).untilMs > (s as RestSpan).fromMs,
+          )
+          .map((s) => ({ id: s.id, fromMs: s.fromMs, untilMs: s.untilMs }))
+          .slice(-10)
+      : [],
+    restGraceUntil:
+      raw.restGraceUntil && typeof raw.restGraceUntil === "object"
+        ? Object.fromEntries(
+            Object.entries(raw.restGraceUntil).filter(
+              ([k, v]) => (RESIDENT_IDS as readonly string[]).includes(k) && typeof v === "number" && (v as number) > 0,
+            ),
+          )
+        : {},
     puddleUntil: typeof raw.puddleUntil === "number" && raw.puddleUntil > 0 ? raw.puddleUntil : 0,
     puddleFiredAt: typeof raw.puddleFiredAt === "number" && raw.puddleFiredAt > 0 ? raw.puddleFiredAt : 0,
     wallShiftMs: typeof raw.wallShiftMs === "number" && Number.isFinite(raw.wallShiftMs) ? raw.wallShiftMs : null,
     dreamNight: typeof raw.dreamNight === "string" ? raw.dreamNight : "",
+    tentNight: typeof raw.tentNight === "string" ? raw.tentNight : "",
+    tentMorningDay: typeof raw.tentMorningDay === "string" ? raw.tentMorningDay : "",
+    tentForced: raw.tentForced === true,
     dreams: Array.isArray(raw.dreams)
       ? raw.dreams
           .filter((d): d is DreamEntry => !!d && typeof d === "object" && Array.isArray((d as DreamEntry).ids))
@@ -2256,7 +3522,7 @@ function parseMisc(text: string | null | undefined): MiscState {
           }
         : null,
     seasonalDay: typeof raw.seasonalDay === "string" ? raw.seasonalDay : "",
-    creatureKind: raw.creatureKind === "butterfly" || raw.creatureKind === "bird" || raw.creatureKind === "frog" ? raw.creatureKind : "",
+    creatureKind: typeof raw.creatureKind === "string" && raw.creatureKind in ALL_CREATURES ? raw.creatureKind : "",
     creatureUntil: typeof raw.creatureUntil === "number" && raw.creatureUntil > 0 ? raw.creatureUntil : 0,
     creatureReacted: raw.creatureReacted === true,
     diaryDay: typeof raw.diaryDay === "string" ? raw.diaryDay : "",
@@ -2346,6 +3612,38 @@ function parseMisc(text: string | null | undefined): MiscState {
             plantedDay: typeof raw.fxPlanted.plantedDay === "string" ? raw.fxPlanted.plantedDay : "",
           }
         : null,
+    pillowGifts:
+      raw.pillowGifts && typeof raw.pillowGifts === "object"
+        ? Object.fromEntries(
+            Object.entries(raw.pillowGifts as Record<string, unknown>)
+              .filter(([id, v]) => (RESIDENT_IDS as readonly string[]).includes(id) && Array.isArray(v))
+              .map(([id, v]) => [
+                id,
+                (v as unknown[])
+                  .filter(
+                    (g): g is PillowGift =>
+                      !!g && typeof g === "object" && typeof (g as PillowGift).itemName === "string",
+                  )
+                  .map((g) => ({
+                    itemName: g.itemName,
+                    isFood: g.isFood === true,
+                    provenance: typeof g.provenance === "string" ? g.provenance : "",
+                    day: typeof g.day === "string" ? g.day : "",
+                  })),
+              ])
+              .filter(([, v]) => (v as PillowGift[]).length > 0),
+          )
+        : {},
+    pillowDreamNight:
+      raw.pillowDreamNight && typeof raw.pillowDreamNight === "object"
+        ? Object.fromEntries(
+            Object.entries(raw.pillowDreamNight as Record<string, unknown>).filter(
+              (e): e is [string, string] =>
+                (RESIDENT_IDS as readonly string[]).includes(e[0]) && typeof e[1] === "string",
+            ),
+          )
+        : {},
+    pillowBackfillDone: raw.pillowBackfillDone === true,
     statusFx:
       raw.statusFx && typeof raw.statusFx === "object"
         ? Object.fromEntries(
@@ -2383,6 +3681,71 @@ function parseMisc(text: string | null | undefined): MiscState {
               .map(([id, v]) => [id, { count: Math.floor(v.count), lastMs: v.lastMs }]),
           )
         : {},
+    soakedUntil:
+      raw.soakedUntil && typeof raw.soakedUntil === "object"
+        ? Object.fromEntries(
+            Object.entries(raw.soakedUntil as Record<string, unknown>)
+              .filter(
+                (e): e is [string, { atMs: number; untilMs: number }] =>
+                  (RESIDENT_IDS as readonly string[]).includes(e[0]) &&
+                  !!e[1] &&
+                  typeof e[1] === "object" &&
+                  typeof (e[1] as { atMs: unknown }).atMs === "number" &&
+                  (e[1] as { atMs: number }).atMs > 0 &&
+                  typeof (e[1] as { untilMs: unknown }).untilMs === "number" &&
+                  (e[1] as { untilMs: number }).untilMs > (e[1] as { atMs: number }).atMs,
+              )
+              .map(([id, v]) => [id, { atMs: v.atMs, untilMs: v.untilMs }]),
+          )
+        : {},
+    fireHold:
+      raw.fireHold && typeof raw.fireHold === "object"
+        ? Object.fromEntries(
+            Object.entries(raw.fireHold as Record<string, unknown>).flatMap(([id, v]) => {
+              if (!(RESIDENT_IDS as readonly string[]).includes(id)) return [];
+              // Current shape: { sinceMs, settled, initialSettled,
+              // peakTemp }. A span stored by the
+              // pre-continuous-settlement build is a bare start-ms
+              // number; it upgrades in place with nothing settled
+              // yet. A span stored by the continuous build
+              // ({ sinceMs, settled }, settled counting only the old
+              // 15 s boundaries) keeps its settled count — the
+              // tick's due formula (1 + full 15 s spans) then
+              // accounts the missing opening settlement exactly
+              // once, because initialSettled reads false for it.
+              // Spans stored before peak tracking read peakTemp 0
+              // (unknown) and the memory simply omits the peak.
+              if (typeof v === "number" && v > 0)
+                return [[id, { sinceMs: v, settled: 0, initialSettled: false, peakTemp: 0 }] as const];
+              if (
+                v &&
+                typeof v === "object" &&
+                typeof (v as { sinceMs: unknown }).sinceMs === "number" &&
+                (v as { sinceMs: number }).sinceMs > 0
+              ) {
+                const settledRaw = (v as { settled: unknown }).settled;
+                const settled =
+                  typeof settledRaw === "number" && settledRaw > 0 ? Math.floor(settledRaw) : 0;
+                const peakRaw = (v as { peakTemp: unknown }).peakTemp;
+                const peakTemp =
+                  typeof peakRaw === "number" && peakRaw > 0 ? Math.floor(peakRaw) : 0;
+                return [
+                  [
+                    id,
+                    {
+                      sinceMs: (v as { sinceMs: number }).sinceMs,
+                      settled,
+                      initialSettled:
+                        (v as { initialSettled: unknown }).initialSettled === true,
+                      peakTemp,
+                    },
+                  ] as const,
+                ];
+              }
+              return [];
+            }),
+          )
+        : {},
     crySpans: Array.isArray(raw.crySpans)
       ? raw.crySpans
           .filter(
@@ -2414,7 +3777,7 @@ function parseMisc(text: string | null | undefined): MiscState {
           )
         : {},
     owlDebuffDay: typeof raw.owlDebuffDay === "string" ? raw.owlDebuffDay : "",
-    itemBoxDay: typeof raw.itemBoxDay === "string" ? raw.itemBoxDay : "",
+    sleepSettleDay: typeof raw.sleepSettleDay === "string" ? raw.sleepSettleDay : "",
     peerGiftDay: typeof raw.peerGiftDay === "string" ? raw.peerGiftDay : "",
     peerGiftCount: typeof raw.peerGiftCount === "number" && raw.peerGiftCount > 0 ? Math.floor(raw.peerGiftCount) : 0,
     deliveryDay: typeof raw.deliveryDay === "string" ? raw.deliveryDay : "",
@@ -2577,7 +3940,7 @@ function furnishLevelFor(misc: MiscState, buildStage: number, which: "tent" | "h
   if (stored >= 0) return Math.min(FURNISH_MAX, stored);
   // First derivation for an existing world: a plausible middle stage
   // from how far the garden itself has grown — never the final form.
-  if (which === "tent") return buildStage >= 6 ? 2 : buildStage >= 3 ? 1 : buildStage >= 1 ? 1 : 0;
+  if (which === "tent") return buildStage >= 6 ? 2 : buildStage >= 1 ? 1 : 0;
   return buildStage >= 9 ? 2 : buildStage >= 7 ? 1 : 0;
 }
 
@@ -2593,34 +3956,91 @@ export const COMPANIONS = {
 export type CompanionKind = keyof typeof COMPANIONS;
 const VISIT_MINUTES = 25;
 
-const COMPANION_ARRIVE_FALLBACKS: Record<CompanionKind, { narration: string; line: string }> = {
+const COMPANION_ARRIVE_FALLBACKS: Record<CompanionKind, { narration: string; line: LinePool }> = {
   cat: {
     narration: "庭の入口から、黒い影がするりと入ってきた。めかぶの相棒、くろねこだ。まっすぐめかぶのそばまで来ると、くるんと尻尾を巻いて座った。",
-    line: "くろねこ！来てくれたんだ！ぼく、今日はね、すごいもの作ってるんだよ。見てて！",
+    line: [
+      "くろねこ！来てくれたんだ！ぼく、今日はね、すごいもの作ってるんだよ。見てて！",
+      "くろねこだー！ぼく、待ってたんだよ！今日も一緒に遊ぼうね！",
+      "わーい、くろねこ！ぼくの工具箱、見せてあげる！すごいもの入ってるんだよ！",
+    ],
   },
   bot: {
     narration: "カタカタと小さな音を立てて、つくろボットが庭にやってきた。もづくの相棒の修理ロボットだ。もづくの足元で止まると、レンチをちょこんと掲げた。",
-    line: "つくろボットー！来てくれたの！？もづくね、今すっごいもの作ってる途中なんだー！",
+    line: [
+      "つくろボットー！来てくれたの！？もづくね、今すっごいもの作ってる途中なんだー！",
+      "つくろボットだー！もづく、待ってたよー！今日も一緒にものづくりしよー！",
+      "わーい、つくろボットー！カタカタ音、久しぶりに聞けて嬉しいー！",
+    ],
   },
 };
 
-const COMPANION_PLAY_FALLBACKS: Record<CompanionKind, { chase: string; rest: string }> = {
+const COMPANION_PLAY_FALLBACKS: Record<CompanionKind, { chase: LinePool; rest: LinePool }> = {
   cat: {
-    chase: "くろねこが急に走り出した！ぼくも追いかけるー！待って待ってー！",
-    rest: "くろねこと並んで、木の下でごろん…。あったかくて、眠くなっちゃうね。",
+    chase: [
+      "くろねこが急に走り出した！ぼくも追いかけるー！待って待ってー！",
+      "くろねこ、速いー！ぼくも負けないよー！待ってー！",
+    ],
+    rest: [
+      "くろねこと並んで、木の下でごろん…。あったかくて、眠くなっちゃうね。",
+      "くろねこの隣、あったかい…。ぼく、ちょっとだけ目を閉じるね…。",
+    ],
   },
   bot: {
-    chase: "つくろボットがカタカタ走る！もづくも追いかけっこ、まけないよー！",
-    rest: "つくろボットの隣でひと休み。カタッて音が、子守歌みたいだねー。",
+    chase: [
+      "つくろボットがカタカタ走る！もづくも追いかけっこ、まけないよー！",
+      "つくろボット、速いー！もづくも追いかけるよー！待ってー！",
+    ],
+    rest: [
+      "つくろボットの隣でひと休み。カタッて音が、子守歌みたいだねー。",
+      "つくろボットの隣、落ち着くねー…。もづく、ちょっとだけ目を閉じるね…。",
+    ],
   },
 };
 
-const COMPANION_BYE_FALLBACKS: Record<CompanionKind, string> = {
-  cat: "くろねこ、もう帰るの？…うん、また遊びに来てね。ぼく、ここにいるから。",
-  bot: "つくろボット、帰っちゃうのー？また修理しに来てね！もづく、待ってるからー！",
+const COMPANION_BYE_FALLBACKS: Record<CompanionKind, LinePool> = {
+  cat: [
+    "くろねこ、もう帰るの？…うん、また遊びに来てね。ぼく、ここにいるから。",
+    "くろねこ、バイバイ…。また来てね、ぼく待ってるからね！",
+  ],
+  bot: [
+    "つくろボット、帰っちゃうのー？また修理しに来てね！もづく、待ってるからー！",
+    "つくろボット、バイバーイ！また遊びに来てねー！もづく、待ってるよー！",
+  ],
 };
 
-const STAR_FALLBACKS: Record<ResidentId, string> = {
+// ほろ酔いの独り言 pools (module level so pickLine's shuffle bag
+// persists across ticks; defined inside runTick it reset every
+// tick and the same mutter could repeat back to back).
+const TIPSY_MUTTERS: Record<ResidentId, LinePool> = {
+  mekabu: [
+    "ビールは労働をいたわる神の水…！今日もがんばったから、うまいんだよなー！",
+    "えへへ…神の水、うまいじゃん…！ぼくの工具も、喜んでる気がする…！",
+    "かんぱーい…！今日の疲れ、ぜんぶ流れてっちゃうね…！",
+  ],
+  mozuku: [
+    "かんぱ〜い…えへへ、神の水ってほんとだねぇ。体がぽかぽかしてきた〜",
+    "えへへへ〜…もづく、ほろ酔いだよー…世界がふわふわしてる〜",
+    "神の水、ありがとー…！もづく、明日もがんばれちゃう〜",
+  ],
+  rakasha: [
+    "ふふ…労働をいたわる神の水…。今日の記録も、ちゃんと書けました…",
+    "ふふ…ほろ酔いです…。字が、少しだけ踊ってしまいます…",
+    "神の水…。今日の疲れが、静かにほどけていきますね…",
+  ],
+  mitora: [
+    "ほろ酔いで星を見ると、星座がゆらゆら踊って見えるの…！神の水の魔法かも！",
+    "えへへ…星が二重に見える…！神の水の魔法だね…！",
+    "かんぱーい…！みとら、ほろ酔いで星見するの、大好き…！",
+  ],
+  nox: [
+    "半分飲んで、半分は明日に…ううん、今日は全部いただこう。神の水だもの。",
+    "…神の水。…均衡が、少しだけ傾くのも、悪くないね…",
+    "…ほろ酔い。…昼の疲れと、夜の静けさの、境目にいる…",
+  ],
+};
+
+const STAR_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "流れ星！見た！？ぼくのお願いはね…内緒！言ったら叶わないんだって！",
   mozuku: "流れ星ー！お願いお願い！みんながずっと笑ってますようにー！",
   rakasha: "流れ星…！記録する間もなく消えてしまいました。でも、目に焼き付けましたよ。",
@@ -2651,6 +4071,49 @@ const DREAM_FALLBACKS: Record<ResidentId, { narration: string; line: string }> =
   },
 };
 
+// Star-leaning dream fallbacks for お泊まり会 nights: each resident's
+// own motifs, pulled toward the sky they slept under.
+const STAR_DREAM_FALLBACKS: Record<ResidentId, { narration: string; line: string }> = {
+  mekabu: {
+    narration: "めかぶの夢の中では、工具箱が流れ星に引かれて空を飛んでいた。星屑を集めて、空に大きな歯車時計を組み立てる夢。",
+    line: "…星…集めて…でっかい時計…作る…すー…。",
+  },
+  mozuku: {
+    narration: "もづくの夢の中では、星がぜんぶお菓子になっていた。流れ星はキャンディで、天の川はミルクの川。みんなで流れ星を追いかける夢。",
+    line: "…星のお菓子…流れ星キャンディ…すー…。",
+  },
+  rakasha: {
+    narration: "らかしゃの夢の中では、夜空が大きなノートのページだった。星がひとつずつ文字になって、今日の出来事を静かに綴っていく夢。",
+    line: "…星の文字…記録…しなきゃ…すー…。",
+  },
+  mitora: {
+    narration: "みとらの夢の中では、テントの天井がそのまま星空になっていた。寝袋に包まったまま星座の間を漂って、流れ星と競争する夢。",
+    line: "…流れ星と…競争…まけない…すー…。",
+  },
+  nox: {
+    narration: "ノクスの夢の中では、白い昼の星と黒い夜の星が半分ずつ空を分けていた。真ん中の境目に腰かけて、どちらにも落ちない星を眺める夢。",
+    line: "…昼の星…夜の星…まんなか…すー…。",
+  },
+};
+
+// お泊まり会: the goodnight lines as the crew settles into the tent,
+// and the morning-after lines as they wake under the canvas.
+const SLEEPOVER_FALLBACKS: Record<ResidentId, LinePool> = {
+  mekabu: "今日はテントで寝る日！寝袋並べるの、ぼくがやる！星、見えるかなー！",
+  mozuku: "お泊まり会だー！テントでみんなで寝るの、たのしみー！",
+  rakasha: "星空のきれいな夜ですね。今夜はテントで眠りましょう。",
+  mitora: "やったー！テント泊！寝る前に星座、ぜんぶ数えちゃうんだから！",
+  nox: "…テントで眠る夜も、悪くない。星が近い。",
+};
+
+const SLEEPOVER_MORNING_FALLBACKS: Record<ResidentId, LinePool> = {
+  mekabu: "んー…テントで寝るの、最高だった！星、まだ見えるかな…あ、もう朝か！",
+  mozuku: "ふぁー…テントの朝ー！なんか体が軽いー！お泊まり会、またやろうねー！",
+  rakasha: "ふぁ…よく眠れました。テントの朝は、空気がおいしいですね。",
+  mitora: "おはよー！星の夢、見た気がする！あたし、今日は絶好調だよ！",
+  nox: "…ふぁ。星に一番近い場所で眠る朝は…悪くない。体が軽い。",
+};
+
 const NIGHTMARE_FALLBACKS: Record<ResidentId, { narration: string; line: string }> = {
   mekabu: {
     narration: "めかぶは少し怖い夢を見ていた。大事な工具が全部バラバラになって、組み立て直そうとしても手が届かない夢。",
@@ -2674,7 +4137,93 @@ const NIGHTMARE_FALLBACKS: Record<ResidentId, { narration: string; line: string 
   },
 };
 
-const DREAM_TALK_FALLBACKS: Record<ResidentId, string> = {
+// Dream fallbacks as pools （固定文レパートリー第2弾）: the original
+// scene first, then extra scenes in the same register, drawn with
+// pickBag so a fallback dream is not always the same dream.
+type DreamFallback = { narration: string; line: string };
+const DREAM_POOLS: Record<ResidentId, DreamFallback[]> = {
+  mekabu: [
+    DREAM_FALLBACKS.mekabu,
+    { narration: "めかぶの夢の中では、庭の木が全部ねじ式になっていて、回すと葉っぱが傘みたいに開いた。ぼくが得意げに全部の木を調整して回る夢。", line: "…木のねじ…もう少し…右に…すー…。" },
+    { narration: "めかぶの夢の中では、くろねこが小さな工具箱を背負って、ぼくの助手みたいにネジを運んでくれた。", line: "…くろねこ…そのネジ…ありがと…すー…。" },
+  ],
+  mozuku: [
+    DREAM_FALLBACKS.mozuku,
+    { narration: "もづくの夢の中では、庭じゅうに回路模様の花が咲いて、触れるたびにぽんっと光って音が鳴った。みんなで花のピアノを弾く夢。", line: "…お花の…ピアノ…きれいな音…すー…。" },
+    { narration: "もづくの夢の中では、つくろボットが山ほど増えて、みんなで一斉にカタカタとダンスを踊っていた。", line: "…つくろボット…いっぱい…カタカタ…すー…。" },
+  ],
+  rakasha: [
+    DREAM_FALLBACKS.rakasha,
+    { narration: "らかしゃの夢の中では、大きな本のページの上を歩いていて、一歩ごとに今日の出来事が文字になって書き込まれていった。", line: "…今日の記録…ちゃんと…書けた…すー…。" },
+    { narration: "らかしゃの夢の中では、蓮の葉がお皿になって、甘いお菓子が山盛りになっていた。みんなで少しずつ分け合う夢。", line: "…あまい…おかし…みんなの分も…すー…。" },
+  ],
+  mitora: [
+    DREAM_FALLBACKS.mitora,
+    { narration: "みとらの夢の中では、望遠鏡を覗くたびに星が近づいてきて、最後は星の表面に小さな庭が見えた。", line: "…星の庭…みつけた…すごい…すー…。" },
+    { narration: "みとらの夢の中では、星座の動物たちが空から降りてきて、庭でかくれんぼを始めた。", line: "…星座さん…みーつけた…すー…。" },
+  ],
+  nox: [
+    DREAM_FALLBACKS.nox,
+    { narration: "ノクスの夢の中では、太陽と月が同じ空に並んで、どちらもちょうどいい明るさで庭を照らしていた。", line: "…太陽と…月…どちらも…ちょうどいい…すー…。" },
+    { narration: "ノクスの夢の中では、白い石と黒い石を交互に並べて、庭にまっすぐな道を作っていた。", line: "…白と黒…交互に…まっすぐ…すー…。" },
+  ],
+};
+const STAR_DREAM_POOLS: Record<ResidentId, DreamFallback[]> = {
+  mekabu: [
+    STAR_DREAM_FALLBACKS.mekabu,
+    { narration: "めかぶの夢の中では、流れ星の尾にロープをかけて、星屑をバケツいっぱいに集めていた。集めた星屑で庭の明かりを作る夢。", line: "…星屑…バケツいっぱい…集めた…すー…。" },
+    { narration: "めかぶの夢の中では、テントの上に小さな天文台が建っていて、ぼくが歯車仕掛けの望遠鏡を調整していた。", line: "…望遠鏡…もう少し…ピント…すー…。" },
+  ],
+  mozuku: [
+    STAR_DREAM_FALLBACKS.mozuku,
+    { narration: "もづくの夢の中では、星空に回路の線が引かれて、星座同士がぽんぽんと光ってつながっていった。", line: "…星の回路…つながった…きれい…すー…。" },
+    { narration: "もづくの夢の中では、流れ星がリボンみたいに空を巡って、テントの上にそっと結ばれた。", line: "…流れ星の…リボン…結べた…すー…。" },
+  ],
+  rakasha: [
+    STAR_DREAM_FALLBACKS.rakasha,
+    { narration: "らかしゃの夢の中では、流れ星の尾がしおりになって、開いたノートのページをそっと押さえていた。", line: "…流れ星の…しおり…きれい…すー…。" },
+    { narration: "らかしゃの夢の中では、蓮の花の真ん中に小さな星が座っていて、お茶を分け合っていた。", line: "…星さん…お茶…どうぞ…すー…。" },
+  ],
+  mitora: [
+    STAR_DREAM_FALLBACKS.mitora,
+    { narration: "みとらの夢の中では、新しい星座に名前をつける係になって、星々が順番に挨拶に来た。", line: "…新しい星座…名前はね…すー…。" },
+    { narration: "みとらの夢の中では、月の上で庭の地図を広げて、星の道の探検計画を立てていた。", line: "…星の道…探検…計画…すー…。" },
+  ],
+  nox: [
+    STAR_DREAM_FALLBACKS.nox,
+    { narration: "ノクスの夢の中では、星空の真ん中に静かな境目があって、昼の星と夜の星が半分ずつ瞬いていた。", line: "…星の境目…静か…すー…。" },
+    { narration: "ノクスの夢の中では、流れ星が一本ずつ、太陽の方と月の方へ交互に流れていった。", line: "…流れ星…交互に…どちらも…すー…。" },
+  ],
+};
+const NIGHTMARE_POOLS: Record<ResidentId, DreamFallback[]> = {
+  mekabu: [
+    NIGHTMARE_FALLBACKS.mekabu,
+    { narration: "めかぶは少し怖い夢を見ていた。サングラスがどこを探しても見つからなくて、眩しくて目が開けられない夢。", line: "…サングラス…どこ…まぶしい…うぅ…。" },
+    { narration: "めかぶは少し怖い夢を見ていた。作りかけの機械が勝手に動き出して、止め方が分からなくなる夢。", line: "…止まって…ぼくの機械…うぅ…。" },
+  ],
+  mozuku: [
+    NIGHTMARE_FALLBACKS.mozuku,
+    { narration: "もづくは少し怖い夢を見ていた。回路模様が全部ほどけて、パーカーがただの布になってしまう夢。", line: "…回路が…ほどけちゃう…やだ…うぅ…。" },
+    { narration: "もづくは少し怖い夢を見ていた。つくろボットの音がだんだん遠くなって、呼んでも返事がない夢。", line: "…つくろボット…返事して…うぅ…。" },
+  ],
+  rakasha: [
+    NIGHTMARE_FALLBACKS.rakasha,
+    { narration: "らかしゃは少し怖い夢を見ていた。大切なノートを風にさらわれて、ページが空に散っていく夢。", line: "…ノート…まって…ページが…うぅ…。" },
+    { narration: "らかしゃは少し怖い夢を見ていた。蓮の髪飾りがどこにもなくて、探しても探しても見つからない夢。", line: "…はすの飾り…どこ…うぅ…。" },
+  ],
+  mitora: [
+    NIGHTMARE_FALLBACKS.mitora,
+    { narration: "みとらは少し怖い夢を見ていた。星の飾りが光らなくなって、暗い空で迷子になる夢。", line: "…星が…光らない…こわい…うぅ…。" },
+    { narration: "みとらは少し怖い夢を見ていた。探検の地図が真っ白になって、どこへ行けばいいか分からなくなる夢。", line: "…地図が…真っ白…どうしよう…うぅ…。" },
+  ],
+  nox: [
+    NIGHTMARE_FALLBACKS.nox,
+    { narration: "ノクスは少し怖い夢を見ていた。白と黒の境目が消えて、世界が一色になってしまう夢。", line: "…境目が…消えた…どちらも…ない…うぅ…。" },
+    { narration: "ノクスは少し怖い夢を見ていた。太陽も月も出てこない空の下で、時間の進み方が分からなくなる夢。", line: "…太陽も…月も…いない…うぅ…。" },
+  ],
+};
+
+const DREAM_TALK_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "ねえ聞いて！ぼく夢でね、工具が空飛んでたんだよ！すごくない！？",
   mozuku: "もづくね、夢でケーキのおうち作ったのー！みんなで食べたんだよ！",
   rakasha: "昨夜、蓮の花の夢を見ました。なんだか良いことがありそうな、静かな夢でした。",
@@ -2682,7 +4231,7 @@ const DREAM_TALK_FALLBACKS: Record<ResidentId, string> = {
   nox: "…夢の話。白い昼と黒い夜、半分ずつの庭。真ん中でお茶を飲んだ。…悪くない夢だった。",
 };
 
-const DREAM_COMFORT_FALLBACKS: Record<ResidentId, string> = {
+const DREAM_COMFORT_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "だいじょうぶ？ぼくがいるよ。怖い夢は、分解してポイだよ！",
   mozuku: "だいじょうぶー？もづくがそばにいるからね。あったかいもの飲も！",
   rakasha: "まあ…怖い夢でしたか。温かいお茶をどうぞ。もう大丈夫ですよ。",
@@ -2690,7 +4239,7 @@ const DREAM_COMFORT_FALLBACKS: Record<ResidentId, string> = {
   nox: "…怖い夢は、夜の方に置いてこよう。昼は昼の顔をすればいい。",
 };
 
-const NAP_FALLBACKS: Record<ResidentId, string> = {
+const NAP_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "…ぼく、ちょっとだけ…木の下でごろん…すー…。",
   mozuku: "ふぁ〜…もづく、ちょっとだけお昼寝…すー…。",
   rakasha: "少しだけ、目を閉じますね…。お茶のあとって、眠くなります…。",
@@ -2698,7 +4247,15 @@ const NAP_FALLBACKS: Record<ResidentId, string> = {
   nox: "…昼の静けさ。少しだけ、目を閉じよう…。",
 };
 
-const PUDDLE_FALLBACKS: Record<ResidentId, string> = {
+const WATERPLAY_FALLBACKS: Record<ResidentId, LinePool> = {
+  mekabu: "あっつー！ぼく水に入る！ざばーん！…ひゃー、冷たくて気持ちいいー！",
+  mozuku: "あついよー！もづく、水遊びするー！ぱしゃぱしゃ…すーっと涼しくなってきた！",
+  rakasha: "暑くてぼーっとしてしまいます…。水に浸かったら、すっと涼しくなりました…。",
+  mitora: "あついあつい！水遊びしよ、ばしゃばしゃー！…ふぅ、生き返った！",
+  nox: "…暑さは偏り。水に浸れば、体も均される。…ふぅ、涼しい。",
+};
+
+const PUDDLE_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "見て！水たまりに空が映ってる！ぼく、雲の上を歩いてるみたい！",
   mozuku: "水たまり、きらきらー！雨のあとの庭は、宝探しみたいだね！",
   rakasha: "水たまりに映る空…。雨上がりだけの、小さな池ですね。",
@@ -2740,7 +4297,7 @@ async function logCompanionArrival(
     weather,
     fallback: {
       narration: fb.narration,
-      lines: [{ speaker: comp.owner, text: fb.line }],
+      lines: [{ speaker: comp.owner, text: pickLine(fb.line) }],
     },
   });
   return addLog(db, "companion", `${comp.name}が遊びに来た！`, out.narration, out.lines, [comp.owner]);
@@ -2766,7 +4323,7 @@ async function logCompanionGoodbye(
     weather,
     fallback: {
       narration: `${comp.name}は名残惜しそうに振り返って、庭の入口の方へ去っていった。`,
-      lines: [{ speaker: comp.owner, text: COMPANION_BYE_FALLBACKS[kind] }],
+      lines: [{ speaker: comp.owner, text: pickLine(COMPANION_BYE_FALLBACKS[kind]) }],
     },
   });
   return addLog(db, "companion", `${comp.name}が帰っていった`, out.narration, out.lines, [comp.owner]);
@@ -2794,7 +4351,7 @@ async function logShootingStar(
     weather,
     fallback: {
       narration: "夜空を、流れ星がすっと横切った。起きていた子たちが、思わず空を見上げて手を合わせた。",
-      lines: cast.map((r) => ({ speaker: r.id, text: STAR_FALLBACKS[r.id as ResidentId] })),
+      lines: cast.map((r) => ({ speaker: r.id, text: pickLine(STAR_FALLBACKS[r.id as ResidentId]) })),
     },
   });
   const entry = await addLog(db, "shootingstar", "流れ星の夜", out.narration, out.lines, cast.map((r) => r.id));
@@ -2836,33 +4393,75 @@ async function logDream(
     phase: Phase;
     weather: Weather;
     daySummary: string;
+    // When the dreamer's pillow holds gifts せんせい left while
+    // they slept (see MiscState.pillowGifts), the pile slips into
+    // the dream: the summary text (「わかめ×7、もずく×8」).
+    pillowItems?: string;
+    // お泊まり会 nights: the dreamer sleeps in the tent under a
+    // clear sky, so a kind dream leans toward the stars (star
+    // fallbacks, a star-steered prompt). Nightmares stay nightmares.
+    starry?: boolean;
   },
 ): Promise<{ entry: LogEntryOut; narration: string }> {
   const { dreamers, shared, nightmare } = args;
   const lead = dreamers[0] as ResidentRow;
   const leadId = lead.id as ResidentId;
   const names = dreamers.map((r) => NAMES[r.id as ResidentId]).join("と");
-  const fbSolo = nightmare ? NIGHTMARE_FALLBACKS[leadId] : DREAM_FALLBACKS[leadId];
+  // Drawn lazily from the dream pools: only if generation fails
+  // and this fallback is actually filed (see lazyFixedLine).
+  let fbSoloCache: DreamFallback | undefined;
+  const fbSolo = (): DreamFallback =>
+    (fbSoloCache ??= pickBag(
+      nightmare ? NIGHTMARE_POOLS[leadId] : args.starry ? STAR_DREAM_POOLS[leadId] : DREAM_POOLS[leadId],
+    ));
   const fallback = shared
     ? {
         narration: nightmare
           ? `${names}は、同じ少し怖い夢を見ていた。大きな影が庭を横切って、二人で手をつないで逃げる夢。目覚めたら、きっと二人で顔を見合わせるはず。`
-          : `${names}は、不思議なことに同じ夢を見ていた。空に浮かぶ小さな庭で、二人で雲のブランコに乗る夢。`,
+          : args.starry
+            ? `${names}は、不思議なことに同じ夢を見ていた。テントの天井が透けて星空が見えて、二人で流れ星を数えながら夜空を漂う夢。`
+            : `${names}は、不思議なことに同じ夢を見ていた。空に浮かぶ小さな庭で、二人で雲のブランコに乗る夢。`,
         lines: dreamers.map((r) => ({
           speaker: r.id,
-          text: nightmare ? "…こわい…にげなきゃ…すー…。" : "…雲のブランコ…たのしい…すー…。",
+          text: nightmare
+            ? "…こわい…にげなきゃ…すー…。"
+            : args.starry
+              ? "…流れ星…かぞえた…すー…。"
+              : "…雲のブランコ…たのしい…すー…。",
         })),
       }
-    : { narration: fbSolo.narration, lines: [{ speaker: lead.id, text: fbSolo.line }] };
+    : {
+        get narration() {
+          return fbSolo().narration;
+        },
+        lines: [
+          {
+            speaker: lead.id,
+            get text() {
+              return fbSolo().line;
+            },
+          },
+        ],
+      };
+  const pillowHint = args.pillowItems
+    ? `その子の枕元には、眠っている間にせんせいがそっと置いた贈り物（${args.pillowItems}）がある。本人はまだ知らないけれど、その贈り物が夢の中に姿を変えて出てくる夢にしてください（贈り物がその子にとって苦手・複雑なものなら、少しうなされる感じに）。`
+    : "";
+  const starHint =
+    args.starry && !nightmare
+      ? "今夜はお泊まり会でテントで眠っているので、夢は星空・流れ星・夜空の旅など、星に寄った内容にしてください。"
+      : "";
   const out = await genEventDialogue(ctx, {
     participants: dreamers,
-    situation: shared
-      ? nightmare
-        ? `${names}が同じ夜に、まったく同じ少し怖い夢を見ている場面（夢の中の出来事）。夢の内容を narration で描写し、二人の寝言を1行ずつ。怖さはほのぼのした範囲で、最後は少し安心できる余韻を。今日の出来事（${args.daySummary}）の要素が夢に混ざると自然。`
-        : `${names}が同じ夜に、まったく同じ不思議で楽しい夢を見ている場面（夢の中の出来事）。「同じ夢」であることが伝わる内容を narration で描写し、二人の寝言を1行ずつ。今日の出来事（${args.daySummary}）の要素が夢に混ざると自然。`
-      : nightmare
-        ? `${NAMES[leadId]}が眠っている間に見ている、少し怖い夢の場面（夢の中の出来事）。その子の性格や好きなものに結びついた怖さで、夢の内容を narration で描写し、うなされる寝言を1行。怖さはほのぼのした範囲で。今日の出来事（${args.daySummary}）の要素が夢に混ざると自然。`
-        : `${NAMES[leadId]}が眠っている間に見ている夢の場面（夢の中の出来事）。その子の性格や好きなものが色濃く出た、楽しくて不思議な夢の内容を narration で描写し、幸せそうな寝言を1行。今日の出来事（${args.daySummary}）の要素が夢に混ざると自然。`,
+    situation:
+      (shared
+        ? nightmare
+          ? `${names}が同じ夜に、まったく同じ少し怖い夢を見ている場面（夢の中の出来事）。夢の内容を narration で描写し、二人の寝言を1行ずつ。怖さはほのぼのした範囲で、最後は少し安心できる余韻を。今日の出来事（${args.daySummary}）の要素が夢に混ざると自然。`
+          : `${names}が同じ夜に、まったく同じ不思議で楽しい夢を見ている場面（夢の中の出来事）。「同じ夢」であることが伝わる内容を narration で描写し、二人の寝言を1行ずつ。今日の出来事（${args.daySummary}）の要素が夢に混ざると自然。`
+        : nightmare
+          ? `${NAMES[leadId]}が眠っている間に見ている、少し怖い夢の場面（夢の中の出来事）。その子の性格や好きなものに結びついた怖さで、夢の内容を narration で描写し、うなされる寝言を1行。怖さはほのぼのした範囲で。今日の出来事（${args.daySummary}）の要素が夢に混ざると自然。`
+          : `${NAMES[leadId]}が眠っている間に見ている夢の場面（夢の中の出来事）。その子の性格や好きなものが色濃く出た、楽しくて不思議な夢の内容を narration で描写し、幸せそうな寝言を1行。今日の出来事（${args.daySummary}）の要素が夢に混ざると自然。`) +
+      pillowHint +
+      starHint,
     phase: args.phase,
     weather: args.weather,
     fallback,
@@ -2890,9 +4489,10 @@ async function writeLetter(
   newEvents?: LogEntryOut[],
 ): Promise<LogEntryOut> {
   const daySummary = await todaysDiarySummary(db);
-  const fb = LETTER_FALLBACKS[writer.id as ResidentId];
-  let title = fb.title;
-  let body = fb.body;
+  // The fixed letter is drawn only if generation leaves a gap, so
+  // unseen draws never burn shuffle-bag variants.
+  let title = "";
+  let body = "";
   try {
     const out = await ctx.inference.complete(
       [
@@ -2908,7 +4508,12 @@ async function writeLetter(
     if (out.title.trim()) title = out.title.trim().slice(0, 40);
     if (out.body.trim()) body = out.body.trim().slice(0, 300);
   } catch {
-    // The fixed letter above stands in.
+    // The fixed letter below stands in.
+  }
+  if (!title || !body) {
+    const fb = pickBag(LETTER_POOLS[writer.id as ResidentId]);
+    title ||= fb.title;
+    body ||= fb.body;
   }
   const id = misc.letters.reduce((m, l) => Math.max(m, l.id), 0) + 1;
   misc.letters.push({ id, from: writer.id, title, body, day: localDate, reply: "", replyDay: "", reacted: false });
@@ -2940,7 +4545,7 @@ async function writeDiaryEntry(
     weather,
     fallback: {
       narration: `交換日記に、${NAMES[writer.id as ResidentId]}が今日のページを書いた。`,
-      lines: [{ speaker: writer.id, text: DIARY_FALLBACKS[writer.id as ResidentId] }],
+      lines: [{ speaker: writer.id, text: pickLine(DIARY_FALLBACKS[writer.id as ResidentId]) }],
     },
   });
   const entry = await addLog(db, "diary", "交換日記", out.narration, out.lines, [writer.id]);
@@ -2954,7 +4559,7 @@ async function writeDiaryEntry(
 const SMALL_FISH = ["あゆ", "ふな", "わかさぎ"];
 const FISH_RESCUE_STREAK = 3;
 
-const WAKE_FALLBACKS: Record<ResidentId, string> = {
+const WAKE_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "んーーっ！よく寝た！ぼく、今日も元気いっぱいでいくよ！",
   mozuku: "ふぁ〜〜…もづく起きたー。もうちょっと寝たかったけど、起きたー！",
   rakasha: "ふぁ…おはようございます。よく眠れました。お茶を淹れましょうか。",
@@ -2962,7 +4567,7 @@ const WAKE_FALLBACKS: Record<ResidentId, string> = {
   nox: "…ふぁ。朝の静けさも、夜の静けさも、どちらもいい。おはよう。",
 };
 
-const RAINBOW_FALLBACKS: Record<ResidentId, string> = {
+const RAINBOW_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "見て見て！虹だ！ぼく、あんなに大きな橋みたいなの初めて見た！",
   mozuku: "わぁー…虹だー！雨のあとの空って、ご褒美みたいだね！",
   rakasha: "まあ…雨上がりの虹。記録に残しておきたい景色ですね。",
@@ -2977,7 +4582,7 @@ function wakeOffsetMin(id: string, localDate: string): number {
   return hashStr(`${localDate}|wake|${id}`) % 16;
 }
 
-const CHILLY_FALLBACKS: Record<ResidentId, string> = {
+const CHILLY_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "さ、さむい…！ぼく、手がかじかんできたじゃん…。",
   mozuku: "さむーい…！もづく、指先がちべたいよー…。",
   rakasha: "寒いですね…。指先が冷えて、ノートの字が震えてしまいます…。",
@@ -2985,7 +4590,7 @@ const CHILLY_FALLBACKS: Record<ResidentId, string> = {
   nox: "…寒い。白い方も、黒い方も、どちらも冷えた…。",
 };
 
-const FIRE_WARM_FALLBACKS: Record<ResidentId, string> = {
+const FIRE_WARM_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "ふー、あったかーい！ぼくの手、やっと動くようになったじゃん！",
   mozuku: "はぁ〜、火ってあったかいねー！もづく、生き返ったー！",
   rakasha: "ああ、温かい…。指先の感覚が戻ってきました。",
@@ -2993,7 +4598,7 @@ const FIRE_WARM_FALLBACKS: Record<ResidentId, string> = {
   nox: "…火はいい。冷えた体に、静かに沁みていく。",
 };
 
-const SNEEZE_FALLBACKS: Record<ResidentId, string> = {
+const SNEEZE_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "くしゅん！…ぼく、鼻がむずむずする…雨に濡れたからかなぁ。",
   mozuku: "へっくしゅん！…もづく、頭がぼーっとするー…。",
   rakasha: "くしゅん…。あら、風邪をひいてしまったみたいです…。",
@@ -3001,7 +4606,7 @@ const SNEEZE_FALLBACKS: Record<ResidentId, string> = {
   nox: "…くしゅん。右も左も、どちらも寒い日だ…。",
 };
 
-const WORRY_FALLBACKS: Record<ResidentId, string> = {
+const WORRY_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "だいじょうぶ！？ぼくが温かい飲み物、持ってくるよ！",
   mozuku: "だいじょうぶー？もづくがそばにいるから、あったかくしよ！",
   rakasha: "まあ、大変…。温かいお茶を淹れますね。今日はゆっくり休んでください。",
@@ -3009,7 +4614,7 @@ const WORRY_FALLBACKS: Record<ResidentId, string> = {
   nox: "…無理はしないで。温かい方も、休む方も、どちらも大事だから。",
 };
 
-const CURE_FALLBACKS: Record<ResidentId, string> = {
+const CURE_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "くしゅん…あれ、鼻がすっきりしてきた！ぼく、もう大丈夫！",
   mozuku: "へへ…温かくて、もづくの風邪どっか行っちゃったー！",
   rakasha: "おかげさまで、だいぶ楽になりました。ありがとうございます。",
@@ -3058,8 +4663,114 @@ const COLLAPSE_GAP_MS = 10 * 60_000;
 // clears": the badge and the energy bar flatly contradicted each
 // other. An ordinary collapse never trips this and sleeps its hour.
 const COLLAPSE_WAKE_ENERGY = 30;
+// 🏠 おうちで気絶 (せんせい, 2026-12-10): a resident who is down
+// under a roof — they fell indoors, or a friend carried them in to a
+// bed spot — recovers a little faster than one lying outdoors: the
+// sleep-billed minutes of their span earn this much extra energy
+// per hour on top of the sleep rate (16 → 20/h, so the hour down
+// restores ≈+20 instead of ≈+16). The span still runs its full
+// hour and the wake threshold above is untouched — they simply
+// wake with a little more back in the tank. Judged per segment
+// from the span's effective spot (the carried-to bed spot once a
+// friend has brought them in), the same rule collapsedSpotOf uses,
+// and the same "under a roof" reading as the temperature
+// barometer's home-rest pace.
+const COLLAPSE_HOME_BONUS = 4;
+// 夜更かしの下限 (せんせい, 2026-12-07): the owl drain (-6/h) alone
+// never empties the tank. An owl who still has energy keeps a small
+// reserve of this much against the drain, so a long night up — in
+// the rain, in winter cold — no longer ends pinned at 0, collapsing
+// outdoors and waking with a cold while せんせい had put everyone
+// to bed. Other drains (a cold day, events, touches) still apply on
+// top exactly as before; this floors only the staying-up cost.
+const OWL_ENERGY_FLOOR = 10;
+// 朝の精算 (the morning sleep settlement, see runTick): a resident
+// who slept the night through is lifted to at least this much
+// energy on the first morning / day tick, and last night's owls to
+// at least OWL_MORNING_FLOOR — the night's sleep made whole in one
+// place, however fragmented its slice-by-slice billing was.
+const SLEPT_ENERGY_FLOOR = 70;
+const OWL_MORNING_FLOOR = 35;
 
-const COLLAPSE_FALLBACKS: Record<ResidentId, string> = {
+// ------------------------------------------------------------ home rests
+// 疲れたらおうちで休む (せんせい, 2026-12-05): a resident whose
+// energy runs low does not have to keep wandering with a sleepy
+// face until the tank hits empty and they collapse where they
+// stand. At or below REST_ENERGY (and awake, in the daytime, with
+// a roof standing — the house, or the tent before it), they head
+// home on their own and lie down for REST_SPAN_MS: billed as
+// sleep, placed under the roof, out of every event cast. Waking
+// arms a grace window so a still-tired resident does not bounce
+// straight back in; there is no once-a-day cap, the same call
+// せんせい made for collapses. A rest that starts while several
+// residents are worn out is filed as one shared diary entry.
+const REST_ENERGY = 30; // at or below this, an awake resident goes home to rest
+const REST_SPAN_MS = 50 * 60_000; // resting at home (sleep-rate recovery ≈ +13)
+const REST_GRACE_MS = 2 * 3_600_000; // after a rest, no new rest for this long
+
+// End a resident's home rest early: the span leaves misc.rests and
+// the usual post-rest grace window is armed from now, like a rest
+// that ended on its own. Shared by runTick's interruptRest (a
+// resting friend getting up to carry someone in) and by every path
+// that puts a resident out in the garden.
+function endRestSpan(misc: MiscState, id: string, nowMs: number) {
+  misc.rests = misc.rests.filter((s) => s.id !== id);
+  misc.restGraceUntil[id] = nowMs + REST_GRACE_MS;
+}
+
+// A resident leaving the roof for the garden (thrown out by せんせい,
+// or out on an outing / with the work crew): a live home rest ends
+// on the spot (endRestSpan, grace armed), and an あったか earned
+// under the roof (source おうち / テント) comes off with it — the
+// ordinary grant re-adds it once they are back under a roof. Returns
+// whether anything changed.
+function leaveRoofForGarden(misc: MiscState, id: string, nowMs: number): boolean {
+  let changed = false;
+  if (misc.rests.some((s) => s.id === id && s.fromMs <= nowMs && nowMs < s.untilMs)) {
+    endRestSpan(misc, id, nowMs);
+    changed = true;
+  }
+  const fx = misc.statusFx[id];
+  if (fx && fx.some((e) => e.key === "warm" && (e.source === "おうち" || e.source === "テント"))) {
+    misc.statusFx[id] = fx.filter(
+      (e) => !(e.key === "warm" && (e.source === "おうち" || e.source === "テント")),
+    );
+    changed = true;
+  }
+  return changed;
+}
+
+// An indoors stay （おうちにいる） lasts 45–60 minutes: long
+// enough for the instruction to visibly hold, short enough that
+// the resident drifts back out on their own afterwards.
+const INDOORS_SPAN_MIN_MS = 45 * 60_000;
+const INDOORS_SPAN_MAX_MS = 60 * 60_000;
+
+// Put a resident under the roof while awake (an enter instruction
+// from せんせい, in talk or in a world prompt): the indoors span
+// starts now, and any outing / thrown-out span still running for
+// them ends on the spot — they cannot be out in the garden and
+// inside at the same time, and no later read may place them back
+// outside on a stale span.
+function enterRoof(misc: MiscState, id: string, nowMs: number) {
+  misc.outings = misc.outings.filter((o) => o.id !== id);
+  misc.thrownOut = misc.thrownOut.filter((o) => o.id !== id);
+  misc.indoors = misc.indoors.filter((s) => s.id !== id);
+  misc.indoors.push({
+    id,
+    untilMs: nowMs + INDOORS_SPAN_MIN_MS + Math.floor(Math.random() * (INDOORS_SPAN_MAX_MS - INDOORS_SPAN_MIN_MS)),
+  });
+}
+
+const REST_FALLBACKS: Record<ResidentId, LinePool> = {
+  mekabu: "ぼく、ちょっと疲れちゃった…おうちで少し休んでくるー…。",
+  mozuku: "もづく、ばたんきゅー寸前…おうちでごろんしてくるー…。",
+  rakasha: "少し、疲れてしまいました…。おうちで横になってきますね…。",
+  mitora: "あたし、電池切れそう…おうちで充電してくる…すー…。",
+  nox: "…消耗が過ぎた。家で、少し休む…すー…。",
+};
+
+const COLLAPSE_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "…ぼく、もう…目が…すー…。",
   mozuku: "…もづく、もう限界かも…ぱた…すー…。",
   rakasha: "…ごめんなさい、少しだけ…目を、閉じ…すー…。",
@@ -3067,7 +4778,7 @@ const COLLAPSE_FALLBACKS: Record<ResidentId, string> = {
   nox: "…限界、か。少しだけ、休ませて…すー…。",
 };
 
-const CARRY_FALLBACKS: Record<ResidentId, string> = {
+const CARRY_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "わっ、倒れちゃった！？だいじょうぶ！？ぼくが寝るところまで運ぶよ！",
   mozuku: "わわっ！だいじょうぶー！？もづくがよいしょって運ぶからねー！",
   rakasha: "まあ…！無理しすぎですよ。私が寝床まで運びますね。ゆっくり休んでください。",
@@ -3075,7 +4786,7 @@ const CARRY_FALLBACKS: Record<ResidentId, string> = {
   nox: "…倒れたね。ほら、運ぶから。休むのも、均衡のうちだよ。",
 };
 
-const RELOCATE_FALLBACKS: Record<ResidentId, string> = {
+const RELOCATE_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "…雨の音…？ぼく、おうちの中で寝るー…。",
   mozuku: "…ぬれちゃう…おうち、おうち…すー…。",
   rakasha: "…雨…このままでは風邪を…お布団へ…。",
@@ -3083,7 +4794,7 @@ const RELOCATE_FALLBACKS: Record<ResidentId, string> = {
   nox: "…雨か。濡れる前に、中へ…。",
 };
 
-const SNOW_RELOCATE_FALLBACKS: Record<ResidentId, string> = {
+const SNOW_RELOCATE_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "…雪だ…ぼく、おうちの中で寝るー…。",
   mozuku: "…つめたい…おうち、おうち…すー…。",
   rakasha: "…雪…このままでは凍えてしまいます…お布団へ…。",
@@ -3142,6 +4853,8 @@ function locateResident(
     sleepSpots: Record<string, SleepSpot>;
     buildStage: number;
     napping?: boolean;
+    resting?: boolean; // worn out and resting at home: the place is under the roof
+    indoors?: boolean; // told to go inside and staying there, awake: the place is under the roof
     outing?: boolean; // out on an activity that fired: the place is outdoors
     shelteredNap?: boolean; // carried in out of the wet by a friend: the place is the indoor bed
     thrownOut?: boolean; // carried out of the tent / house by せんせい and put down in the garden
@@ -3150,7 +4863,13 @@ function locateResident(
   const houseBuilt = buildUnlocked(args.buildStage, "house");
   const tentBuilt = buildUnlocked(args.buildStage, "bonfire");
   if (args.state === "asleep") {
-    if (houseBuilt) return args.sleepSpots[id] === "outdoor" ? "outdoor" : "indoor";
+    if (houseBuilt) {
+      // A rolled tent spot is real even with the house standing:
+      // that is the お泊まり会, the whole crew camping in the tent
+      // for a night — the tent is where they are.
+      if (args.sleepSpots[id] === "tent") return "tent";
+      return args.sleepSpots[id] === "outdoor" ? "outdoor" : "indoor";
+    }
     // Before the house: a rolled tent spot wins, and on a wet night the
     // tent is where sleepers are even when tonight's roll never ran
     // (e.g. the night was forced from the debug panel) — nobody sleeps
@@ -3166,6 +4885,25 @@ function locateResident(
   // not routed here: their place follows sleepSpots, which the
   // throw itself rewrites to "outdoor".
   if (args.thrownOut) return "outdoor";
+  // A resident resting at home because they are worn out is under
+  // the roof for the whole span — the house once it stands, the
+  // tent before it. (A rest only ever starts while a roof stands;
+  // with neither, this falls through to the outdoor spots.)
+  if (args.resting) {
+    if (houseBuilt) return "indoor";
+    if (tentBuilt) return "tent";
+    return "outdoor";
+  }
+  // A resident せんせい told to go inside stays under the roof,
+  // awake, for the whole span — judged at the same rank as a home
+  // rest: ahead of outings, ahead of the ordinary hash split, and
+  // ahead of the night-owl spots (an owl told to come in works
+  // indoors tonight). With no roof standing the span means
+  // nothing and the ordinary rules below decide.
+  if (args.indoors) {
+    if (houseBuilt) return "indoor";
+    if (tentBuilt) return "tent";
+  }
   // A napper a friend has carried in out of the rain or snow (the
   // wet-nap rescue in runTick) is at the indoor sleeping spot —
   // even while the outing span that took them outside is live.
@@ -3265,7 +5003,7 @@ async function addMemory(
   // The garden as it was at this moment: which build stage stood
   // (so the album card can show that stage's painting, not today's
   // and not bare ground) and which scene it happened in.
-  place?: { stage?: number; location?: SleepSpot; slot?: string },
+  place?: { stage?: number; location?: SleepSpot; slot?: string; imageKey?: string },
 ) {
   await db.insert(schema.memories).values({
     kind,
@@ -3278,6 +5016,7 @@ async function addMemory(
       ...(place?.stage != null ? { stage: place.stage } : {}),
       ...(place?.location ? { location: place.location } : {}),
       ...(place?.slot ? { slot: place.slot } : {}),
+      ...(place?.imageKey ? { imageKey: place.imageKey } : {}),
     }),
   });
 }
@@ -3357,7 +5096,11 @@ async function celebrateCompletion(
         phase,
         weather,
         fallback: {
-          narration: `開拓${n}日目、最後の工事が終わった。川と洞窟しかなかった荒野は、5人の暮らす場所になった。焚き火を囲んで、みんなで「開拓完了」を祝った。`,
+          narration: kt.theme === "seaside"
+            ? `開拓${n}日目、最後の工事「灯台」が終わった。入江と海食洞窟しかなかった海辺は、5人の暮らす場所になった。焚き火を囲んで、みんなで「開拓完了」を祝った。`
+            : kt.theme === "desert"
+              ? `開拓${n}日目、最後の工事「星の塔」が終わった。砂丘と遺跡しかなかった砂漠のオアシスは、5人の暮らす場所になった。星空の下で、みんなで「開拓完了」を祝った。`
+              : `開拓${n}日目、最後の工事が終わった。川と洞窟しかなかった荒野は、5人の暮らす場所になった。焚き火を囲んで、みんなで「開拓完了」を祝った。`,
           lines: [
             { speaker: "mozuku", text: "ぜんぶ完成ーー！荒野だったのに、もう立派なおうちだよー！" },
             { speaker: "mekabu", text: "やったー！ぼくの道具、鉄までピカピカになったんだよ！すごいじゃん！" },
@@ -3367,7 +5110,7 @@ async function celebrateCompletion(
           ],
         },
       });
-      await addLog(db, "kaitaku", "🏕️ 開拓完了！", out.narration, out.lines, [...RESIDENT_IDS]);
+      await addLog(db, "kaitaku", kt.theme === "seaside" ? "🌊 開拓完了！" : kt.theme === "desert" ? "🏜️ 開拓完了！" : "🏕️ 開拓完了！", out.narration, out.lines, [...RESIDENT_IDS]);
       await addMemory(
         db, "kaitaku", "開拓完了の日",
         out.lines[0]?.text ?? "開拓地の工事が、ぜんぶ完成した。",
@@ -3378,6 +5121,242 @@ async function celebrateCompletion(
     }
     if (!ktLive) await saveKaitaku(db, kt);
   }
+}
+
+// ------------------------------------------------------------ おうちの段階開発
+// One stage of the staged house finishes (frame / walls / finish is
+// NOT celebrated here — the third stage completes the cabin project
+// itself and takes the ordinary celebrateCompletion path). The
+// celebration mirrors a project completion at a smaller scale: a
+// generated diary scene (kind "building"), an album memory filed
+// against the stage the builders are standing on (its painting is
+// repainted with the house's new form through the usual gate, and
+// the album resolves it at read time), a page of らかしゃ's journal,
+// and a mood lift for the builders. The caller owns the kt
+// bookkeeping (houseStage) and its persistence.
+async function celebrateHouseStage(
+  ctx: Ctx,
+  db: Db,
+  kt: KaitakuState,
+  stageIndex: number,
+  participants: ResidentRow[],
+  phase: Phase,
+  weather: Weather,
+  localDate?: string,
+) {
+  const def = houseStageDef(stageIndex);
+  const cabin = projectsOfTheme(kt.theme).find((p) => p.key === "cabin");
+  const houseName = cabin?.name ?? "おうち";
+  const cast = participants.length > 0 ? participants : [];
+  const out = await genEventDialogue(ctx, {
+    participants: cast.slice(0, 4),
+    situation: `開拓地で段階的に作っている「${houseName}」の工事が、${stageIndex + 1}段階目の「${def.name}」まで進んだ場面。${def.desc}。おうちはまだ完成ではないけれど、一段ずつ形になっていく手応えと、次の段階へのワクワクを込めて、お祝いの会話を2〜3行。`,
+    phase,
+    weather,
+    fallback: {
+      narration: `${houseName}の工事が一歩進んで、${def.name}ができた。${def.desc}。`,
+      lines: [
+        { speaker: "mozuku", text: `${def.name}、できたよー！おうち、だんだん形になってきたね！` },
+        { speaker: "mekabu", text: "やったー！ぼくも材料運んだんだよ！次はもっと育つね！" },
+      ],
+    },
+  });
+  await addLog(
+    db, "building",
+    `${def.emoji} ${houseName}：${def.name}ができた！（おうち開発 ${stageIndex + 1}/${HOUSE_STAGE_TOTAL}）`,
+    out.narration, out.lines, cast.map((r) => r.id),
+  );
+  await addMemory(
+    db, "building", `${houseName}の${def.name}ができた日`,
+    out.lines[0]?.text ?? `${def.name}ができた日。`,
+    snapScene(cast.slice(0, 3).map((r, i) => ({ id: r.id, spot: "house", state: "celebrate", dx: (i - 1) * 5, dy: 2 }))),
+    weather, phase,
+    { stage: gidOf(cabinIndexOf(kt.theme), kt.cycle), location: "outdoor" },
+  );
+  for (const r of cast) {
+    r.mood = clamp(r.mood + 8);
+    r.energy = clamp(r.energy - 4);
+    await saveResident(db, r);
+  }
+  await writeKaitakuJournal(
+    ctx, db, kt, localDate ?? todayGuess(),
+    `${houseName}の${def.name}が完成`,
+    `「${houseName}」の開発が${stageIndex + 1}段階目（${def.name}）まで進んだ。${def.desc}。`,
+    phase, weather,
+  );
+}
+
+// ------------------------------------------------------------ 暮らしの工事
+// A life work completes: generated celebration lines, a diary entry
+// (kind "building", like a project), an album memory, a journal page,
+// a mood lift for the builders — and the land's painting is queued
+// for regeneration through the same verified gate as a project
+// completion, so the new facility joins the picture only after the
+// vision check confirms everything else survived. The caller owns
+// the kt bookkeeping (lifeDone / lifeCurrent / lifeNextAt) and its
+// persistence; ktLive is the caller's live state when there is one.
+async function celebrateLifeCompletion(
+  ctx: Ctx,
+  db: Db,
+  def: LifeProjectDef,
+  participants: ResidentRow[],
+  phase: Phase,
+  weather: Weather,
+  ktLive?: KaitakuState,
+  localDate?: string,
+) {
+  const cast = participants.length > 0 ? participants : [];
+  const proposerName = NAMES[def.proposer as ResidentId];
+  const out = await genEventDialogue(ctx, {
+    participants: cast.slice(0, 4),
+    situation: `開拓が完了した土地で、暮らしの工事「${def.name}」がついに完成した場面。${def.desc}。提案したのは${proposerName}。完成した施設を囲んで眺める嬉しさと、これからの暮らしが少し豊かになる感じを込めて、お祝いの会話を2〜3行。`,
+    phase,
+    weather,
+    fallback: {
+      narration: `${proposerName}案の暮らしの工事「${def.name}」が完成した。${def.desc}。土地の暮らしが、またひとつ深くなった。`,
+      lines: [
+        { speaker: def.proposer, text: def.key === "onsen" ? "できたー！露天風呂！今夜から浸かれるよ！" : `できたよー！${def.name}、完成！提案してよかったー！` },
+        { speaker: "mozuku", text: def.proposer === "mozuku" ? "みんなで作ったんだよー！暮らしが育っていくの、楽しいね！" : "できたーー！みんなで作ったんだよ！暮らしが育っていくの、楽しいね！" },
+      ],
+    },
+  });
+  await addLog(db, "building", `🎉 ${def.name}が完成！`, out.narration, out.lines, cast.map((r) => r.id));
+  await addMemory(
+    db, "building", `${proposerName}案の${def.name}が完成！`,
+    out.lines[0]?.text ?? `${def.name}が完成した日。`,
+    snapScene(cast.slice(0, 3).map((r, i) => ({ id: r.id, spot: "plaza", state: "celebrate", dx: (i - 1) * 5, dy: 2 }))),
+    weather, phase,
+    // The album shows the land as it stands now (all ten projects);
+    // its painting resolution picks up the regenerated picture once
+    // the new facility has been verified into it.
+    { stage: gidOf(KAITAKU_PROJECTS.length), location: "outdoor" },
+  );
+  for (const r of cast) {
+    r.mood = clamp(r.mood + 10);
+    r.energy = clamp(r.energy - 4);
+    await saveResident(db, r);
+  }
+  const kt = ktLive ?? (await loadKaitaku(db));
+  const day = localDate ?? todayGuess();
+  await writeKaitakuJournal(ctx, db, kt, day, `${def.name}が完成`, `暮らしの工事で${proposerName}案の「${def.name}」が完成した。${def.desc}。`, phase, weather);
+  // Queue the painting regeneration for the completed land's stage:
+  // the client driver generates a candidate (the prompt now weaves
+  // in every finished life facility) and the vision gate checks all
+  // landmarks — the ten projects AND the life facilities — before
+  // the new picture may replace the current one.
+  const st = await loadWorld(db);
+  if (st) {
+    const bg = parseBgState(st.buildBg);
+    const gid = gidOf(KAITAKU_PROJECTS.length);
+    if (bg.pending == null || bg.pending === gid) {
+      bg.pending = gid;
+      bg.candidate = null;
+      bg.retryMissing = [];
+      delete bg.failed[String(gid)];
+      await patchWorld(db, { buildBg: JSON.stringify(bg) });
+    }
+  }
+}
+
+// Apply progress to the adopted life work from outside the tick
+// (cheering, material gifts, debug): reads and writes the kaitaku
+// state directly and celebrates any completion. Progress from these
+// sources is not material-gated (same rule as applyBuildProgress).
+// Returns the completed facility, or null.
+async function applyLifeProgress(
+  ctx: Ctx,
+  db: Db,
+  amount: number,
+  participants: ResidentRow[],
+  phase: Phase,
+  weather: Weather,
+  localDate?: string,
+): Promise<LifeProjectDef | null> {
+  const kt = await loadKaitaku(db);
+  if (kt.cycle === 0 || !kt.lifeCurrent) return null;
+  const def = lifeDef(kt.lifeCurrent.key);
+  if (!def) return null;
+  if (kt.lifeCurrent.progress + amount < 100) {
+    kt.lifeCurrent.progress += amount;
+    await saveKaitaku(db, kt);
+    return null;
+  }
+  kt.lifeDone.push(def.key);
+  kt.lifeCurrent = null;
+  kt.lifeNextAt = Date.now() + LIFE_PAUSE_AFTER_COMPLETE_MS;
+  await saveKaitaku(db, kt);
+  await celebrateLifeCompletion(ctx, db, def, participants, phase, weather, kt, localDate);
+  return def;
+}
+
+// A new 暮らしの工事 proposal arrives on a completed land: the next
+// pool item in the rotation whose turn has come (residents propose
+// in turns), at most three waiting, spaced out in real time. The
+// arrival is a small diary scene (kind "lifework") plus one line in
+// らかしゃ's 開拓日誌. Mutates kt; returns true when a proposal was
+// added (the caller persists).
+const LIFE_FRIEND_LINES: Record<string, LinePool> = {
+  mekabu: "いいじゃん！ぼく、作るの手伝うよ！",
+  mozuku: "いいねー！それ、絶対あると嬉しいやつだよー！",
+  rakasha: "素敵な提案ですね。日誌に書きとめておきますね。",
+  mitora: "わくわくする！早く作りたいなー！",
+  nox: "…いい提案だ。暮らしに、深みが出る。",
+};
+async function arriveLifeProposal(
+  ctx: Ctx,
+  db: Db,
+  kt: KaitakuState,
+  residents: ResidentRow[],
+  phase: Phase,
+  weather: Weather,
+  localDate: string,
+): Promise<boolean> {
+  if (kt.lifeProposals.length >= 3) return false;
+  if (Date.now() < kt.lifeNextAt) return false;
+  const taken = new Set([
+    ...kt.lifeDone,
+    ...kt.lifeProposals,
+    ...(kt.lifeCurrent ? [kt.lifeCurrent.key] : []),
+  ]);
+  let def: LifeProjectDef | undefined;
+  for (let i = 0; i < LIFE_PROJECTS.length; i++) {
+    const cand = LIFE_PROJECTS[(kt.lifeCursor + i) % LIFE_PROJECTS.length] as LifeProjectDef;
+    if (!taken.has(cand.key)) {
+      def = cand;
+      kt.lifeCursor = (kt.lifeCursor + i + 1) % LIFE_PROJECTS.length;
+      break;
+    }
+  }
+  if (!def) return false;
+  kt.lifeProposals.push(def.key);
+  kt.lifeNextAt = Date.now() + LIFE_PROPOSAL_GAP_MS;
+  const proposer = residents.find((r) => r.id === def.proposer) ?? (residents[0] as ResidentRow);
+  const friend = residents.find((r) => r.id !== def.proposer) ?? proposer;
+  const cast = proposer.id === friend.id ? [proposer] : [proposer, friend];
+  const out = await genEventDialogue(ctx, {
+    participants: cast,
+    situation: `開拓が完了した土地での暮らしの中、${NAMES[def.proposer as ResidentId]}が「次は${def.name}を作りたい」と提案している場面。${def.desc}。まだ提案の段階で、作り始めてはいない。提案する嬉しそうな一言と、聞いた相手の反応を短く2行ほど。`,
+    phase,
+    weather,
+    fallback: {
+      narration: `${NAMES[def.proposer as ResidentId]}が、暮らしの工事として「${def.name}」を提案した。${def.desc}。`,
+      lines: [
+        { speaker: def.proposer, text: def.pitch },
+        ...(cast.length > 1
+          ? [{ speaker: friend.id, text: pickLine(LIFE_FRIEND_LINES[friend.id] ?? "いいね！") }]
+          : []),
+      ],
+    },
+  });
+  await addLog(db, "lifework", `暮らしの工事の提案：${def.name}`, out.narration, out.lines, cast.map((r) => r.id));
+  const n = kaitakuDayOf(kt, localDate);
+  await addLog(
+    db, "kaitaku", `開拓日誌 ${n}日目：暮らしの工事の提案`,
+    `らかしゃが開拓日誌に、${NAMES[def.proposer as ResidentId]}の新しい提案を書きとめた。`,
+    [{ speaker: "rakasha", text: `開拓${n}日目。${NAMES[def.proposer as ResidentId]}から「${def.name}」の提案がありました。${def.desc}…暮らしは、まだ育つんですね。` }],
+    ["rakasha"],
+  );
+  return true;
 }
 
 // A localDate stand-in for completion paths that have no caller date
@@ -3426,17 +5405,81 @@ async function applyBuildProgress(
   weather: Weather,
   localDate?: string,
 ): Promise<BuildProject | null> {
-  const [st] = await db.select().from(schema.worldState).limit(1);
+  const st = await loadWorld(db);
   if (!st || (st.buildInitialized ?? 0) === 0) return null;
-  ACTIVE_CYCLE = parseKaitaku(st.kaitakuState).cycle;
+  const kt = parseKaitaku(st.kaitakuState);
+  setActiveLand(kt);
   const stage = st.buildStage ?? 0;
-  if (stage >= activeProjects().length) return null;
-  const calc = calcProgress(stage, st.buildProgress ?? 0, amount);
-  await db
-    .update(schema.worldState)
-    .set({ buildStage: calc.stage, buildProgress: calc.progress })
-    .where(eq(schema.worldState.id, 1));
+  if (stage >= activeProjects().length) {
+    // 開拓完了後の土地では、応援や資材ギフトの進捗は暮らしの工事に届く。
+    const life = await applyLifeProgress(ctx, db, amount, participants, phase, weather, localDate);
+    return life
+      ? ({ key: life.key, name: life.name, emoji: life.emoji, desc: life.desc, spot: "plaza" } as BuildProject)
+      : null;
+  }
+  // おうちの段階開発: on a staged land, outside progress for the
+  // cabin slot lands on the house's current stage, exactly as in
+  // the tick's building sessions. Finished stages are celebrated
+  // here; finishing the last stage falls through to the ordinary
+  // completion flow below (painting gate included) with the
+  // overflow as extra progress.
+  let progressBase = st.buildProgress ?? 0;
+  let progressAmount = amount;
+  if (kt.cycle > 0 && houseStagedLand(kt) && stage === cabinIndexOf(kt.theme)) {
+    const hs = houseStageOf(kt, stage);
+    if (hs < HOUSE_STAGE_TOTAL) {
+      let p = progressBase + amount;
+      const finished: number[] = [];
+      let hsNow = hs;
+      while (p >= 100 && hsNow < HOUSE_STAGE_TOTAL - 1) {
+        finished.push(hsNow);
+        hsNow++;
+        p -= 100;
+      }
+      if (p >= 100 && hsNow === HOUSE_STAGE_TOTAL - 1) {
+        kt.houseStage = HOUSE_STAGE_TOTAL;
+        await saveKaitaku(db, kt);
+        for (const f of finished) {
+          await celebrateHouseStage(ctx, db, kt, f, participants, phase, weather, localDate);
+        }
+        progressBase = 100;
+        progressAmount = p - 100;
+      } else {
+        kt.houseStage = hsNow;
+        await patchWorld(db, { buildProgress: p });
+        await saveKaitaku(db, kt);
+        for (const f of finished) {
+          await celebrateHouseStage(ctx, db, kt, f, participants, phase, weather, localDate);
+        }
+        return null;
+      }
+    }
+  }
+  const calc = calcProgress(stage, progressBase, progressAmount);
   const done = calc.done[0] ?? null;
+  // 移行ゲート: on a frontier land, a completion whose next-stage
+  // painting is not yet adopted + anchor-measured does NOT advance
+  // the stage. The work itself is finished (progress rests at 100,
+  // the project is returned as done), the painting is queued, and
+  // processStageGates performs the transition — celebration
+  // included — once the picture is ready. The original garden is
+  // exempt: its stages all have built-in paintings.
+  if (done && ACTIVE_CYCLE > 0) {
+    const bg = parseBgState(st.buildBg);
+    const targetGid = gidOf(stage + 1); // the first stage this completion would move to
+    if (bg.gate && bg.gate.toGid !== targetGid) {
+      // Another transition is already waiting on its painting:
+      // extra progress has nowhere to go yet.
+      return done;
+    }
+    if (!paintingGateReady(bg, targetGid)) {
+      bg.gate = { toGid: targetGid };
+      queueGatePainting(bg, targetGid);
+      await patchWorld(db, { buildStage: stage, buildProgress: 100, buildBg: JSON.stringify(bg) });
+      return done;
+    }
+  }
+  await patchWorld(db, { buildStage: calc.stage, buildProgress: calc.progress });
   if (done) await celebrateCompletion(ctx, db, done, participants, phase, weather, undefined, localDate);
   return done;
 }
@@ -3459,6 +5502,265 @@ async function addGiftMaterials(db: Db, itemName: string) {
   }
   for (const m of MATERIAL_KEYS) kt.materials[m] += add[m] ?? 0;
   await saveKaitaku(db, kt);
+}
+
+// ------------------------------------------------------------ 移行の実行
+// The move to a new land, performed only once the new land's
+// bare-stage painting has been adopted and anchor-measured (the
+// transition gate). startKaitaku records the departure; this runs
+// later, from processStageGates, when the picture is ready. The
+// ceremony (diary + album + journal) belongs to the actual arrival.
+async function applyKaitakuDeparture(
+  ctx: Ctx,
+  db: Db,
+  args: { theme: LandTheme; localDate: string; localHour: number },
+): Promise<LogEntryOut | null> {
+  const st = await loadWorld(db);
+  if (!st) return null;
+  const kt = parseKaitaku(st.kaitakuState);
+  if (!kt.departure) return null;
+  setActiveLand(kt);
+  const theme = args.theme;
+  const prevCycle = kt.cycle;
+  const prevStage = st.buildStage ?? 0;
+  const prevGid = gidOf(prevStage, prevCycle);
+  const phase = phaseOf(args.localHour);
+  const weather: Weather =
+    st.weatherKey === args.localDate && st.weather ? (st.weather as Weather) : "sunny";
+  const all = await loadResidents(db);
+
+  // 「前の庭」: the land being left, as it finally stood, kept in the
+  // album for good (the painting resolves from the stored keys, which
+  // the departure never touches).
+  await addMemory(
+    db, "prevgarden",
+    prevCycle === 0 ? "前の庭" : `前の土地（開拓${prevCycle}つ目）`,
+    prevCycle === 0
+      ? "みんなで一から作った庭。旅立つ前に、最後にもう一度ながめた。"
+      : "荒野から暮らせる場所にした土地。旅立つ前に、最後にもう一度ながめた。",
+    snapScene(all.map((r, i) => ({ id: r.id, spot: "plaza", state: "happy", dx: (i - 2) * 6 }))),
+    weather, phase,
+    { stage: prevGid, location: "outdoor" },
+  );
+
+  // The interiors' furnishings travel with them: freeze the levels
+  // so the frontier's (empty) stage count can't re-derive them.
+  const misc = parseMisc(st?.miscState);
+  for (const which of ["tent", "house"] as const) {
+    if (misc.furnish[which] < 0) misc.furnish[which] = furnishLevelFor(misc, prevStage, which);
+  }
+  misc.fxPlanted = null; // the old farm's gift seed stays behind
+
+  const cycle = prevCycle + 1;
+  const next: KaitakuState = {
+    ...kt,
+    cycle,
+    theme,
+    unlockForce: null,
+    departure: null,
+    arrivedDay: args.localDate,
+    variant: (cycle - 1) % variantsOfTheme(theme).length,
+    materials: emptyMaterials(),
+    tools: { axe: 1, pick: 1, rod: 1 },
+    // Every new land starts by hand: もづく makes the first stone
+    // tools again from what the land provides.
+    made: { axe: "", pick: "", rod: "" },
+    hut: "",
+    hutNight: "",
+    fortune: null,
+    fiber: 0,
+    thread: 0,
+    cloth: 0,
+    // 毛布は持ち込めない (せんせい's decision 2026-12-07): blankets
+    // woven on the land being left stay behind, like the brewing
+    // barrels. The new land starts with none — weaving a fresh set
+    // (fiber → thread → cloth → blanket) makes them effective again.
+    // fiber / thread / cloth counts keep their existing handling
+    // (reset above as materials); only blankets are added here.
+    blankets: [],
+    gadgets: [],
+    explored: [],
+    mekabuCheerDay: "",
+    fireWarmDay: "",
+    cleared: 0,
+    deepest: 0,
+    milestones: {},
+    fireKeeper: null,
+    floodLogDay: "",
+    boarDay: "",
+    completedDay: "",
+    relicReact: [],
+    // 醸造は土地のもの: the barrels and whatever is fermenting in
+    // them stay behind. Bottled drinks are already rows in the item
+    // box, and the box travels — so finished drinks come along and
+    // nothing else does. (せんせい's decision: 瓶詰め済みだけ持ち物箱へ.)
+    brewBarrels: 0,
+    brews: [],
+    brewTotal: 0,
+    // 暮らしの工事 belongs to the land it was built on: the new
+    // land starts with no proposals, no work and no facilities.
+    lifeProposals: [],
+    lifeCurrent: null,
+    lifeDone: [],
+    lifeNextAt: 0,
+    lifeCursor: 0,
+    // おうちの段階開発: a new land's house starts unbuilt, stage 0.
+    houseStage: 0,
+    prevGid,
+    history: [...kt.history, { cycle, arrivedDay: args.localDate, completedDay: "", theme }],
+  };
+  const bg = parseBgState(st?.buildBg);
+  // The new land's bare painting is already adopted (that's why the
+  // move is happening); just make sure no stale job for it lingers.
+  if (bg.pending === gidOf(0, cycle)) {
+    bg.pending = null;
+    bg.candidate = null;
+    bg.retryMissing = [];
+  }
+  await patchWorld(db, {
+    buildStage: 0,
+    buildProgress: 0,
+    buildInitialized: 1,
+    buildDesign: null,
+    buildBg: JSON.stringify(bg),
+    misc,
+    kaitakuState: JSON.stringify(next),
+  });
+  // The pantry starts from zero; the new land's field starts as seeds.
+  await db.delete(schema.pantry);
+  await db.delete(schema.farmPlots);
+  await ensureFarm(db);
+  setActiveLand(next);
+
+  const v = variantsOfTheme(theme)[next.variant] as { ja: string };
+  const sea = theme === "seaside";
+  const desert = theme === "desert";
+  const out = await genEventDialogue(ctx, {
+    participants: all,
+    situation: `${prevCycle === 0 ? "みんなで作り上げた庭" : "開拓を終えた土地"}をあとにして、新しい土地に到着した開拓1日目。そこは${v.ja}。家も畑もまだ何もない、食べ物も持ってきていない。けれど${sea ? "海には魚がいて、浜には貝や海藻がある" : desert ? "泉には魚がいて、ヤシにはデーツやサボテンの実がある" : "川には魚がいて、森には木の実がある"}。不安よりワクワクが勝つ、5人それぞれの第一声を1行ずつ。`,
+    phase,
+    weather,
+    fallback: {
+      narration: `5人は${prevCycle === 0 ? "完成した庭" : "前の土地"}をあとにして、新しい土地にたどり着いた。${v.ja}。何もないところから、また始まる。`,
+      lines: sea
+        ? [
+            { speaker: "mitora", text: "着いたー！見て見て、海だよ海！入江に洞窟もある！探検しがいがありそう！" },
+            { speaker: "mekabu", text: "ぼく、まずは流木集めからだね！いっぱい集めて、浜に野営地つくるよ！" },
+            { speaker: "mozuku", text: "なんにもないー！…ってことは、またぜんぶ作れるってことだよね！最後は灯台だね！" },
+            { speaker: "rakasha", text: "食べ物もゼロからですね…。まずは貝と魚から。日誌、新しいページにしますね。" },
+            { speaker: "nox", text: "作り終えたものと、これから作るもの。どちらも、ちゃんと持ってきた。…潮の匂いがする。" },
+          ]
+        : desert
+          ? [
+              { speaker: "mitora", text: "着いたー！見て見て、泉だよ泉！遺跡もある！発掘しがいがありそう！" },
+              { speaker: "mekabu", text: "ぼく、まずはヤシの木陰で石集めからだね！いっぱい集めて、オアシスの野営地つくるよ！" },
+              { speaker: "mozuku", text: "なんにもないー！…ってことは、またぜんぶ作れるってことだよね！最後は星の塔だね！" },
+              { speaker: "rakasha", text: "食べ物もゼロからですね…。まずはデーツと泉の魚から。日誌、新しいページにしますね。" },
+              { speaker: "nox", text: "作り終えたものと、これから作るもの。どちらも、ちゃんと持ってきた。…夜の星空が、すごそうだ。" },
+            ]
+          : [
+              { speaker: "mitora", text: "着いたー！見て見て、川がある！洞窟もある！探検しがいがありそう！" },
+              { speaker: "mekabu", text: "ぼく、まずは小枝集めからだね！いっぱい集めて、焚き火と野営地つくるよ！" },
+              { speaker: "mozuku", text: "なんにもないー！…ってことは、またぜんぶ作れるってことだよね！" },
+              { speaker: "rakasha", text: "食べ物もゼロからですね…。まずは木の実と魚から。日誌、新しいページにしますね。" },
+              { speaker: "nox", text: "作り終えたものと、これから作るもの。どちらも、ちゃんと持ってきた。" },
+            ],
+    },
+  });
+  const entry = await addLog(db, "kaitaku", sea ? "🌊 海辺の入江に到着" : desert ? "🏜️ 砂漠とオアシスの土地に到着" : "🏕️ 新しい土地に到着", out.narration, out.lines, [...RESIDENT_IDS]);
+  await addMemory(
+    db, "kaitaku", prevCycle === 0 ? "開拓地に到着" : `${cycle}つ目の土地に到着`,
+    out.lines[0]?.text ?? "新しい土地に着いた日。",
+    snapScene(all.map((r, i) => ({ id: r.id, spot: "meadow", state: i % 2 === 0 ? "happy" : "celebrate", dx: (i - 2) * 6 }))),
+    weather, phase,
+    { stage: gidOf(0, cycle), location: "outdoor" },
+  );
+  await writeKaitakuJournal(ctx, db, next, args.localDate, "到着", `${v.ja}に着いた。食べ物も家もゼロから。`, phase, weather);
+  return entry;
+}
+
+// The transition gate's engine, run at the top of every tick:
+// completes a gated stage transition whose painting + anchors are
+// ready (a building completion, or a prepared departure), and keeps
+// gate-critical paintings re-queued — a give-up on one of those is
+// a cooldown, never a dead end, and the lived land's own arrival
+// painting heals the same way if it ever failed.
+async function processStageGates(ctx: Ctx, db: Db, opts: TickOpts): Promise<void> {
+  const st = await loadWorld(db);
+  if (!st || (st.buildInitialized ?? 0) === 0) return;
+  const kt = parseKaitaku(st.kaitakuState);
+  setActiveLand(kt);
+  const bg = parseBgState(st.buildBg);
+  const nowMs = Date.now();
+  let bgDirty = false;
+  const saveBg = async () => {
+    if (!bgDirty) return;
+    bgDirty = false;
+    await patchWorld(db, { buildBg: JSON.stringify(bg) });
+  };
+  // A gate-critical painting that was given up on (or whose job was
+  // lost) is queued again once its cooldown has passed.
+  const requeue = (gid: number) => {
+    const sk = String(gid);
+    if (bg.keys[sk]) return;
+    if (bg.pending !== gid && bg.pending != null) return; // another job owns the slot
+    if (bg.failed[sk]) {
+      // A real give-up: honor the cooldown, then try again.
+      if ((bg.retryAfter[sk] ?? 0) > nowMs) return;
+      queueGatePainting(bg, gid);
+      bg.retryAfter[sk] = nowMs + GATE_RETRY_MS;
+      bgDirty = true;
+    } else if (bg.pending !== gid) {
+      // The job was lost without a verdict (overwritten slot, a
+      // pre-gate world): queue it again right away.
+      queueGatePainting(bg, gid);
+      bgDirty = true;
+    }
+  };
+
+  // --- departure: the move itself, once the new land's bare
+  // painting is adopted and measured.
+  if (kt.departure) {
+    const gid = (kt.cycle + 1) * GID_STRIDE;
+    if (paintingGateReady(bg, gid)) {
+      await applyKaitakuDeparture(ctx, db, {
+        theme: kt.departure.theme,
+        localDate: opts.localDate,
+        localHour: opts.localHour,
+      });
+      return; // the world just moved; this tick continues on the new land
+    }
+    requeue(gid);
+    await saveBg();
+    return;
+  }
+
+  // --- the lived land's arrival painting heals if it ever failed
+  // (a world that moved before the gate existed can be sitting on
+  // the placeholder backdrop with a give-up record).
+  if (kt.cycle > 0) requeue(gidOf(0));
+
+  // --- a building completion waiting on its painting.
+  if (bg.gate) {
+    const gid = bg.gate.toGid;
+    const land = landOfGid(gid);
+    if (land.cycle !== kt.cycle || land.stage < 1 || land.stage > activeProjects().length) {
+      bg.gate = null; // stale gate (debug jump / reset): drop it
+      bgDirty = true;
+    } else if (paintingGateReady(bg, gid)) {
+      const project = activeProjects()[land.stage - 1] as BuildProject;
+      bg.gate = null;
+      await patchWorld(db, { buildStage: land.stage, buildProgress: 0, buildBg: JSON.stringify(bg) });
+      const phase = phaseOf(opts.localHour);
+      const weather: Weather =
+        st.weatherKey === opts.localDate && st.weather ? (st.weather as Weather) : "sunny";
+      const residents = await loadResidents(db);
+      await celebrateCompletion(ctx, db, project, residents, phase, weather, undefined, opts.localDate);
+    } else {
+      requeue(gid);
+    }
+  }
+  await saveBg();
 }
 
 // ------------------------------------------------------- design meetings
@@ -3494,6 +5796,23 @@ interface AdoptedDesign {
 // landmarks emphasized, then the stage is marked failed and the
 // built-in painting stays — a broken picture can never become the
 // garden.
+
+// One land's fixed geography （地形テンプレート), in the same
+// percent coordinates as BgAnchors: the water body's ellipse and
+// the ground points of the terrain landmarks no project may move
+// (cave, big tree, grove edge, shores). Measured once from the
+// land's earliest adopted painting (`fromGid` = that painting's
+// global stage id) and never rewritten afterwards: every later
+// stage painting of the land is generated with this layout as an
+// invariant in its prompt, and verifyStagePainting rejects a
+// candidate whose measured landmarks have moved away from the
+// previous stage's (or this template's) positions.
+interface TerrainTemplate {
+  pond: { cx: number; cy: number; rx: number; ry: number } | null;
+  spots: Record<string, { x: number; y: number }>;
+  fromGid: number;
+}
+
 interface BuildBgState {
   keys: Record<string, string>; // stage -> adopted painting blob key
   pending: number | null; // stage awaiting generate + verify
@@ -3501,6 +5820,42 @@ interface BuildBgState {
   failed: Record<string, boolean>; // stage -> verification gave up
   retryMissing: string[]; // landmark keys the last candidate lacked
   anchors: Record<string, BgAnchors>; // stage -> measured layout of its adopted painting
+  // The painting blob key each stage's anchors were measured on.
+  // Anchors are keyed by stage, but a stage's painting can be
+  // replaced (a frontier tent-tier repaint, a re-adoption); anchors
+  // whose key no longer matches the adopted painting describe a
+  // different picture and are not served. Anchors stored before
+  // this record existed have no entry (legacy, see anchorsBound).
+  anchorKeys: Record<string, string>;
+  // Re-measure attempts per stage, for the painting key they were
+  // made on — caps the client-driven remeasure at a few vision calls
+  // per painting even when the pass keeps failing.
+  anchorTries: Record<string, { key: string; n: number }>;
+  // The most recent FAILED anchor measurement per stage, bound to
+  // the painting key it failed on: why it failed ("inference" = the
+  // vision call itself errored; "unusable" = the call answered but
+  // nothing in the answer survived validation) and when. Recorded
+  // so a stage silently living on the built-in layout can say so —
+  // the debug panel reads this via getWorld's bgAnchorDiag. Cleared
+  // when a measurement for that painting succeeds. `detail` refines
+  // an "inference" reason with the failure's safe classification
+  // (see inferenceErrorDetail: "schema" | "timeout" | "budget" |
+  // "cap" | an error type name) so a validation failure can be told
+  // from a timeout after the fact; absent on records written before
+  // it existed and on "unusable" failures.
+  anchorFailures: Record<string, { key: string; reason: "inference" | "unusable"; at: number; detail?: string }>;
+  // Slow automatic recovery for a painting whose re-measure budget
+  // is spent while its anchors are still not bound to it: the
+  // transition gate has already let the world proceed on the
+  // built-in layout (paintingGateReady), but the painting is not
+  // abandoned — the measurement driver may try again after a long
+  // cooldown, a bounded number of times per day, until one pass
+  // lands. Bound to the painting key it applies to: { key, day
+  // (viewer-local date of the counted attempts), count (recovery
+  // attempts made that day), nextAt (epoch ms before which no
+  // further recovery attempt is due) }. Cleared when a measurement
+  // for the painting succeeds or the painting is replaced.
+  anchorRecovery: Record<string, { key: string; day: string; count: number; nextAt: number }>;
   // 開拓編: the tent tier (0 = branch-and-leaf lean-to, 1 = canvas
   // tent — see tentTierOf) each adopted frontier painting was
   // verified at, keyed by global stage id. A painting whose tier no
@@ -3514,6 +5869,52 @@ interface BuildBgState {
   // new painting job and may retry; a failure at the current tier
   // stays given up, so a tier repaint can never loop forever.
   tentFailedTier: Record<string, number>; // global stage id -> 0 | 1
+  // おうちの段階開発: the house stage (0..3 — see houseStageOf) each
+  // adopted painting of the cabin slot's stage was verified at, keyed
+  // by global stage id. A painting whose house stage no longer
+  // matches the land's (a finished house before its frame was ever
+  // raised, a bare frame after the walls went up) shows the wrong
+  // house, so the live garden stops using it and the tick re-queues
+  // a repaint — the tent-tier rule, one slot later. Only paintings
+  // of the cabin-construction stage on cycle 3+ lands are recorded.
+  houseStages: Record<string, number>; // global stage id -> 0..3
+  // The house stage at which a stage's painting verification last
+  // gave up: a stage advance after a failure is a new painting job
+  // and may retry; a failure at the current stage stays given up.
+  houseFailedStage: Record<string, number>; // global stage id -> 0..3
+  // Stage transition gate （絵ができてから移行する）: on a frontier
+  // land, a project completion whose next-stage painting is not yet
+  // adopted AND anchor-measured does not advance the stage. The work
+  // is done (progress sits at 100) but the lived garden stays on the
+  // current stage — the flat placeholder backdrop never becomes the
+  // home scene — until processStageGates finds the painting ready
+  // and performs the transition (celebration included). The original
+  // garden needs no gate: every one of its stages has a built-in
+  // painting from the start.
+  gate: { toGid: number } | null;
+  // Generation cooldown per stage (epoch ms): a gate-critical
+  // painting (a gate target, a departure's bare stage, the lived
+  // land's arrival painting) whose verification gave up is retried
+  // after this time instead of being marked failed forever.
+  retryAfter: Record<string, number>; // global stage id -> epoch ms
+  // 描き直し (user-requested repaint of the CURRENT stage's painting):
+  // queued through the same pending → generate → verify → adopt +
+  // anchor-measure gate as a completion painting, except the stage
+  // already has an adopted painting — which stays on screen (keys /
+  // anchors untouched) until the new candidate is adopted. `note` is
+  // the viewer's one-line request for the repaint (e.g. 水の面積を
+  // 狭く), woven into the generation prompt on every attempt.
+  redraw: { gid: number; note: string } | null;
+  // The global stage id whose latest redraw gave up after its retry:
+  // the old painting stays, and the panel can say so (and offer the
+  // button again — a new request clears this).
+  redrawFailed: number | null;
+  // 地形テンプレート per land, keyed by cycle: the land's fixed
+  // geography (see TerrainTemplate). Empty until the land's first
+  // painting generation derives it from the earliest adopted
+  // painting's measured anchors; adopted paintings and their
+  // anchors are never changed by it.
+  terrain: Record<string, TerrainTemplate>;
 }
 
 // Painting-anchored layout: where each facility actually sits in an
@@ -3548,6 +5949,13 @@ const ANCHOR_SPOT_KEYS = [
   // 開拓編: the frontier's own places.
   "cave", "forest", "smithy", "farshore",
 ];
+
+// The anchor spots that describe a land's TERRAIN — the features
+// that exist before any project is built and must stand in the same
+// place in every stage painting of that land. These (plus the pond
+// ellipse, which carries the water) are what a TerrainTemplate
+// keeps.
+const TERRAIN_SPOT_KEYS = ["cave", "tree", "forest", "farshore", "pondside"];
 
 // Validate + clamp an untrusted anchors record (vision output or a
 // stored JSON blob). Each field is sanitized independently; a record
@@ -3770,6 +6178,24 @@ function parseBgState(text: string | null | undefined): BuildBgState {
       }
       return out;
     })(),
+    houseStages: ((): Record<string, number> => {
+      const out: Record<string, number> = {};
+      if (raw.houseStages && typeof raw.houseStages === "object") {
+        for (const [k, v] of Object.entries(raw.houseStages as Record<string, unknown>)) {
+          if (typeof v === "number" && v >= 0 && v <= 3) out[k] = Math.floor(v);
+        }
+      }
+      return out;
+    })(),
+    houseFailedStage: ((): Record<string, number> => {
+      const out: Record<string, number> = {};
+      if (raw.houseFailedStage && typeof raw.houseFailedStage === "object") {
+        for (const [k, v] of Object.entries(raw.houseFailedStage as Record<string, unknown>)) {
+          if (typeof v === "number" && v >= 0 && v <= 3) out[k] = Math.floor(v);
+        }
+      }
+      return out;
+    })(),
     anchors: ((): Record<string, BgAnchors> => {
       const out: Record<string, BgAnchors> = {};
       if (raw.anchors && typeof raw.anchors === "object") {
@@ -3780,7 +6206,426 @@ function parseBgState(text: string | null | undefined): BuildBgState {
       }
       return out;
     })(),
+    anchorKeys: ((): Record<string, string> => {
+      const out: Record<string, string> = {};
+      if (raw.anchorKeys && typeof raw.anchorKeys === "object") {
+        for (const [k, v] of Object.entries(raw.anchorKeys as Record<string, unknown>)) {
+          if (typeof v === "string") out[k] = v;
+        }
+      }
+      return out;
+    })(),
+    anchorTries: ((): Record<string, { key: string; n: number }> => {
+      const out: Record<string, { key: string; n: number }> = {};
+      if (raw.anchorTries && typeof raw.anchorTries === "object") {
+        for (const [k, v] of Object.entries(raw.anchorTries as Record<string, unknown>)) {
+          const t = v as { key?: unknown; n?: unknown } | null;
+          if (t && typeof t.key === "string" && typeof t.n === "number") out[k] = { key: t.key, n: t.n };
+        }
+      }
+      return out;
+    })(),
+    anchorFailures: ((): Record<string, { key: string; reason: "inference" | "unusable"; at: number; detail?: string }> => {
+      const out: Record<string, { key: string; reason: "inference" | "unusable"; at: number; detail?: string }> = {};
+      if (raw.anchorFailures && typeof raw.anchorFailures === "object") {
+        for (const [k, v] of Object.entries(raw.anchorFailures as Record<string, unknown>)) {
+          const f = v as { key?: unknown; reason?: unknown; at?: unknown; detail?: unknown } | null;
+          if (
+            f && typeof f.key === "string" && typeof f.at === "number" &&
+            (f.reason === "inference" || f.reason === "unusable")
+          ) {
+            out[k] = {
+              key: f.key,
+              reason: f.reason,
+              at: f.at,
+              // Only the short safe classification codes survive a
+              // round-trip; anything else stored here is dropped.
+              ...(typeof f.detail === "string" && /^[A-Za-z0-9_$.-]{1,40}$/.test(f.detail)
+                ? { detail: f.detail }
+                : {}),
+            };
+          }
+        }
+      }
+      return out;
+    })(),
+    anchorRecovery: ((): Record<string, { key: string; day: string; count: number; nextAt: number }> => {
+      const out: Record<string, { key: string; day: string; count: number; nextAt: number }> = {};
+      if (raw.anchorRecovery && typeof raw.anchorRecovery === "object") {
+        for (const [k, v] of Object.entries(raw.anchorRecovery as Record<string, unknown>)) {
+          const r = v as { key?: unknown; day?: unknown; count?: unknown; nextAt?: unknown } | null;
+          if (
+            r && typeof r.key === "string" && typeof r.day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(r.day) &&
+            typeof r.count === "number" && Number.isFinite(r.count) &&
+            typeof r.nextAt === "number" && Number.isFinite(r.nextAt)
+          ) {
+            out[k] = { key: r.key, day: r.day, count: Math.max(0, Math.floor(r.count)), nextAt: r.nextAt };
+          }
+        }
+      }
+      return out;
+    })(),
+    gate:
+      raw.gate && typeof raw.gate === "object" && typeof (raw.gate as { toGid?: unknown }).toGid === "number"
+        ? { toGid: Math.floor((raw.gate as { toGid: number }).toGid) }
+        : null,
+    retryAfter: ((): Record<string, number> => {
+      const out: Record<string, number> = {};
+      if (raw.retryAfter && typeof raw.retryAfter === "object") {
+        for (const [k, v] of Object.entries(raw.retryAfter as Record<string, unknown>)) {
+          if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
+        }
+      }
+      return out;
+    })(),
+    redraw:
+      raw.redraw && typeof raw.redraw === "object" && typeof (raw.redraw as { gid?: unknown }).gid === "number"
+        ? {
+            gid: Math.floor((raw.redraw as { gid: number }).gid),
+            note: typeof (raw.redraw as { note?: unknown }).note === "string" ? ((raw.redraw as { note: string }).note).slice(0, 120) : "",
+          }
+        : null,
+    redrawFailed: typeof raw.redrawFailed === "number" && Number.isFinite(raw.redrawFailed) ? Math.floor(raw.redrawFailed) : null,
+    terrain: ((): Record<string, TerrainTemplate> => {
+      const out: Record<string, TerrainTemplate> = {};
+      if (raw.terrain && typeof raw.terrain === "object") {
+        for (const [k, v] of Object.entries(raw.terrain as Record<string, unknown>)) {
+          if (!/^\d+$/.test(k) || !v || typeof v !== "object") continue;
+          const t = v as { pond?: unknown; spots?: unknown; fromGid?: unknown };
+          if (typeof t.fromGid !== "number" || !Number.isFinite(t.fromGid)) continue;
+          const a = sanitizeAnchors({ spots: t.spots, pond: t.pond });
+          if (!a) continue;
+          // Keep only the terrain landmarks: the water and the
+          // features no project may move.
+          const spots: Record<string, { x: number; y: number }> = {};
+          for (const key of TERRAIN_SPOT_KEYS) {
+            const p = a.spots[key];
+            if (p) spots[key] = p;
+          }
+          if (!a.pond && Object.keys(spots).length === 0) continue;
+          out[k] = { pond: a.pond, spots, fromGid: Math.floor(t.fromGid) };
+        }
+      }
+      return out;
+    })(),
   };
+}
+
+// Do a stage's stored anchors describe the painting adopted for it
+// right now? Bound anchors must carry the adopted painting's key.
+// Legacy anchors (stored before anchorKeys existed) count as bound
+// only when they are the hand-measured record for exactly this
+// painting; any other legacy record may be left over from a painting
+// that was since replaced, so it is re-measured (see bgMeasure).
+function anchorsBound(bg: BuildBgState, stageKey: string): boolean {
+  const key = bg.keys[stageKey];
+  if (!key || !bg.anchors[stageKey]) return false;
+  const bound = bg.anchorKeys[stageKey];
+  if (bound != null) return bound === key;
+  return !!KNOWN_BG_ANCHORS[key];
+}
+
+// ------------------------------------------------- 地形の連続性
+// Stage paintings are generated one stage at a time, and for years
+// the only thing verification asked was "is every landmark IN the
+// picture?" — never "is it where it stood?". On the frontier lands,
+// whose paintings are all generated (no built-in base picture),
+// that let the geography itself wander: the seaside land's cove
+// measured at (86,75) in its bare painting, (16,50) one stage later
+// and (83,52) the stage after — the water jumping from the right
+// shore to the left and back. The original garden never suffered
+// this because its scene descriptions pin every facility to a side
+// of the picture. The fix has three parts, all applying from the
+// NEXT generated painting on (adopted paintings and their anchors
+// are never touched):
+//   1. each land gets a TerrainTemplate, measured from its
+//      earliest adopted painting and stored in the bg state;
+//   2. generation prompts carry that geography as an invariant
+//      (terrainInvariantText) and the seaside scene descriptions
+//      pin their facilities to a side, like the garden's do;
+//   3. verifyStagePainting compares the candidate's measured
+//      layout against the previous stage's adopted painting (or
+//      the template) and rejects a candidate that moved a
+//      landmark — the rejection takes the ordinary
+//      emphasized-retry path, so the current painting stays.
+
+// The template a land's paintings must keep: the stored one when
+// it exists, otherwise derived on the spot from the earliest
+// adopted painting of the land whose anchors are bound to it
+// (for a land settled before templates existed, that is its bare
+// painting — the geography the land was founded with).
+function terrainFromAnchors(a: BgAnchors, fromGid: number): TerrainTemplate | null {
+  const spots: Record<string, { x: number; y: number }> = {};
+  for (const k of TERRAIN_SPOT_KEYS) {
+    const p = a.spots[k];
+    if (p) spots[k] = p;
+  }
+  if (!a.pond && Object.keys(spots).length === 0) return null;
+  return { pond: a.pond, spots, fromGid };
+}
+
+function deriveTerrainTemplate(bg: BuildBgState, cycle: number): TerrainTemplate | null {
+  const stored = bg.terrain[String(cycle)];
+  if (stored) return stored;
+  for (let s = 0; s <= 10; s++) {
+    const gid = cycle * GID_STRIDE + s;
+    const sk = String(gid);
+    if (!anchorsBound(bg, sk)) continue;
+    const a = bg.anchors[sk];
+    if (!a) continue;
+    const t = terrainFromAnchors(a, gid);
+    if (t) return t;
+  }
+  return null;
+}
+
+// The template as an English invariant paragraph for a generation
+// prompt: positions in words AND in the measured percent numbers,
+// so the generator has something concrete to hold on to.
+function terrainInvariantText(t: TerrainTemplate, theme: LandTheme): string {
+  const sideX = (x: number): string => (x <= 42 ? "the left side" : x >= 58 ? "the right side" : "the center");
+  const sideY = (y: number): string => (y <= 35 ? "the upper part" : y >= 65 ? "the lower part" : "the middle height");
+  const sea = theme === "seaside";
+  const desert = theme === "desert";
+  const phrases: string[] = [];
+  if (t.pond) {
+    phrases.push(
+      sea
+        ? `the cove's open sea water stays on ${sideX(t.pond.cx)} of the picture (centered about ${Math.round(t.pond.cx)}% across and ${Math.round(t.pond.cy)}% down), the sandy beach curving along its near shore`
+        : desert
+          ? `the oasis spring's open water stays on ${sideX(t.pond.cx)} of the picture (centered about ${Math.round(t.pond.cx)}% across and ${Math.round(t.pond.cy)}% down), the sandy shore curving along its near edge`
+          : `the river stays on ${sideX(t.pond.cx)} of the picture (its open water centered about ${Math.round(t.pond.cx)}% across and ${Math.round(t.pond.cy)}% down)`,
+    );
+  }
+  const cave = t.spots["cave"];
+  if (cave) {
+    phrases.push(
+      `the ${sea ? "sea-cave entrance in the cliff at the water's edge" : desert ? "ruins' excavation entrance at the foot of the rocky mesa" : "cave entrance in the hillside"} stays on ${sideX(cave.x)}, at ${sideY(cave.y)} of the picture (about ${Math.round(cave.x)}% across, ${Math.round(cave.y)}% down)`,
+    );
+  }
+  const tree = t.spots["tree"];
+  if (tree) {
+    phrases.push(`the ${desert ? "big date palm" : "big tree"} stays on ${sideX(tree.x)} (about ${Math.round(tree.x)}% across, ${Math.round(tree.y)}% down)`);
+  }
+  const forest = t.spots["forest"];
+  if (forest) {
+    phrases.push(`the ${sea ? "pine grove" : desert ? "palm grove" : "forest"} edge stays on ${sideX(forest.x)} (about ${Math.round(forest.x)}% across, ${Math.round(forest.y)}% down)`);
+  }
+  if (phrases.length === 0) return "";
+  return `Fixed geography of this land — identical in every picture of it, never moved, mirrored or swapped: ${phrases.join("; ")}. Place anything new only on the open ground that remains.`;
+}
+
+// The anchors a candidate for `gid` is judged against: the stage's
+// own adopted painting for a repaint of that stage, else the
+// previous stage's adopted painting, else the land's terrain
+// template (when the previous painting was never measured). Null
+// when there is nothing trustworthy to compare with — the
+// candidate then gets the existence check only, as before.
+function referenceAnchorsFor(bg: BuildBgState, gid: number): BgAnchors | null {
+  const { cycle, stage } = landOfGid(gid);
+  if (cycle === 0) return null;
+  const sk = String(gid);
+  if (bg.keys[sk] && anchorsBound(bg, sk)) return bg.anchors[sk] ?? null;
+  if (stage > 0) {
+    const pk = String(gid - 1);
+    if (anchorsBound(bg, pk)) return bg.anchors[pk] ?? null;
+  }
+  const t = deriveTerrainTemplate(bg, cycle);
+  if (t) {
+    return {
+      spots: t.spots,
+      farmPlots: [],
+      planted: null,
+      pond: t.pond,
+      tentSpots: [],
+      hideSpots: [],
+      tentTap: null,
+      buildSite: null,
+    };
+  }
+  return null;
+}
+
+// Landmark key (stageLandmarks) -> the anchor spot that measures
+// where it stands in a painting. The water landmarks ("pond" in
+// the garden, "river" on a forest frontier, "sea" at the cove)
+// are compared through the pond ellipse instead.
+const LANDMARK_ANCHOR_SPOT: Record<string, string> = {
+  tree: "tree",
+  bonfire: "bonfire",
+  camp: "bonfire",
+  kitchen: "kitchen",
+  storehouse: "kitchen",
+  workbench: "bench",
+  kbench: "bench",
+  farm: "farm",
+  field: "farm",
+  house: "house",
+  cabin: "house",
+  deck: "deck",
+  futondeck: "deck",
+  bridge: "bridge",
+  logbridge: "bridge",
+  treehouse: "treehouse",
+  stargazer: "treehouse",
+  path: "plaza",
+  cave: "cave",
+  seacave: "cave",
+  ruins: "cave",
+  smithy: "smithy",
+};
+const LANDMARK_WATER_KEYS = new Set(["pond", "river", "sea", "spring"]);
+// How far a landmark's measured center may drift from the
+// reference painting's, in percent of the picture, before the
+// candidate is judged to have MOVED it: ±10, the design memo's
+// figure. The water body gets a slightly wider band for its
+// center (12 — an ellipse fitted over an irregular shoreline is
+// the noisiest measurement the vision pass makes) but a hard
+// rule against crossing the picture's middle: a cove that jumps
+// from the right shore to the left is a different place, not a
+// drift.
+const LANDMARK_SPOT_TOLERANCE = 10;
+const LANDMARK_WATER_TOLERANCE = 12;
+
+function movedLandmarks(landmarks: { key: string }[], ref: BgAnchors, cand: BgAnchors): string[] {
+  const moved: string[] = [];
+  for (const l of landmarks) {
+    if (LANDMARK_WATER_KEYS.has(l.key)) {
+      const r = ref.pond;
+      const c = cand.pond;
+      if (!r || !c) continue;
+      const flipped = (r.cx >= 58 && c.cx < 50) || (r.cx <= 42 && c.cx > 50);
+      if (
+        flipped ||
+        Math.abs(c.cx - r.cx) > LANDMARK_WATER_TOLERANCE ||
+        Math.abs(c.cy - r.cy) > LANDMARK_WATER_TOLERANCE
+      ) {
+        moved.push(l.key);
+      }
+      continue;
+    }
+    const spotKey = LANDMARK_ANCHOR_SPOT[l.key];
+    if (!spotKey) continue;
+    const r = ref.spots[spotKey];
+    const c = cand.spots[spotKey];
+    if (!r || !c) continue;
+    if (Math.abs(c.x - r.x) > LANDMARK_SPOT_TOLERANCE || Math.abs(c.y - r.y) > LANDMARK_SPOT_TOLERANCE) {
+      moved.push(l.key);
+    }
+  }
+  return moved;
+}
+
+// Does this stage's served painting need its layout measured (again)?
+// Unbound / missing anchors, or a painting that should show the farm
+// whose anchors have no beds — unless the remeasure cap for this
+// painting is spent.
+const ANCHOR_REMEASURE_MAX = 3;
+function anchorsNeedMeasure(bg: BuildBgState, stageKey: string, localStage: number): boolean {
+  const key = bg.keys[stageKey];
+  if (!key) return false;
+  const tries = bg.anchorTries[stageKey];
+  if (tries && tries.key === key && tries.n >= ANCHOR_REMEASURE_MAX) return false;
+  if (!anchorsBound(bg, stageKey)) return true;
+  const a = bg.anchors[stageKey] as BgAnchors;
+  return buildUnlocked(localStage, "farm") && a.farmPlots.length === 0;
+}
+
+// ------------------------------------------------- アンカー自動回復
+// A painting whose automatic re-measure budget (above) is spent
+// while its anchors are STILL not bound to it lives on the built-in
+// layout — the gate lets the world proceed (paintingGateReady), but
+// the picture itself is verified and on screen, so the layout is
+// worth recovering slowly instead of waiting for a human to notice
+// and press the manual button. Recovery attempts are spaced at
+// least ANCHOR_RECOVERY_COOLDOWN_MS apart and capped per
+// (viewer-local) day; each attempt runs the ordinary measurement
+// (which itself falls back to the lite pass), and a success binds
+// the anchors to the painting exactly like any other measurement.
+const ANCHOR_RECOVERY_COOLDOWN_MS = 30 * 60_000;
+const ANCHOR_RECOVERY_DAILY_MAX = 12;
+
+// Is a slow recovery attempt due for this stage's painting? Only
+// for a painting that is adopted, still unbound, and whose ordinary
+// budget for THIS painting is spent — a painting still inside its
+// ordinary budget is the normal driver's business, and a bound one
+// needs nothing.
+function anchorRecoveryDue(bg: BuildBgState, stageKey: string, localDate: string, now: number): boolean {
+  const key = bg.keys[stageKey];
+  if (!key) return false;
+  if (anchorsBound(bg, stageKey)) return false;
+  const tries = bg.anchorTries[stageKey];
+  if (!tries || tries.key !== key || tries.n < ANCHOR_REMEASURE_MAX) return false;
+  const rec = bg.anchorRecovery[stageKey];
+  if (rec && rec.key === key) {
+    if (now < rec.nextAt) return false;
+    if (rec.day === localDate && rec.count >= ANCHOR_RECOVERY_DAILY_MAX) return false;
+  }
+  return true;
+}
+
+// The recovery bookkeeping for one painting, as the debug panel
+// shows it: how many recovery attempts were already made today for
+// THIS painting, when the next one becomes due (null = no recovery
+// attempt recorded for this painting yet), and whether today's
+// recovery budget is spent.
+function anchorRecoveryDiag(
+  bg: BuildBgState,
+  stageKey: string,
+  blobKey: string,
+  localDate: string,
+): { count: number; nextAt: number | null; capped: boolean } {
+  const rec = bg.anchorRecovery[stageKey];
+  if (!rec || rec.key !== blobKey) return { count: 0, nextAt: null, capped: false };
+  const count = rec.day === localDate ? rec.count : 0;
+  return { count, nextAt: rec.nextAt, capped: count >= ANCHOR_RECOVERY_DAILY_MAX };
+}
+
+// ------------------------------------------------------------ 移行ゲート
+// A stage transition (a frontier project completion, or the arrival
+// on a new land) takes effect only once the new stage's painting is
+// adopted AND its layout has been measured on that painting. Until
+// then the world keeps living exactly where it was — the flat
+// placeholder backdrop is a bridge for moments, never the home.
+const GATE_RETRY_MS = 3 * 60_000; // cooldown before a gate-critical painting is regenerated after a give-up
+
+function paintingGateReady(bg: BuildBgState, gid: number): boolean {
+  const sk = String(gid);
+  const key = bg.keys[sk];
+  if (!key) return false;
+  if (anchorsBound(bg, sk)) return true;
+  // The measurement attempts for this very painting are spent: the
+  // picture itself is verified, so the transition proceeds with the
+  // default layout rather than freezing the world forever.
+  const tries = bg.anchorTries[sk];
+  return !!tries && tries.key === key && tries.n >= ANCHOR_REMEASURE_MAX;
+}
+
+// The global stage id whose painting currently gates a transition,
+// if any: a building gate's target, or the bare stage of a land
+// whose departure is being prepared. Paintings for these stages are
+// never given up on — a failed verification retries after a cooldown.
+function gateCriticalGid(bg: BuildBgState, kt: KaitakuState): number | null {
+  if (bg.gate) return bg.gate.toGid;
+  if (kt.departure) return (kt.cycle + 1) * GID_STRIDE;
+  return null;
+}
+
+// (Re)queue a gate-critical painting: any old give-up record for it
+// is cleared so the client driver can generate a fresh candidate.
+function queueGatePainting(bg: BuildBgState, gid: number): void {
+  const sk = String(gid);
+  delete bg.failed[sk];
+  delete bg.tentFailedTier[sk];
+  if (bg.pending == null || bg.pending === gid) {
+    bg.pending = gid;
+    bg.candidate = null;
+    bg.retryMissing = [];
+    // A gate job takes over the pending slot: a redraw queued for a
+    // different stage is superseded (its note must not leak into
+    // the gate painting's prompt).
+    if (bg.redraw && bg.redraw.gid !== gid) bg.redraw = null;
+  }
 }
 
 // ------------------------------------------------------------ interiors
@@ -4027,12 +6872,12 @@ function interiorPaintingPrompt(
 // Mark a furnishing slot as needing a chained painting (called when
 // a level rises). An already-pending slot is left alone.
 async function markInteriorPending(db: Db, slot: string) {
-  const [st] = await db.select().from(schema.worldState).limit(1);
+  const st = await loadWorld(db);
   const bg = parseInteriorBg(st?.interiorBg);
   if (bg.pending === slot || bg.failed[slot] || bg.keys[slot]) return;
   if (bg.pending) return; // one at a time; the client drives it
   bg.pending = slot;
-  await db.update(schema.worldState).set({ interiorBg: JSON.stringify(bg) }).where(eq(schema.worldState.id, 1));
+  await patchWorld(db, { interiorBg: JSON.stringify(bg) });
 }
 
 // Fallback interior designs per building, used only when proposal
@@ -4103,10 +6948,10 @@ async function holdInteriorRemodelMeeting(
     const feats = INTERIOR_DESIGN_FEATURES[args.which];
     proposals = feats.map((f, i) => ({ name: f.name, desc: f.desc, proposer: proposers[i] ?? proposers[0] as string }));
   }
-  const [st] = await db.select().from(schema.worldState).limit(1);
+  const st = await loadWorld(db);
   const bg = parseInteriorBg(st?.interiorBg);
   bg.remodel = { forSlot: slot, proposals, adopted: null };
-  await db.update(schema.worldState).set({ interiorBg: JSON.stringify(bg) }).where(eq(schema.worldState.id, 1));
+  await patchWorld(db, { interiorBg: JSON.stringify(bg) });
   const cast = proposers
     .map((id) => args.residents.find((r) => r.id === id))
     .filter((r): r is ResidentRow => !!r);
@@ -4229,6 +7074,101 @@ const PROJECT_DESIGN_FEATURES: Record<string, { name: string; desc: string }[]> 
   ],
 };
 
+// 海辺の入江: the design meeting's fallback features for the cove's
+// projects (same slot keys, seaside flavour). Used only when the
+// generated proposals fall short, exactly like the forest's set.
+const SEASIDE_DESIGN_FEATURES: Record<string, { name: string; desc: string }[]> = {
+  camp: [
+    { name: "流木囲いの野営地", desc: "焚き火を流木のベンチで囲んだ野営地。テントは潮風を避けて岩陰に張る。" },
+    { name: "星見の浜野営地", desc: "空と海が広く見える浜に張ったテント。焚き火は平たい石で囲む。" },
+    { name: "松陰の野営地", desc: "岬の松の根元に寄せたテントと、枝に吊るしたランタン。焚き火に吊り鍋。" },
+  ],
+  kbench: [
+    { name: "流木の作業台", desc: "波に磨かれた流木を組んだ作業台。天板はまっ平らに削ってある。" },
+    { name: "貝殻印の作業台", desc: "脚に貝殻を埋め込んだ作業台。横の枝に道具をぶら下げる。" },
+  ],
+  storehouse: [
+    { name: "高床の塩蔵", desc: "潮の湿気を避ける高床の塩蔵。軒下に干し魚と海藻がずらり。" },
+    { name: "燻製小屋つき塩蔵", desc: "石組みの燻製かまどを抱いた塩蔵。煙が潮風にいい匂いを運ぶ。" },
+  ],
+  logbridge: [
+    { name: "まっすぐ桟橋", desc: "杭を打って板を渡した実直な桟橋。先端に釣り座とランタンの柱。" },
+    { name: "ゆるやか桟橋", desc: "入江の曲線に沿って少し曲がる桟橋。途中に腰掛けられる広い踊り場。" },
+  ],
+  field: [
+    { name: "流木柵の畑", desc: "流木を編んだ柵で囲んだ畑。横に海藻干し場の棚が並ぶ。" },
+    { name: "石垣の潮風畑", desc: "拾った石で低い石垣を積んだ畑。潮風よけの生け垣つき。" },
+  ],
+  smithy: [
+    { name: "貝殻小屋の鍛冶場", desc: "貝殻と流木で組んだ小屋の鍛冶場。石を積んだ炉と高い煙突。" },
+    { name: "ふいごの鍛冶場", desc: "大きな革のふいごが自慢の鍛冶場。壁に道具がずらりと掛かる。" },
+  ],
+  cabin: [
+    { name: "海見の小屋", desc: "丸い窓から入江が見える小屋。窓辺に貝殻のモビール。" },
+    { name: "石と流木の家", desc: "下半分を浜の石、上を流木の板張りにした家。煙突から細い煙。" },
+  ],
+  futondeck: [
+    { name: "波音デッキ", desc: "波の音が聞こえる向きに張り出した布団デッキ。" },
+    { name: "屋根つき布団デッキ", desc: "半分だけ板屋根をかけたデッキ。夜露と潮風をしのげる。" },
+  ],
+  mineshaft: [
+    { name: "ランタン洞窟", desc: "太い梁で入口を補強し、奥までランタンを点々と吊るした海食洞窟。" },
+    { name: "小舟つき洞窟", desc: "入口に小舟を横付けできる桟板をつけた海食洞窟。沖の沈船への足がかり。" },
+  ],
+  stargazer: [
+    { name: "白い灯台", desc: "白塗りの壁に赤い屋根の灯台。てっぺんの灯りはガラスで囲む。" },
+    { name: "石積みの灯台", desc: "浜の石を積み上げた素朴な灯台。らせん階段と小さな見張り窓。" },
+  ],
+};
+
+// 砂漠とオアシスの土地: the design meeting's fallback features for
+// the oasis's projects (same slot keys, desert flavour). Used only
+// when the generated proposals fall short, exactly like the other
+// themes' sets.
+const DESERT_DESIGN_FEATURES: Record<string, { name: string; desc: string }[]> = {
+  camp: [
+    { name: "ヤシ木陰の野営地", desc: "泉のほとりのヤシの木陰に寄せたテントと、平たい石で囲んだ焚き火。" },
+    { name: "星見の野営地", desc: "空の広く見える砂地に張ったテント。焚き火は遺跡の石で囲む。" },
+    { name: "石囲いの野営地", desc: "風よけの石垣を半円に積んだ野営地。枝に吊るしたランタン。" },
+  ],
+  kbench: [
+    { name: "ヤシ木陰の作業台", desc: "大きなヤシの木陰に置いた作業台。天板はまっ平らに削ってある。" },
+    { name: "石板の作業台", desc: "遺跡の平たい石板を天板にした作業台。横の枝に道具をぶら下げる。" },
+  ],
+  storehouse: [
+    { name: "ひんやり石蔵", desc: "厚い石壁のひんやりした蔵。軒下にデーツの干し棚がずらり。" },
+    { name: "燻製小屋つき石蔵", desc: "石組みの燻製かまどを抱いた石蔵。煙が砂漠の風にいい匂いを運ぶ。" },
+  ],
+  logbridge: [
+    { name: "石組みの井戸と水路", desc: "石組みの井戸から、畑地までまっすぐ伸びる水路。途中に小さな水門。" },
+    { name: "ヤシ丸太の水路", desc: "ヤシの丸太を半分に割ってつないだ水路。井戸には滑車とバケツ。" },
+  ],
+  field: [
+    { name: "水路沿いの畑", desc: "水路に沿って区切った畑。横にデーツ干し場の棚が並ぶ。" },
+    { name: "石垣の灌漑畑", desc: "拾った石で低い石垣を積んだ畑。砂よけの生け垣つき。" },
+  ],
+  smithy: [
+    { name: "遺跡石の鍛冶場", desc: "遺跡の石で組んだ小屋の鍛冶場。石を積んだ炉と高い煙突。" },
+    { name: "ふいごの鍛冶場", desc: "大きな革のふいごが自慢の鍛冶場。壁に道具がずらりと掛かる。" },
+  ],
+  cabin: [
+    { name: "砂丘見の小屋", desc: "大きな窓から砂丘が見える小屋。窓辺に星図の石板のかけら。" },
+    { name: "石とヤシの家", desc: "下半分を遺跡の石、上をヤシの板張りにした家。煙突から細い煙。" },
+  ],
+  futondeck: [
+    { name: "星見デッキ", desc: "星空のいちばん近くに張り出した寝台デッキ。手すりに星座盤。" },
+    { name: "日よけつき寝台デッキ", desc: "半分だけヤシ葉の日よけをかけたデッキ。昼の暑さをしのげる。" },
+  ],
+  mineshaft: [
+    { name: "ランタン発掘坑", desc: "太い梁で入口の広間を補強し、奥までランタンを点々と吊るした発掘坑。" },
+    { name: "トロッコ発掘坑", desc: "木のレールと小さなトロッコを据えた、探検気分の発掘坑。" },
+  ],
+  stargazer: [
+    { name: "石積みの星の塔", desc: "遺跡の石を積み上げた星の塔。てっぺんに大きなレンズの望遠台。" },
+    { name: "白壁の星の塔", desc: "白く塗った壁の星の塔。らせん階段と星図を刻んだ手すり。" },
+  ],
+};
+
 // English scene description per project, mirroring the built-in stage
 // paintings; used to compose painting prompts and the vision checklist.
 const PROJECT_SCENE_DESC: Record<string, string> = {
@@ -4263,6 +7203,64 @@ const KAITAKU_BASE_LANDMARKS = [
   { key: "cave", desc: "a dark cave entrance in a rocky hillside" },
 ];
 
+// 海辺の入江: English scene description per seaside project (same
+// slot keys as the forest's), and the cove's own base landmarks.
+// Every description pins its facility to a side / area of the
+// picture, at the same granularity as the original garden's
+// PROJECT_SCENE_DESC — that pinning is what kept the garden's
+// geography stable across all ten stages. The seaside canon (from
+// the land's adopted bare painting): the cove's water on the RIGHT
+// side, the beach across the center, the sea cave in the right
+// cliff at the water's edge, the pine grove to the left and back.
+const SEASIDE_SCENE_DESC: Record<string, string> = {
+  camp: "a small beach campsite with a khaki canvas tent and a driftwood campfire ringed with stones on the sand at the left-center of the beach",
+  kbench: "a rough workbench made of weathered driftwood planks with tools on it at the lower center-right",
+  storehouse: "a small wooden salt storehouse with a drying rack hung with fish and seaweed beside it at the center-left",
+  logbridge: "a wooden pier stretching from the beach out over the cove water on the right side",
+  field: "a small tilled vegetable field enclosed by a driftwood fence at the left-center behind the beach, with a seaweed drying rack beside it",
+  smithy: "a small smithy hut built of shells and driftwood with a chimney and an anvil at the center-left background",
+  cabin: "a small cozy cabin with a round window in the left background, facing the sea",
+  futondeck: "a low wooden deck with folded futons on the beach at the lower-left",
+  mineshaft: "wooden support beams framing the entrance of a sea cave in the cliff on the right side at the water's edge, with a lantern",
+  stargazer: "a small white lighthouse with a red top standing on the cove's rocky point on the right side",
+};
+const SEASIDE_BASE_LANDMARKS = [
+  { key: "sea", desc: "a calm sea cove on the right side of the picture, with a sandy beach curving along its near shore across the center" },
+  { key: "seacave", desc: "a dark sea-cave entrance in a cliff on the right side at the water's edge" },
+];
+
+// 砂漠とオアシスの土地: English scene description per desert
+// project (same slot keys as the other themes'), and the oasis's
+// own base landmarks. Every description pins its facility to a
+// side / area of the picture, at the same granularity as the other
+// themes — the desert canon (from the design memo): the spring
+// （泉） on the RIGHT side, the ruins' rocky mesa in the UPPER
+// LEFT, the palm grove from the lower left toward the center, the
+// camp plaza at the center, and the dunes across the whole back.
+const DESERT_SCENE_DESC: Record<string, string> = {
+  camp: "a small oasis campsite with a khaki canvas tent and a stone-ringed campfire on the sand at the center, in the shade of date palms",
+  kbench: "a rough workbench in the shade of a large date palm at the lower center-right, with tools on it",
+  storehouse: "a small stone storehouse with a drying rack hung with dates and herbs beside it at the center-left",
+  logbridge: "a stone-lined well with a wooden water channel running from the spring on the right side toward the field land on the far side",
+  field: "a small irrigated vegetable field watered by the channel at the left-center, enclosed by a low stone wall, with a date drying yard beside it",
+  smithy: "a small smithy hut built of ancient ruins stones with a chimney and an anvil at the center-left background",
+  cabin: "a small cozy cabin in the left background, its window facing the sand dunes",
+  futondeck: "a low wooden stargazing deck with folded futons at the lower-left, open to the night sky",
+  mineshaft: "wooden support beams framing the entrance of an excavation pit into the ancient ruins at the foot of the rocky mesa in the upper left, with a lantern",
+  stargazer: "a tall stone star tower standing at the foot of the rocky mesa on the left side, with a small observatory platform and a large lens at its top",
+};
+const DESERT_BASE_LANDMARKS = [
+  { key: "spring", desc: "a clear oasis spring on the right side of the picture, with a sandy shore curving along its near edge" },
+  { key: "ruins", desc: "ancient stone ruins at the foot of a rocky mesa in the upper left, with a dark excavation entrance" },
+];
+
+function sceneDescOf(theme: LandTheme, key: string): string | undefined {
+  return (theme === "seaside" ? SEASIDE_SCENE_DESC : theme === "desert" ? DESERT_SCENE_DESC : KAITAKU_SCENE_DESC)[key];
+}
+function baseLandmarksOf(theme: LandTheme): { key: string; desc: string }[] {
+  return theme === "seaside" ? SEASIDE_BASE_LANDMARKS : theme === "desert" ? DESERT_BASE_LANDMARKS : KAITAKU_BASE_LANDMARKS;
+}
+
 // 開拓編: the camp's shelter is STAGED by cloth. Until the first
 // cloth is woven on a land there is no cloth to pitch a tent with,
 // so the camp's shelter is a makeshift lean-to of lashed branches
@@ -4275,10 +7273,117 @@ function tentTierOf(kt: KaitakuState): 0 | 1 {
   if (kt.cycle === 0) return 1;
   return kt.cloth >= 1 ? 1 : 0;
 }
-function campSceneDesc(tier: 0 | 1): string {
-  return tier === 1
-    ? (KAITAKU_SCENE_DESC.camp as string)
-    : "a small campsite with a makeshift lean-to shelter of lashed branches and broad green leaves (clearly handmade, no cloth or canvas anywhere) beside a stone-ringed campfire";
+function campSceneDesc(tier: 0 | 1, theme: LandTheme = "forest"): string {
+  if (tier === 1) {
+    return (sceneDescOf(theme, "camp") ?? KAITAKU_SCENE_DESC.camp) as string;
+  }
+  return theme === "seaside"
+    ? "a small beach campsite with a makeshift lean-to shelter of lashed driftwood and broad green leaves (clearly handmade, no cloth or canvas anywhere) beside a driftwood campfire ringed with stones on the sand at the left-center of the beach"
+    : theme === "desert"
+      ? "a small oasis campsite with a makeshift lean-to shelter of lashed palm trunks and broad palm fronds (clearly handmade, no cloth or canvas anywhere) beside a stone-ringed campfire on the sand at the center, in the shade of date palms"
+      : "a small campsite with a makeshift lean-to shelter of lashed branches and broad green leaves (clearly handmade, no cloth or canvas anywhere) beside a stone-ringed campfire";
+}
+
+// ------------------------------------------------------------ おうちの段階開発
+// From the third land on (cycle >= 3 — the desert land is the first),
+// the house develops in stages like the rest of the frontier work
+// (せんせい's decision, 2026-12-09): the cabin slot's construction is
+// split into three sequential stages, each with its own progress
+// (riding on build_progress while the cabin is the current project),
+// its own share of the cabin's material need, its own diary
+// celebration and journal page, and its own form in the land's
+// painting (bare frame → walls and roof → the finished house),
+// repainted through the same verified gate as the tent tier. The
+// house's functions (indoor view, beds, a roof overhead) still unlock
+// only when the third stage completes the cabin project — the stages
+// are the DEVELOPMENT growing, not partial unlocks. The seaside
+// house (cycle 2) and every earlier land keep the one-shot build:
+// houseStageOf answers 0 there and every staged path stays inert.
+interface HouseStageDef {
+  key: string;
+  name: string;
+  emoji: string;
+  desc: string;
+}
+const HOUSE_STAGE_TOTAL = 3;
+const HOUSE_STAGES: readonly HouseStageDef[] = [
+  { key: "frame", name: "土台と骨組み", emoji: "🏗️", desc: "おうちの土台を固めて、柱と梁を組み上げたところ。家の輪郭が見えてきた" },
+  { key: "walls", name: "壁と屋根", emoji: "🧱", desc: "壁と屋根がついて、おうちらしい姿になった。雨風はしのげるけど、内側はまだこれから" },
+  { key: "finish", name: "内装と仕上げ", emoji: "🏠", desc: "内装と仕上げが済めば、おうちの完成" },
+];
+function houseStagedLand(kt: KaitakuState): boolean {
+  return kt.cycle >= 3;
+}
+function cabinIndexOf(theme: LandTheme): number {
+  return projectsOfTheme(theme).findIndex((p) => p.key === "cabin");
+}
+// How many house stages stand finished on this land, given where
+// construction currently is. Derived (not just the stored counter),
+// so a world whose build stage moved past — or back to — the cabin
+// slot by any route still answers consistently.
+function houseStageOf(kt: KaitakuState, buildStage: number): number {
+  if (!houseStagedLand(kt)) return 0;
+  const idx = cabinIndexOf(kt.theme);
+  if (idx < 0 || buildStage < idx) return 0;
+  if (buildStage > idx) return HOUSE_STAGE_TOTAL;
+  return Math.max(0, Math.min(HOUSE_STAGE_TOTAL, kt.houseStage));
+}
+function houseStageDef(stage: number): HouseStageDef {
+  return HOUSE_STAGES[Math.max(0, Math.min(HOUSE_STAGE_TOTAL - 1, stage))] as HouseStageDef;
+}
+// One stage's share of the cabin project's material need: the need
+// split into thirds (earlier stages take the remainder), so the
+// three stages together consume exactly the one-shot amount.
+function houseStageNeed(kt: KaitakuState, stage: number): Partial<Record<MaterialKey, number>> {
+  const cabin = projectsOfTheme(kt.theme).find((p) => p.key === "cabin") as KaitakuProjectDef | undefined;
+  const out: Partial<Record<MaterialKey, number>> = {};
+  if (!cabin) return out;
+  for (const m of MATERIAL_KEYS) {
+    const total = cabin.need[m] ?? 0;
+    if (total <= 0) continue;
+    const base = Math.floor(total / HOUSE_STAGE_TOTAL);
+    const rem = total - base * HOUSE_STAGE_TOTAL;
+    out[m] = base + (stage < rem ? 1 : 0);
+  }
+  return out;
+}
+// consumeForProgress for the current house stage: how far (in %) the
+// stock lets this stage advance, capped at `want`; consumes exactly
+// the materials that advance uses.
+function consumeForHouseProgress(kt: KaitakuState, want: number): number {
+  const need = houseStageNeed(kt, Math.max(0, Math.min(HOUSE_STAGE_TOTAL - 1, kt.houseStage)));
+  let allowed = want;
+  for (const m of MATERIAL_KEYS) {
+    const n = need[m] ?? 0;
+    if (n <= 0) continue;
+    allowed = Math.min(allowed, Math.floor((kt.materials[m] / n) * 100));
+  }
+  allowed = Math.max(0, allowed);
+  if (allowed <= 0) return 0;
+  for (const m of MATERIAL_KEYS) {
+    const n = need[m] ?? 0;
+    if (n <= 0) continue;
+    kt.materials[m] = Math.max(0, kt.materials[m] - Math.ceil((n * allowed) / 100));
+  }
+  return allowed;
+}
+// How the house's current form reads in a stage painting (and in its
+// verification): stage 1 = the bare frame, 2 = walls and roof up,
+// 3 = the finished house (the cabin project's own scene).
+function houseSceneDesc(stage: number, theme: LandTheme): string {
+  if (stage <= 1) {
+    return theme === "desert"
+      ? "the stone foundation and bare palm-trunk frame of a small house under construction — sun-dried brick footings, upright posts and roof beams, no walls yet"
+      : theme === "seaside"
+        ? "the foundation and bare driftwood frame of a small house under construction — stone footings, upright posts and roof beams, no walls yet"
+        : "the foundation and bare wooden frame of a small house under construction — stone footings, upright posts and roof beams, no walls yet";
+  }
+  if (stage === 2) {
+    return theme === "desert"
+      ? "a small house with sun-dried brick walls and a finished roof, brand new and plain outside, its interior still unfinished"
+      : "a small house with finished walls and a roof, brand new and plain outside, its interior still unfinished";
+  }
+  return sceneDescOf(theme, "cabin") ?? "a small cozy house";
 }
 
 function landOfGid(gid: number): { cycle: number; stage: number } {
@@ -4289,13 +7394,35 @@ function landOfGid(gid: number): { cycle: number; stage: number } {
 // tree plus one landmark per completed project — or, on a frontier
 // land, the river and the cave plus each completed frontier project.
 // Takes the global stage id.
-function stageLandmarks(gid: number, tentTier: 0 | 1 = 1): { key: string; desc: string }[] {
+function stageLandmarks(gid: number, tentTier: 0 | 1 = 1, lifeDone: string[] = [], theme: LandTheme = ACTIVE_THEME, houseStage = 0): { key: string; desc: string }[] {
   const { cycle, stage } = landOfGid(gid);
   if (cycle > 0) {
-    const out = [...KAITAKU_BASE_LANDMARKS];
-    for (let i = 0; i < stage && i < KAITAKU_PROJECTS.length; i++) {
-      const p = KAITAKU_PROJECTS[i] as KaitakuProjectDef;
-      out.push({ key: p.key, desc: p.key === "camp" ? campSceneDesc(tentTier) : (KAITAKU_SCENE_DESC[p.key] ?? p.name) });
+    const projects = projectsOfTheme(theme);
+    const out = [...baseLandmarksOf(theme)];
+    for (let i = 0; i < stage && i < projects.length; i++) {
+      const p = projects[i] as KaitakuProjectDef;
+      out.push({ key: p.key, desc: p.key === "camp" ? campSceneDesc(tentTier, theme) : (sceneDescOf(theme, p.key) ?? p.name) });
+    }
+    // おうちの段階開発: on a staged land (cycle 3+), the painting of
+    // the stage the builders are standing on — the cabin slot still
+    // under construction — must also show the house's current form:
+    // the bare frame, the walled house, or (once the last stage's
+    // work is done, while the completion painting is still being
+    // prepared) the finished house itself.
+    if (cycle >= 3 && stage === cabinIndexOf(theme) && houseStage >= 1 && houseStage <= HOUSE_STAGE_TOTAL) {
+      out.push({
+        key: houseStage === 1 ? "cabinframe" : houseStage === 2 ? "cabinwalls" : "cabin",
+        desc: houseSceneDesc(houseStage, theme),
+      });
+    }
+    // 暮らしの工事 facilities standing on this land are landmarks
+    // too: a regeneration of the completed land's painting must keep
+    // every one of them, or the candidate fails verification.
+    if (stage >= KAITAKU_PROJECTS.length) {
+      for (const key of lifeDone) {
+        const def = lifeDef(key);
+        if (def) out.push({ key: `life_${key}`, desc: def.scene });
+      }
     }
     return out;
   }
@@ -4313,26 +7440,105 @@ function stageLandmarks(gid: number, tentTier: 0 | 1 = 1): { key: string; desc: 
 // on screen instead of the built-in paintings' layout. Best-effort —
 // any failure returns null and the stage simply keeps the built-in
 // layout.
+// The layout schemas are deliberately forgiving: every field has a
+// default and every element a catch, so a PARTIAL answer (the model
+// omitting the tent box, one malformed spot among good ones) still
+// validates and sanitizeAnchors salvages what is there, instead of
+// one bad field failing the whole measurement. NaN catch values are
+// dropped downstream by sanitizeAnchors' finite-number checks.
+const layoutPt = z.object({ x: z.number(), y: z.number() });
+const layoutSpot = z.object({ key: z.string(), x: z.number(), y: z.number() });
+const layoutPond = z.object({ cx: z.number(), cy: z.number(), rx: z.number(), ry: z.number() });
 const paintingLayoutSchema = z.object({
-  spots: z.array(z.object({ key: z.string(), x: z.number(), y: z.number() })),
-  farmPlots: z.array(z.object({ x: z.number(), y: z.number() })),
-  planted: z.object({ x: z.number(), y: z.number() }).nullable(),
-  pond: z.object({ cx: z.number(), cy: z.number(), rx: z.number(), ry: z.number() }).nullable(),
-  tentSpots: z.array(z.object({ x: z.number(), y: z.number() })),
-  hideSpots: z.array(z.object({ x: z.number(), y: z.number(), cover: z.string() })),
-  tentTap: z.object({ left: z.number(), top: z.number(), width: z.number(), height: z.number() }).nullable(),
-  buildSite: z.object({ x: z.number(), y: z.number() }).nullable(),
+  spots: z.array(layoutSpot.catch({ key: "", x: Number.NaN, y: Number.NaN })).default([]),
+  farmPlots: z.array(layoutPt.catch({ x: Number.NaN, y: Number.NaN })).default([]),
+  planted: layoutPt.nullable().catch(null).default(null),
+  pond: layoutPond.nullable().catch(null).default(null),
+  tentSpots: z.array(layoutPt.catch({ x: Number.NaN, y: Number.NaN })).default([]),
+  hideSpots: z
+    .array(z.object({ x: z.number(), y: z.number(), cover: z.string() }).catch({ x: Number.NaN, y: Number.NaN, cover: "" }))
+    .default([]),
+  tentTap: z
+    .object({ left: z.number(), top: z.number(), width: z.number(), height: z.number() })
+    .nullable()
+    .catch(null)
+    .default(null),
+  buildSite: layoutPt.nullable().catch(null).default(null),
 });
+
+// The fallback pass's schema: only the two things the garden can
+// least do without — where the named places are, and the water a
+// walker must avoid. Asked when the full pass errored, so one heavy
+// structured answer failing no longer costs the painting ALL of its
+// anchors.
+const paintingLayoutLiteSchema = z.object({
+  spots: z.array(layoutSpot.catch({ key: "", x: Number.NaN, y: Number.NaN })).default([]),
+  pond: layoutPond.nullable().catch(null).default(null),
+});
+
+// The outcome of one layout measurement: the anchors when the pass
+// produced something usable, otherwise why it failed — "inference"
+// when the vision call itself errored, "unusable" when it answered
+// but nothing in the answer survived validation. Callers record the
+// reason (bg.anchorFailures) so the fallback to the built-in layout
+// is never silent. `failDetail` refines an "inference" failure with
+// the exception's safe classification (inferenceErrorDetail).
+type MeasureOutcome = {
+  anchors: BgAnchors | null;
+  failReason: "inference" | "unusable" | null;
+  failDetail: string | null;
+};
+
+// Measurement-only inference timeout (seconds), passed as
+// `timeout_secs` on the two ctx.inference.complete calls in
+// measurePaintingLayout / measurePaintingLayoutLite and nowhere
+// else. Step 4 of the approved measurement-repair plan: once the
+// recorded failDetail proved the stage-200 measurement was dying on
+// the budget wrapper's per-call deadline ("timeout"), the deadline
+// for THESE calls alone is extended — verification and every other
+// inference call keep their existing budgets. The wrapper
+// (withInferenceBudget) honors a call's own timeout_secs by raising
+// its per-call allowance to at least that, so this takes effect
+// under the handler budget (60s) that both measurement call sites
+// run with. 180s is 3× that budget: the full layout answer is the
+// heaviest structured response in the garden, and a call still
+// unanswered after three minutes is broken, not slow.
+const MEASURE_INFERENCE_TIMEOUT_SECS = 180;
 
 async function measurePaintingLayout(
   ctx: Ctx,
   image: { dataBase64: string; mimeType: "image/jpeg" | "image/png" },
   frontier = false,
-): Promise<BgAnchors | null> {
+  theme: LandTheme = "forest",
+): Promise<MeasureOutcome> {
   try {
     const out = await ctx.inference.complete(
       frontier
-        ? [
+        ? theme === "desert"
+          ? [
+              `Measure where things are in this watercolor illustration of a small desert oasis settlement with a spring, palm grove and ancient ruins. Every coordinate is a percentage of the picture: x = 0 at the left edge, 100 at the right edge; y = 0 at the top edge, 100 at the bottom edge.`,
+              `- spots: for each place that is actually drawn, the ground point where a small person would stand (their feet on the ground). Keys: "pondside" (on the sand at the oasis spring's edge), "farshore" (on the far side of the water channel, on land beyond the spring), "cave" (on the ground just in front of the ruins' excavation entrance at the foot of the rocky mesa), "forest" (at the edge of the palm grove where dates could be gathered), "plaza" (the open center of the camp clearing), "meadow" (open sand and grass at the oasis edge), "bonfire" (beside the campfire), "bench" (in front of the palm-shade workbench), "kitchen" (in front of the stone storehouse / date drying rack), "bridge" (beside the well and water channel), "farm" (in front of the irrigated field), "smithy" (in front of the smithy), "house" (in front of the cabin), "deck" (on the stargazing deck), "treehouse" (at the foot of the star tower), "tree" (at the base of the nearest big date palm). Include only places that exist in the picture.`,
+              `- farmPlots: the center of each tilled bed inside the irrigated field (up to 3). Empty when there is no field.`,
+              `- planted: one spare corner of the field. Null when there is no field.`,
+              `- pond: the oasis spring's water in the open part of the picture, approximated as ONE ellipse covering the stretch of water a person walking around the oasis would have to avoid (center cx/cy and radii rx/ry, in percent).`,
+              `- tentSpots: five ground points in a staggered row on open ground beside the tent (or beside the palm-frond lean-to shelter, if that is what the camp has instead of a cloth tent), spaced so five small sleepers could lie side by side. Empty when there is no tent or lean-to.`,
+              `- hideSpots: up to four hiding places — behind a palm tree (cover "🌳"), behind a rock ("🪨"), inside tall grass ("🌿"), behind the cabin ("🏠").`,
+              `- tentTap: the tent's bounding box as left/top/width/height in percent (the lean-to shelter's bounding box when the camp has a lean-to instead of a cloth tent). Null when there is neither.`,
+              `- buildSite: one ground point on open ground, clear of everything, where a small construction sign could stand.`,
+            ].join("\n")
+          : theme === "seaside"
+            ? [
+              `Measure where things are in this watercolor illustration of a small seaside cove settlement with a sandy beach and a sea cave. Every coordinate is a percentage of the picture: x = 0 at the left edge, 100 at the right edge; y = 0 at the top edge, 100 at the bottom edge.`,
+              `- spots: for each place that is actually drawn, the ground point where a small person would stand (their feet on the ground). Keys: "pondside" (on the beach at the water's edge, on sand), "farshore" (on the far side of the cove, on land), "cave" (on the ground just in front of the sea-cave entrance), "forest" (at the edge of the pine grove where wood could be cut), "plaza" (the open center of the shore clearing), "meadow" (open grass behind the beach), "bonfire" (beside the campfire), "bench" (in front of the driftwood workbench), "kitchen" (in front of the salt storehouse / drying rack), "bridge" (on the wooden pier), "farm" (in front of the fenced field), "smithy" (in front of the smithy), "house" (in front of the cabin), "deck" (on the futon deck), "treehouse" (at the foot of the lighthouse), "tree" (at the base of the nearest big tree). Include only places that exist in the picture.`,
+              `- farmPlots: the center of each tilled bed inside the fenced field (up to 3). Empty when there is no field.`,
+              `- planted: one spare corner of the field. Null when there is no field.`,
+              `- pond: the cove's sea water in the open part of the picture, approximated as ONE ellipse covering the stretch of water a person walking around the shore would have to avoid (center cx/cy and radii rx/ry, in percent).`,
+              `- tentSpots: five ground points in a staggered row on open ground beside the tent (or beside the driftwood-and-leaf lean-to shelter, if that is what the camp has instead of a cloth tent), spaced so five small sleepers could lie side by side. Empty when there is no tent or lean-to.`,
+              `- hideSpots: up to four hiding places — behind a tree (cover "🌳"), behind a rock ("🪨"), inside tall grass ("🌿"), behind the cabin ("🏠").`,
+              `- tentTap: the tent's bounding box as left/top/width/height in percent (the lean-to shelter's bounding box when the camp has a lean-to instead of a cloth tent). Null when there is neither.`,
+              `- buildSite: one ground point on open ground, clear of everything, where a small construction sign could stand.`,
+            ].join("\n")
+          : [
             `Measure where things are in this watercolor illustration of a small frontier clearing with a river and a cave. Every coordinate is a percentage of the picture: x = 0 at the left edge, 100 at the right edge; y = 0 at the top edge, 100 at the bottom edge.`,
             `- spots: for each place that is actually drawn, the ground point where a small person would stand (their feet on the ground). Keys: "pondside" (on the near river bank, on land), "farshore" (on the far river bank, on land), "cave" (on the ground just in front of the cave entrance), "forest" (at the edge of the trees where wood could be cut), "plaza" (the open center of the clearing), "meadow" (open grass), "bonfire" (beside the campfire), "bench" (in front of the workbench), "kitchen" (in front of the storehouse / drying rack), "bridge" (on the log bridge), "farm" (in front of the fenced field), "smithy" (in front of the smithy), "house" (in front of the cabin), "deck" (on the futon deck), "treehouse" (at the foot of the treehouse ladder), "tree" (at the base of the nearest big tree). Include only places that exist in the picture.`,
             `- farmPlots: the center of each tilled bed inside the fenced field (up to 3). Empty when there is no field.`,
@@ -4356,6 +7562,7 @@ async function measurePaintingLayout(
       ].join("\n"),
       {
         schema: paintingLayoutSchema,
+        timeout_secs: MEASURE_INFERENCE_TIMEOUT_SECS,
         images: [{ dataBase64: image.dataBase64, mimeType: image.mimeType, caption: "adopted garden painting" }],
       },
     );
@@ -4366,7 +7573,7 @@ async function measurePaintingLayout(
     const farmPlots = [...out.farmPlots]
       .sort((a, b) => a.y + a.x - (b.y + b.x))
       .map((p, i) => ({ id: i + 1, x: p.x, y: p.y }));
-    return sanitizeAnchors({
+    const anchors = sanitizeAnchors({
       spots,
       farmPlots,
       planted: out.planted,
@@ -4376,9 +7583,68 @@ async function measurePaintingLayout(
       tentTap: out.tentTap,
       buildSite: out.buildSite,
     });
-  } catch {
-    return null;
+    return { anchors, failReason: anchors ? null : "unusable", failDetail: null };
+  } catch (e) {
+    noteSilentFailure("measurePaintingLayout", e);
+    const detail = inferenceErrorDetail(e);
+    // One retry with the lite ask (spots + pond only): the full
+    // structured answer is the heaviest vision call in the garden,
+    // and when it fails the painting should still get the anchors
+    // that matter most instead of none. The retry's own failure
+    // keeps the PRIMARY error's classification — that is the one
+    // worth diagnosing.
+    try {
+      const lite = await measurePaintingLayoutLite(ctx, image, frontier, theme);
+      if (lite) return { anchors: lite, failReason: null, failDetail: null };
+      return { anchors: null, failReason: "unusable", failDetail: detail };
+    } catch (e2) {
+      noteSilentFailure("measurePaintingLayout (lite retry)", e2);
+      return { anchors: null, failReason: "inference", failDetail: detail };
+    }
   }
+}
+
+// The lite fallback pass: spots + pond only, with a short prompt and
+// the small schema above. Throws on an inference error (the caller
+// classifies it); returns null when the call answered but nothing
+// usable came back.
+async function measurePaintingLayoutLite(
+  ctx: Ctx,
+  image: { dataBase64: string; mimeType: "image/jpeg" | "image/png" },
+  frontier: boolean,
+  theme: LandTheme,
+): Promise<BgAnchors | null> {
+  const keys = frontier
+    ? theme === "seaside"
+      ? `"pondside" (the beach at the water's edge), "farshore" (the far side of the cove), "cave" (in front of the sea-cave entrance), "forest" (the pine grove edge), "plaza" (the shore clearing's center), "meadow" (grass behind the beach), "bonfire" (the campfire), "bench" (the driftwood workbench), "kitchen" (the salt storehouse), "bridge" (the wooden pier), "farm" (the fenced field), "smithy" (the smithy), "house" (the cabin), "deck" (the futon deck), "treehouse" (the foot of the lighthouse), "tree" (the nearest big tree)`
+      : theme === "desert"
+        ? `"pondside" (the sand at the oasis spring's edge), "farshore" (the far side of the water channel), "cave" (in front of the ruins' excavation entrance), "forest" (the palm grove edge), "plaza" (the camp clearing's center), "meadow" (open sand at the oasis edge), "bonfire" (the campfire), "bench" (the palm-shade workbench), "kitchen" (the stone storehouse), "bridge" (the well and water channel), "farm" (the irrigated field), "smithy" (the smithy), "house" (the cabin), "deck" (the stargazing deck), "treehouse" (the foot of the star tower), "tree" (the nearest big date palm)`
+        : `"pondside" (the near river bank), "farshore" (the far river bank), "cave" (in front of the cave entrance), "forest" (the tree edge), "plaza" (the clearing's center), "meadow" (open grass), "bonfire" (the campfire), "bench" (the workbench), "kitchen" (the storehouse), "bridge" (the log bridge), "farm" (the fenced field), "smithy" (the smithy), "house" (the cabin), "deck" (the futon deck), "treehouse" (the foot of the treehouse ladder), "tree" (the nearest big tree)`
+    : `"kitchen" (the outdoor kitchen shelter), "pondside" (the pond's west shore), "plaza" (the round plaza's center), "bench" (the wooden workbench), "bonfire" (the campfire), "tree" (the big tree's base), "farm" (in front of the farm plots), "house" (the cottage), "deck" (the low wooden deck), "bridge" (the pond bridge), "treehouse" (the foot of the treehouse ladder)`;
+  const water = frontier
+    ? theme === "seaside"
+      ? "the cove's sea water in the open part of the picture"
+      : theme === "desert"
+        ? "the oasis spring's water in the open part of the picture"
+        : "the river's water in the open middle of the clearing"
+    : "the pond's water surface";
+  const out = await ctx.inference.complete(
+    [
+      `Measure just two things in this watercolor illustration. Every coordinate is a percentage of the picture: x = 0 at the left edge, 100 at the right edge; y = 0 at the top edge, 100 at the bottom edge.`,
+      `- spots: for each place that is actually drawn, the ground point where a small person would stand (their feet on the ground). Keys: ${keys}. Include only places that exist in the picture.`,
+      `- pond: ${water}, approximated as ONE ellipse (center cx/cy and radii rx/ry, in percent). Null when there is no such water.`,
+    ].join("\n"),
+    {
+      schema: paintingLayoutLiteSchema,
+      timeout_secs: MEASURE_INFERENCE_TIMEOUT_SECS,
+      images: [{ dataBase64: image.dataBase64, mimeType: image.mimeType, caption: "adopted garden painting" }],
+    },
+  );
+  const spots: Record<string, { x: number; y: number }> = {};
+  for (const s of out.spots) {
+    if (ANCHOR_SPOT_KEYS.includes(s.key)) spots[s.key] = { x: s.x, y: s.y };
+  }
+  return sanitizeAnchors({ spots, pond: out.pond });
 }
 
 // Vision layout pass for an interior painting that just passed
@@ -4446,7 +7712,8 @@ async function measureInteriorLayout(
     // left-to-right (rising x) — the client's bed dealing expects it.
     pts.sort((a, b) => (which === "tent" ? a.x - b.x : a.y - b.y));
     return { sleepSpots: pts };
-  } catch {
+  } catch (e) {
+    noteSilentFailure("measureInteriorLayout", e);
     return null;
   }
 }
@@ -4471,7 +7738,7 @@ async function ensureDesignProposals(
   awakeLocOf?: (id: string) => SleepSpot,
 ): Promise<void> {
   if (stage >= activeProjects().length) return;
-  const [st] = await db.select().from(schema.worldState).limit(1);
+  const st = await loadWorld(db);
   if (!st || (st.buildInitialized ?? 0) === 0) return;
   const cur = parseDesignState(st.buildDesign);
   // The meeting is keyed by the global stage id, so the frontier's
@@ -4503,7 +7770,7 @@ async function ensureDesignProposals(
   try {
     const out = await ctx.inference.complete(
       [
-        `小さな箱庭の住民たちが、${ACTIVE_CYCLE > 0 ? "川と洞窟のある開拓地で、" : ""}次の建築「${project.name}」（${project.desc}）の設計会議を開いている。`,
+        `小さな箱庭の住民たちが、${ACTIVE_CYCLE > 0 ? (ACTIVE_THEME === "seaside" ? "海辺の入江の開拓地で、" : ACTIVE_THEME === "desert" ? "砂漠のオアシスの開拓地で、" : "川と洞窟のある開拓地で、") : ""}次の建築「${project.name}」（${project.desc}）の設計会議を開いている。`,
         `提案者と性格:\n${personaBlock(proposers)}`,
         `各提案者が1案ずつ、自分の性格や好きなものが滲むデザイン案を出してください。`,
         `name: 短い設計名（12文字以内。例「蓮の池」「飛び込み池」）。`,
@@ -4524,15 +7791,12 @@ async function ensureDesignProposals(
     proposals = [];
   }
   if (proposals.length < 2) {
-    const feats = PROJECT_DESIGN_FEATURES[project.key] ?? [];
+    const feats = (ACTIVE_CYCLE > 0 && ACTIVE_THEME === "seaside" ? SEASIDE_DESIGN_FEATURES : ACTIVE_CYCLE > 0 && ACTIVE_THEME === "desert" ? DESERT_DESIGN_FEATURES : PROJECT_DESIGN_FEATURES)[project.key] ?? [];
     proposals = feats.map((f, i) => ({ name: f.name, desc: f.desc, proposer: proposers[i] ?? proposers[0] as string }));
   }
   if (proposals.length < 2) return;
   const state: BuildDesignState = { forStage: gidOf(stage), proposals, adopted: null };
-  await db
-    .update(schema.worldState)
-    .set({ buildDesign: JSON.stringify(state) })
-    .where(eq(schema.worldState.id, 1));
+  await patchWorld(db, { buildDesign: JSON.stringify(state) });
   const cast = proposers
     .map((id) => residents.find((r) => r.id === id))
     .filter((r): r is ResidentRow => !!r);
@@ -4585,9 +7849,9 @@ async function voteForDesign(db: Db, proposals: DesignProposal[]): Promise<numbe
 // clear the meeting, and queue the stage's painting regeneration.
 // Returns the adopted design, or null when no meeting was held.
 async function settleDesignOnCompletion(db: Db, projectIndex: number): Promise<AdoptedDesign | null> {
-  const [st] = await db.select().from(schema.worldState).limit(1);
+  const st = await loadWorld(db);
   if (!st) return null;
-  ACTIVE_CYCLE = parseKaitaku(st.kaitakuState).cycle;
+  setActiveLand(parseKaitaku(st.kaitakuState));
   const cur = parseDesignState(st.buildDesign);
   if (!cur || cur.forStage !== gidOf(projectIndex) || cur.proposals.length < 2) return null;
   let idx = cur.adopted;
@@ -4604,10 +7868,10 @@ async function settleDesignOnCompletion(db: Db, projectIndex: number): Promise<A
   bg.pending = gidOf(projectIndex + 1);
   bg.candidate = null;
   bg.retryMissing = [];
-  await db
-    .update(schema.worldState)
-    .set({ buildDesign: null, buildDesigns: JSON.stringify(designs), buildBg: JSON.stringify(bg) })
-    .where(eq(schema.worldState.id, 1));
+  // The completion painting takes over the pending slot: a redraw
+  // queued for the stage that just finished is superseded.
+  if (bg.redraw && bg.redraw.gid !== bg.pending) bg.redraw = null;
+  await patchWorld(db, { buildDesign: null, buildDesigns: JSON.stringify(designs), buildBg: JSON.stringify(bg) });
   return winner;
 }
 
@@ -4618,49 +7882,103 @@ function stagePaintingPrompt(
   stage: number,
   designs: Record<string, AdoptedDesign>,
   missing: string[],
-  frontier?: { variant: number; cleared: number; tentTier?: 0 | 1 },
+  frontier?: { variant: number; cleared: number; tentTier?: 0 | 1; lifeScenes?: string[]; theme?: LandTheme; note?: string; terrainText?: string; houseScene?: string },
 ): string {
   const land = landOfGid(stage);
+  // 描き直しの注文: the viewer's one-line request for THIS repaint
+  // (e.g.「水の面積を狭く」). It steers composition only — every
+  // landmark that already stands must still be drawn, or the
+  // candidate fails verification and the current painting stays.
+  const note = (frontier?.note ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
+  const notePart = note
+    ? `Special request for this repaint, written by the viewer in Japanese: "${note}". Honor this request in the composition (for example, if it asks for less water, draw the water noticeably smaller and give the freed space to beach, sand or grassland) while keeping every landmark and facility listed here clearly visible and recognizable.`
+    : "";
   if (land.cycle > 0) {
+    const theme = frontier?.theme ?? "forest";
+    const sea = theme === "seaside";
+    const desert = theme === "desert";
+    const projects = projectsOfTheme(theme);
     const tentTier = frontier?.tentTier ?? 1;
     // 開拓編: the frontier's own chain — a wild clearing with a river
-    // and a cave, varied per land, opening up as logging clears it and
-    // gaining each finished frontier project.
-    const v = LAND_VARIANTS[(frontier?.variant ?? land.cycle - 1) % LAND_VARIANTS.length] as { en: string };
+    // and a cave (or, on a seaside land, a cove and a sea cave),
+    // varied per land, opening up as logging clears it and gaining
+    // each finished frontier project.
+    const variants = variantsOfTheme(theme);
+    const v = variants[(frontier?.variant ?? land.cycle - 1) % variants.length] as { en: string };
     const cleared = frontier?.cleared ?? 0;
     const parts: string[] = [
-      "Watercolor storybook illustration of a small wild frontier clearing, wide landscape view.",
+      sea
+        ? "Watercolor storybook illustration of a small wild seaside cove, wide landscape view."
+        : desert
+          ? "Watercolor storybook illustration of a small wild desert oasis, wide landscape view."
+          : "Watercolor storybook illustration of a small wild frontier clearing, wide landscape view.",
       v.en,
       cleared >= 60
-        ? "Much of the near woods has been logged: a wide, open clearing of trampled grass with a few stumps."
+        ? sea
+          ? "Much of the near grove has been logged: a wide, open shore clearing of trampled grass and sand with a few stumps."
+          : desert
+            ? "Much of the near palm grove has been cleared: a wide, open oasis clearing of trampled sand and grass with a few palm stumps."
+            : "Much of the near woods has been logged: a wide, open clearing of trampled grass with a few stumps."
         : cleared >= 25
-          ? "Part of the woods has been logged: a modest clearing with some fresh stumps and stacked logs."
-          : "The land is still wild: tall grass, bushes and rocks, only a small trampled patch in the middle.",
+          ? sea
+            ? "Part of the grove has been logged: a modest shore clearing with some fresh stumps and stacked driftwood."
+            : desert
+              ? "Part of the palm grove has been cleared: a modest oasis clearing with some fresh stumps and stacked palm logs."
+              : "Part of the woods has been logged: a modest clearing with some fresh stumps and stacked logs."
+          : sea
+            ? "The land is still wild: tall beach grass, bushes and rocks, only a small trampled patch in the middle of the shore."
+            : desert
+              ? "The land is still wild: tall oasis grass, cacti and rocks, only a small trampled patch in the middle of the clearing."
+              : "The land is still wild: tall grass, bushes and rocks, only a small trampled patch in the middle.",
       "No people, no animals, no text.",
     ];
-    for (let i = 0; i < land.stage && i < KAITAKU_PROJECTS.length; i++) {
-      const p = KAITAKU_PROJECTS[i] as KaitakuProjectDef;
+    // 地形の連続性: the land's fixed geography (measured from its
+    // earliest adopted painting) is an invariant of every stage
+    // picture — facilities are added to THIS land, the land itself
+    // is never redrawn somewhere else.
+    if (frontier?.terrainText) parts.push(frontier.terrainText);
+    for (let i = 0; i < land.stage && i < projects.length; i++) {
+      const p = projects[i] as KaitakuProjectDef;
       const d = designs[String(gidOf(i, land.cycle))];
       if (p.key === "camp" && tentTier === 0) {
         // No cloth has been woven on this land yet: the shelter is
         // the branch-and-leaf lean-to. The adopted design describes
         // the cloth tent to come, so it is NOT woven in here.
-        parts.push(`Include ${campSceneDesc(0)}.`);
+        parts.push(`Include ${campSceneDesc(0, theme)}.`);
       } else {
         parts.push(
           d
-            ? `Include ${KAITAKU_SCENE_DESC[p.key] ?? p.name}, designed as "${d.name}": ${d.desc}`
-            : `Include ${KAITAKU_SCENE_DESC[p.key] ?? p.name}.`,
+            ? `Include ${sceneDescOf(theme, p.key) ?? p.name}, designed as "${d.name}": ${d.desc}`
+            : `Include ${sceneDescOf(theme, p.key) ?? p.name}.`,
         );
       }
     }
+    // おうちの段階開発: while the house is being built in stages,
+    // its current form stands at the house site (the frame, the
+    // walled house, or the just-finished house on the completion
+    // stage's own painting).
+    if (frontier?.houseScene) {
+      parts.push(`Include ${frontier.houseScene}.`);
+    }
+    // 暮らしの工事: facilities the residents added to this completed
+    // land join the picture as well (their scenes, one by one).
+    for (const scene of frontier?.lifeScenes ?? []) {
+      parts.push(`Include ${scene}.`);
+    }
     if (missing.length > 0) {
       const names = missing
-        .map((k) => (k === "camp" ? campSceneDesc(tentTier) : (KAITAKU_SCENE_DESC[k] ?? KAITAKU_BASE_LANDMARKS.find((l) => l.key === k)?.desc ?? k)))
+        .map((k) => (k === "camp" ? campSceneDesc(tentTier, theme) : k === "cabinframe" ? houseSceneDesc(1, theme) : k === "cabinwalls" ? houseSceneDesc(2, theme) : k.startsWith("life_") ? (lifeDef(k.slice(5))?.scene ?? k) : (sceneDescOf(theme, k) ?? baseLandmarksOf(theme).find((l) => l.key === k)?.desc ?? k)))
         .join("; ");
       parts.push(`Very important, do not omit: ${names}.`);
     }
-    parts.push("Soft painterly brushstrokes, calm and adventurous, the same picture-book frontier seen from the same viewpoint as before.");
+    if (notePart) parts.push(notePart);
+    parts.push(
+      sea
+        ? "Soft painterly brushstrokes, calm and adventurous, the same picture-book seaside cove seen from the same viewpoint as before."
+        : desert
+          ? "Soft painterly brushstrokes, calm and adventurous, the same picture-book desert oasis seen from the same viewpoint as before."
+          : "Soft painterly brushstrokes, calm and adventurous, the same picture-book frontier seen from the same viewpoint as before.",
+    );
     return parts.join(" ");
   }
   const parts: string[] = [
@@ -4682,9 +8000,55 @@ function stagePaintingPrompt(
       .join("; ");
     parts.push(`Very important, do not omit: ${names}.`);
   }
+  if (notePart) parts.push(notePart);
   parts.push("Soft painterly brushstrokes, calm and cozy, the same picture-book garden seen from the same viewpoint as before.");
   return parts.join(" ");
 }
+
+// ---------------------------------------------------------------- scene illustration requests （イラスト依頼）
+
+// The 「🎨 イラストを頼む」 button no longer paints in-app: the
+// in-app generator cannot be handed the canon reference sheets, so
+// its pictures drifted off-canon. Instead the button files an
+// illustration REQUEST in the diary (world_log kind "illustrate")
+// describing exactly the scene on screen — the view, who is in
+// frame and in what pose, the phase, the weather and the latest
+// event — and もづく draws the picture outside the app, with the
+// canon references in hand. What each snapshot pose reads as, in
+// the words the request record uses. Keys are the pixel-sprite
+// state names the client reports (pixelStateFor). A pose word is
+// only the sprite's shape, never the whole truth about a resident:
+// illustrateScene pairs it with an explicit status label read from
+// the tick's real state (see figureStatus there), because the
+// faint pose worded as a "tired" sleep once made the illustrator
+// draw a serene sleeping face for a child who had actually
+// fainted from exhaustion and been carried in.
+const SCENE_POSE_JA: Record<string, string> = {
+  sleep: "眠っている",
+  sleepGround: "地面の毛布の上で眠っている",
+  faint: "気絶して倒れている",
+  cry: "座り込んで泣いている",
+  idle: "立ってのんびりしている",
+  happy: "にっこり笑っている",
+  speak: "楽しそうにおしゃべりしている",
+  listen: "微笑んで話を聞いている",
+  cooking: "焚き火で料理している",
+  fishing: "水辺で釣り竿を出している",
+  build: "道具を持って作業している",
+  farm: "じょうろで畑の世話をしている",
+  frolic: "両手を上げてはしゃいでいる",
+  celebrate: "両手を上げて喜んでいる",
+  angry: "頬をふくらませて怒っている",
+  sorry: "頭を下げて謝っている",
+  read: "本に夢中になっている",
+  sleepy: "眠そうに目をこすっている",
+  sulk: "ちょっとすねている",
+  sneeze: "寒そうにくしゃみしそうになっている",
+  startled: "びっくりしている",
+  owl: "星空を見上げて起きている",
+  runL: "走っている",
+  runR: "走っている",
+};
 
 type PantryKind = "fish" | "crop" | "forage" | "preserved";
 async function pantryAdd(db: Db, itemName: string, kind: PantryKind, qty = 1) {
@@ -4735,10 +8099,16 @@ async function bumpBond(db: Db, r: ResidentRow, delta: number) {
 }
 
 // ------------------------------------------------- touch (ふれあい) lines
-// Fallback lines for direct-touch gestures (つつく/持ち上げ/撫で/くすぐり/
-// 抱っこ/ジャンプ/振り回し). The generated path (genDialogue with PERSONAS
-// + live stats) is primary; these fixed lines are per-character so even a
-// fallback stays in voice — めかぶ is always 「ぼく」.
+// Fixed lines for direct-touch gestures (つつく/持ち上げ/撫で/くすぐり/
+// 抱っこ/ジャンプ/振り回し), per character so they always stay in voice —
+// めかぶ is always 「ぼく」. A touch reaction is generated (genDialogue
+// with PERSONAS + live stats) most of the time, but with probability
+// TOUCH_FIXED_LINE_CHANCE the fixed pool speaks for itself: when the
+// pools only ever surfaced on generation failure, widening them was
+// invisible in play (せんせい's 「あんまり増えてない気がする」,
+// 2026-12-11). The fixed draw is also instant, so those touches
+// answer without waiting on inference.
+const TOUCH_FIXED_LINE_CHANCE = 0.4;
 export const TOUCH_KINDS = [
   "poke", "angry", "lift", "landGentle", "landHard", "pet", "dizzyPet",
   "tickle", "hug", "jump", "dizzy", "sleepyTouch", "found",
@@ -4746,7 +8116,7 @@ export const TOUCH_KINDS = [
 ] as const;
 export type TouchKind = (typeof TOUCH_KINDS)[number];
 
-const TOUCH_FALLBACKS: Record<ResidentId, Record<TouchKind, string>> = {
+const TOUCH_FALLBACKS: Record<ResidentId, Record<TouchKind, LinePool>> = {
   mekabu: {
     poke: "わっ！？なになに、ぼくのことつついた！？",
     angry: "もうー！つつきすぎだよ、ぼくだって怒るんだから！",
@@ -4839,7 +8209,7 @@ const TOUCH_FALLBACKS: Record<ResidentId, Record<TouchKind, string>> = {
 // startled awake straight into the dizziness. One line mixing the
 // sleep-talk and the shock. (Collapsed residents never get these:
 // unconscious is not sleep, and they stay unswingable.)
-const DIZZY_WAKE_FALLBACKS: Record<ResidentId, string> = {
+const DIZZY_WAKE_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "むにゃ…うわっ！？ぼく寝てたのに、目がぐるぐる…起きたけど回ってるー…。",
   mozuku: "むにゃむにゃ…うわーっ！？もづく起きた！寝たまま回されてたの！？目がぐるぐるだよー…。",
   rakasha: "んん…はっ！？ね、寝たまま振り回されて…目が回っています…びっくりしました…。",
@@ -4868,7 +8238,7 @@ const THROWN_OUT_TITLES: Partial<Record<TouchKind, (n: string) => string>> = {
 // world event (see postWorldPrompt). Used as the generation fallback
 // for the woken — by the time a line like this is spoken, the state
 // has actually changed, so a wide-awake reaction is the truth.
-const STARTLED_FALLBACKS: Record<ResidentId, string> = {
+const STARTLED_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "うわっ、びっくりした！ぼく、目ぱっちりだよ！",
   mozuku: "うわーー！もづく起きたーー！すっごい音だったねー！",
   rakasha: "…っ！びっくりしました…。みなさん、だいじょうぶですか…？",
@@ -4935,12 +8305,16 @@ const TOUCH_TITLES: Record<TouchKind, (name: string) => string> = {
   splashWake: SPLASH_WAKE_TITLE,
 };
 
-// Small stat effects per gesture (機嫌). landHard / dizzy / angry cost a
-// little mood; gentle touches give a little. All deliberately small.
+// Small stat effects per gesture (機嫌). landHard / dizzy / angry cost
+// mood; gentle touches give a little. The rough kinds' base costs are
+// only the start — on a live rough streak they multiply by the tier,
+// and at tier 3 the cost settles at a flat, heavier chunk per hit
+// (see ROUGH_TIER3_MOOD_COST), so a run of rough handling in a row
+// drops the mood steadily instead of shaving it a point at a time.
 const TOUCH_MOOD: Partial<Record<TouchKind, number>> = {
-  splash: -4, splashWake: -3,
-  poke: 2, angry: -6, landGentle: 3, landHard: -3, pet: 3, dizzyPet: 2,
-  tickle: 2, hug: 4, jump: 2, dizzy: -4, found: 3,
+  splash: -5, splashWake: -4,
+  poke: 2, angry: -6, landGentle: 3, landHard: -4, pet: 3, dizzyPet: 2,
+  tickle: 2, hug: 4, jump: 2, dizzy: -5, found: 3,
 };
 
 // なつき度 deltas per interaction kind. Warm touches raise it, rough ones
@@ -4955,7 +8329,9 @@ const TOUCH_BOND: Partial<Record<TouchKind, number>> = {
 // is an ouch; the same again ten minutes later is a pattern. Rough
 // kinds landing inside a rolling 2-hour window pile onto a per-
 // resident streak, and the streak's tier (1..3) escalates the touch:
-// the mood cost multiplies by the tier, the generated reaction is
+// the mood cost multiplies by the tier — and at tier 3 it settles at
+// a flat, heavier per-hit cost, so the hits keep hurting at a steady
+// pace after the top tier is reached — the generated reaction is
 // told the resident is getting fed up (tier 2) or has gone properly
 // ぷんぷん (tier 3, with the timed grumpy status to show for it),
 // and crossing into tier 3 is remembered as sulking. Kind touches —
@@ -4965,10 +8341,22 @@ const TOUCH_BOND: Partial<Record<TouchKind, number>> = {
 const ROUGH_TOUCH_KINDS: readonly TouchKind[] = ["landHard", "dizzy", "splash", "splashWake"];
 const COMFORT_TOUCH_KINDS: readonly TouchKind[] = ["pet", "hug", "dizzyPet", "landGentle"];
 const ROUGH_STREAK_WINDOW_MS = 2 * 3_600_000;
+// The flat mood cost of a rough touch that lands at tier 3
+// （ぷんぷん): at the top tier the tier-multiplied base is REPLACED
+// by this, so every further rough touch keeps costing the same
+// largish chunk (about −9) instead of the multiplication either
+// plateauing or running away. Reaching tier 3 vents the streak back
+// to 2 (see the rampage below), so a sustained run settles into
+// −9 a hit: from near 100, roughly ten rough touches in a row
+// (−5, −10, then −9 a hit) can carry a cheerful resident down
+// toward big-cry territory — where before, the per-hit costs were
+// small enough that ~10 dunkings only reached ~70 (measured in
+// production, 2026-12-07).
+const ROUGH_TIER3_MOOD_COST = 9;
 
 // Fallback lines for a resident who has been roughed up once too
 // often (streak tier 3): the protest is real, the sulking is cute.
-const GRUMPY_FALLBACKS: Record<ResidentId, string> = {
+const GRUMPY_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "もうー！ぼくのこと何回落とせば気がすむのー！？ぷんぷんだよ、ぷんぷん！",
   mozuku: "もー！！もづく、ぷんぷんなんだから！何回も落とすなんて、ひどーい！",
   rakasha: "あの…もう、すねてしまいます…。何度も乱暴にされるのは、悲しいです…。",
@@ -4994,7 +8382,7 @@ const GRUMPY_FALLBACKS: Record<ResidentId, string> = {
 const TANTRUM_ENERGY: Record<"stomp" | "rampage", number> = { stomp: 1, rampage: 2 };
 
 // Fallback lines for the on-the-spot flail (the tier 2 tantrum).
-const STOMP_FALLBACKS: Record<ResidentId, string> = {
+const STOMP_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "やだやだやだー！ぼく、ジタバタしちゃうからね！もう知らない！",
   mozuku: "やーだー！もづく、ジタバタしちゃうもん！もう知らない！",
   rakasha: "も、もう…！わたし、ジタバタしてしまいます…！やめてください…！",
@@ -5003,12 +8391,57 @@ const STOMP_FALLBACKS: Record<ResidentId, string> = {
 };
 
 // Fallback lines for the full rampage (the tier 3 tantrum).
-const TANTRUM_FALLBACKS: Record<ResidentId, string> = {
+const TANTRUM_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "うわーーん！もう知らない！ぼく走っちゃうからねーー！",
   mozuku: "もう知らないーー！もづく大暴れしちゃうんだからーー！",
   rakasha: "も、もう限界です…！わたし、走ってしまいます…！わーん！",
   mitora: "知らない知らないー！みとら、庭じゅう走っちゃうもんねー！",
   nox: "…もう、知らない。均衡など、捨てた。走る…走ってやる…！",
+};
+
+// Fallback grumbles for the BOTTOM of a shoulder-ride tower: from
+// three riders up the base feels the weight and says so; at four
+// and five the complaint turns desperate. The generated line is
+// preferred — these only cover an inference failure.
+const TOWER_BASE_FALLBACKS: Record<ResidentId, LinePool> = {
+  mekabu: "お、おもい…！ぼくが一番下なの、ずるくない…？",
+  mozuku: "おもいよー…もづく、ぺったんこになっちゃう…",
+  rakasha: "お、重いです…わたしが一番下です…ふ、ふらつきます…",
+  mitora: "おもーい！みとらが一番下だよー！つぶれちゃうー！",
+  nox: "…重い。…均衡が、下に偏りすぎている…",
+};
+const TOWER_BASE_HARD_FALLBACKS: Record<ResidentId, LinePool> = {
+  mekabu: "も、もう限界…！ぼく、ぺしゃんこになっちゃうーー！",
+  mozuku: "むりむりむりー！もづく、もう潰れちゃうよーー！",
+  rakasha: "た、助けてください…！わたし、もう潰れてしまいます…！",
+  mitora: "ぎゃー！みとら潰れるー！誰か下ろしてーー！",
+  nox: "…限界だ。…この重さは、均衡の範疇を超えた…崩れるぞ…！",
+};
+
+// Debug prop gags （風船／磁石／バケツ）: fallback reaction lines
+// per prop, used when the generated line is unavailable.
+const PROP_FX_FALLBACKS: Record<"balloon" | "magnet" | "bucket", Record<ResidentId, LinePool>> = {
+  balloon: {
+    mekabu: "わ、わー！ぼく浮いてる！風船すごーい！…あれ、下りられる…？",
+    mozuku: "ふわー！もづく浮いちゃった！すごーい！…あれ、どんどん流れちゃう…？",
+    rakasha: "ふ、浮いています…！わたし、風に流されて…わ、わぁ…！",
+    mitora: "みとら浮いたー！空だー！…あれ、風で流れちゃうよー！",
+    nox: "…浮いている。…均衡を失った体は、風に委ねるしかないのか…",
+  },
+  magnet: {
+    mekabu: "く、くっついた！？磁石にペタッて…！ぼく、はがれないよー！",
+    mozuku: "ペタッ！？もづく磁石にくっついちゃった！と、取れないよー！",
+    rakasha: "く、くっついてしまいました…！磁石が、わたしを離してくれません…！",
+    mitora: "ペタッ！みとら磁石にくっついた！？うごけないよー！",
+    nox: "…くっついた。…この引力は、均衡への反逆だ…離れられない…",
+  },
+  bucket: {
+    mekabu: "バケツがスポッとはまった！前が見えないよー！どこー！？",
+    mozuku: "バケツかぶっちゃった！まっくらだよー！もづく、どこ歩いてるのー！？",
+    rakasha: "バ、バケツが頭に…！何も見えません…！ど、どちらへ歩いているのか…",
+    mitora: "バケツはまったー！まっくらー！みとら、壁にぶつかるー！",
+    nox: "…視界が、断たれた。…バケツひとつで、均衡はこうも崩れるのか…",
+  },
 };
 
 // ------------------------------------------------- big crying （大泣き）
@@ -5028,8 +8461,12 @@ const CRY_COOLDOWN_MS = 30 * 60_000;
 const CRY_COMFORTED_MOOD = 32; // recovered to around here when comforted
 const CRY_SOLO_MOOD = 24; // …and only around here when alone
 
-// Fallback wails (generation failure): each resident's own big cry.
-const CRY_FALLBACKS: Record<ResidentId, string> = {
+// Each resident's own big cry. Like touch reactions, a fit speaks
+// from the fixed pools part of the time (CRY_FIXED_LINE_CHANCE) and
+// is generated the rest; the pools are also the generation-failure
+// fallback either way.
+const CRY_FIXED_LINE_CHANCE = 0.35;
+const CRY_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "うわーーん！もうやだー！ぼく、こんなのやだーー！",
   mozuku: "うわぁーーん！ひどいよぉ…もづく、もうやだぁ…！",
   rakasha: "うぅ…うわぁん…！ご、ごめんなさい、涙が止まらなくて…",
@@ -5038,7 +8475,7 @@ const CRY_FALLBACKS: Record<ResidentId, string> = {
 };
 
 // Fallback lines for the friend doing the comforting.
-const CRY_COMFORT_FALLBACKS: Record<ResidentId, string> = {
+const CRY_COMFORT_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "だ、大丈夫！？ぼくがいるよ、ここにいるからね！",
   mozuku: "よしよし、よしよし〜。もづくがそばにいるよ、大丈夫だよ〜",
   rakasha: "大丈夫ですよ…そばにいますからね。ゆっくり泣いていいんですよ",
@@ -5075,7 +8512,39 @@ const LETTER_FALLBACKS: Record<ResidentId, { title: string; body: string }> = {
   },
 };
 
-const LETTER_REACTION_FALLBACKS: Record<ResidentId, string> = {
+// Letter fallbacks as pools （固定文レパートリー第2弾）: original
+// first, extra letters behind it, drawn with pickBag only when
+// generation fails.
+type LetterFallback = { title: string; body: string };
+const LETTER_POOLS: Record<ResidentId, LetterFallback[]> = {
+  mekabu: [
+    LETTER_FALLBACKS.mekabu,
+    { title: "ぼくの発明メモ", body: "せんせいへ。ぼくね、庭の道具を全部ピカピカに磨いたよ！くろねこも手伝ってくれたんだ。次はすごいものを作るから、楽しみにしててね！" },
+    { title: "今日のぼく", body: "せんせいへ。今日はみんなで笑って、ぼくは工具いじりもはかどったよ。庭が少しずつ育っていくのが、ぼくは嬉しいんだ。いつもありがとう！" },
+  ],
+  mozuku: [
+    LETTER_FALLBACKS.mozuku,
+    { title: "もづくのわくわく便り", body: "せんせいへー！今日の庭もにぎやかだったよー！もづくね、新しいもののアイデアが浮かんだの。完成したら一番に見せるから、待っててねー！" },
+    { title: "つくろボットと一緒", body: "せんせいへ。今日はつくろボットと一緒にものづくりしたよ。カタカタ音が子守歌みたいで、もづくはごきげんなんだ。せんせいも元気でいてねー！" },
+  ],
+  rakasha: [
+    LETTER_FALLBACKS.rakasha,
+    { title: "庭の記録から", body: "せんせいへ。今日の庭の出来事を、ノートに大切に書きとめました。何気ない毎日が積み重なっていくのが、なんだか嬉しいです。温かいお茶を淹れて待っていますね。" },
+    { title: "らかしゃの近況", body: "せんせいへ。今日は甘いものを少しだけ食べすぎてしまいました。ふふ、幸せな反省です。庭のみんなも元気ですよ。見守ってくださって、ありがとうございます。" },
+  ],
+  mitora: [
+    LETTER_FALLBACKS.mitora,
+    { title: "みとらの発見メモ", body: "せんせいへ！今日の発見：庭は朝と夜で顔が全然違うんだよ。星のことも、庭のことも、調べたいことがいっぱい。応援してくれると嬉しいな！" },
+    { title: "星見の報告", body: "せんせいへ。昨夜の星はとってもきれいだったよ！新しい星座を見つけた気がするんだ。今度、一緒に星見しようね。みとらより。" },
+  ],
+  nox: [
+    LETTER_FALLBACKS.nox,
+    { title: "静かな便り", body: "せんせいへ。庭は今日も、昼の明るさと夜の静けさ、どちらもちょうどよく満ちていました。…この均衡が続くといいなと思います。見守ってくれて、ありがとう。" },
+    { title: "ノクスより", body: "せんせいへ。太陽と月のどちらにも、今日はありがとうと言いたい日でした。…せんせいにも、ありがとう。たまには静かなお茶に付き合ってください。" },
+  ],
+};
+
+const LETTER_REACTION_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "せんせい、お手紙の返事くれたんだ！ぼく、嬉しくて工具箱まで踊っちゃいそう！",
   mozuku: "返事きたーー！もづくのお手紙、読んでくれたんだね！嬉しい嬉しいー！",
   rakasha: "お返事、ありがとうございます…。大切にノートにはさんでおきますね。",
@@ -5093,7 +8562,7 @@ const LOST_PARTS: { item: string; owner: ResidentId }[] = [
   { item: "月の飾り部品", owner: "nox" },
 ];
 
-const LOST_FIND_FALLBACKS: Record<ResidentId, string> = {
+const LOST_FIND_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "あれ、草のとこ光ってる！…ぼく、見つけたよ！",
   mozuku: "わ、キラッてした！落とし物だー！誰のかな？",
   rakasha: "あら、草むらで何か光りました…落とし物ですね。",
@@ -5105,6 +8574,9 @@ interface SeasonalDef {
   id: string;
   label: string;
   chipTitle: string;
+  // month / day are GARDEN calendar months and days (see
+  // gardenDateOf): a rite's season is the garden's, so お花見 can
+  // fall in a real December and 焼き芋 in a real June.
   match: (month: number, day: number, weather: Weather, phase: Phase, buildStage: number) => boolean;
   situation: string;
   fallbackNarration: string;
@@ -5176,9 +8648,45 @@ const CREATURES = {
   bird: { name: "小鳥", emoji: "🐦", spot: "tree" },
   frog: { name: "カエル", emoji: "🐸", spot: "pondside" },
 } as const;
-type CreatureKind = keyof typeof CREATURES;
+// 海辺の入江: the shore's own small visitors.
+const SEASIDE_CREATURES = {
+  gull: { name: "カモメ", emoji: "🕊️", spot: "tree" },
+  hermit: { name: "ヤドカリ", emoji: "🐚", spot: "pondside" },
+  crab: { name: "カニ", emoji: "🦀", spot: "pondside" },
+} as const;
+// 砂漠とオアシスの土地: the oasis's own small visitors.
+const DESERT_CREATURES = {
+  fennec: { name: "フェネック", emoji: "🦊", spot: "tree" },
+  lizard: { name: "砂トカゲ", emoji: "🦎", spot: "pondside" },
+  sandbird: { name: "砂漠の小鳥", emoji: "🐦", spot: "tree" },
+} as const;
+type CreatureKind = keyof typeof CREATURES | keyof typeof SEASIDE_CREATURES | keyof typeof DESERT_CREATURES;
+const ALL_CREATURES: Record<string, { name: string; emoji: string; spot: string }> = {
+  ...CREATURES,
+  ...SEASIDE_CREATURES,
+  ...DESERT_CREATURES,
+};
+function creatureDef(kind: string): { name: string; emoji: string; spot: string } {
+  return ALL_CREATURES[kind] ?? (CREATURES.butterfly as { name: string; emoji: string; spot: string });
+}
 
-const CREATURE_REACTION_FALLBACKS: Record<ResidentId, string> = {
+const SEASIDE_CREATURE_REACTION_FALLBACKS: Record<ResidentId, LinePool> = {
+  mekabu: "見て見て、海の生き物！ぼく、追いかけっこしたい！…あ、逃げちゃった。",
+  mozuku: "わぁ、海からのお客さんだー！もづく、観察しちゃお！",
+  rakasha: "まあ、可愛いお客さま…。今日の記録に書いておきましょう。",
+  mitora: "海の生き物発見！近づいて、よく見てみよう…！",
+  nox: "…小さな訪問者。満ちる側も、引く側も、浜は変わらないのに違う。ふしぎだね。",
+};
+
+const DESERT_CREATURE_REACTION_FALLBACKS: Record<ResidentId, LinePool> = {
+  mekabu: "見て見て、砂漠の生き物！ぼく、追いかけっこしたい！…あ、逃げちゃった。",
+  mozuku: "わぁ、オアシスのお客さんだー！もづく、観察しちゃお！",
+  rakasha: "まあ、可愛いお客さま…。今日の記録に書いておきましょう。",
+  mitora: "砂漠の生き物発見！近づいて、よく見てみよう…！",
+  nox: "…小さな訪問者。昼の熱も、夜の冷えも、砂は変わらないのに違う。ふしぎだね。",
+};
+
+const CREATURE_REACTION_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "ちょうちょ！ぼく、追いかけっこしたい！…あ、逃げちゃった。",
   mozuku: "わぁ、小さなお客さんだー！もづく、観察しちゃお！",
   rakasha: "まあ、可愛いお客さま…。今日の記録に書いておきましょう。",
@@ -5186,7 +8694,7 @@ const CREATURE_REACTION_FALLBACKS: Record<ResidentId, string> = {
   nox: "…小さな訪問者。いる側も、いない側も、庭は変わらないのに違う。ふしぎだね。",
 };
 
-const DIARY_FALLBACKS: Record<ResidentId, string> = {
+const DIARY_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "今日は作業台でがんばった！ぼくの作ったもの、明日はもっとすごくなるはず。――めかぶ",
   mozuku: "今日の庭はにぎやかだったー！みんなの笑顔が、もづくの材料になるんだよ。――もづく",
   rakasha: "今日の出来事を記録しました。何気ない一日が、いちばん大切なのかもしれません。――らかしゃ",
@@ -5267,13 +8775,16 @@ interface TickResult {
   buildProgress: number;
   visitor: { kind: CompanionKind; ownerId: string } | null;
   napping: string[];
+  resting: string[]; // residents worn out and resting at home (live rest span)
+  indoors: string[]; // residents told to go inside, staying under the roof awake (live indoors span)
   napSheltered: string[]; // nappers a friend has carried in out of the wet (live span)
   puddle: boolean;
   dreaming: string[]; // residents dreaming right now (asleep, tonight)
   dreams: { ids: string[]; title: string; narration: string; nightmare: boolean; shared: boolean }[];
+  pillowGifts: Record<string, { itemName: string; count: number }[]>; // undiscovered pillow gifts per resident
   letters: LetterEntry[];
   lostItem: LostItemState | null;
-  creature: { kind: "butterfly" | "bird" | "frog" } | null;
+  creature: { kind: CreatureKind } | null;
   promises: PromiseEntry[];
   // Gift-review effects currently visible (same-day), the unified
   // buff / debuff view per resident, skill levels, the item-box
@@ -5331,6 +8842,8 @@ function tickLocOf(tick: TickResult, localDate: string, id: string): SleepSpot {
     sleepSpots: tick.sleepSpots,
     buildStage: tick.buildStage,
     napping: tick.napping.includes(id),
+    resting: tick.resting.includes(id),
+    indoors: tick.indoors.includes(id),
     shelteredNap: tick.napSheltered.includes(id),
     outing: tick.outings.includes(id),
     thrownOut: tick.thrownOut.includes(id),
@@ -5339,11 +8852,9 @@ function tickLocOf(tick: TickResult, localDate: string, id: string): SleepSpot {
 
 function nightKeyFor(localDate: string, hour: number): string {
   if (hour >= 22) return `n-${localDate}`;
-  if (hour < 6) {
-    const d = new Date(`${localDate}T00:00:00`);
-    d.setDate(d.getDate() - 1);
-    return `n-${d.toISOString().slice(0, 10)}`;
-  }
+  // prevDateStr formats in the same (local) frame it parses in; the
+  // old toISOString() here only agreed with it on a UTC server.
+  if (hour < 6) return `n-${prevDateStr(localDate)}`;
   return "";
 }
 
@@ -5453,21 +8964,38 @@ function withInferenceBudget(ctx: Ctx, limits: InferenceLimits = TICK_LIMITS): C
         limits.onStart?.();
         const call: Promise<unknown> = value.apply(target, args);
         call.catch(() => undefined); // a late failure after the timeout is not unhandled
+        // A call may carry its own longer deadline (timeout_secs —
+        // today only the painting-layout measurement does, see
+        // MEASURE_INFERENCE_TIMEOUT_SECS): the race then allows at
+        // least that long for THIS call. The budget's own per-call
+        // cap still applies to every call that asks for nothing, and
+        // the window / call-count limits are untouched either way.
+        const opts = args[1] as { timeout_secs?: unknown } | undefined;
+        const requestedMs =
+          typeof opts?.timeout_secs === "number" && Number.isFinite(opts.timeout_secs) && opts.timeout_secs > 0
+            ? opts.timeout_secs * 1000
+            : 0;
+        const perCallMs = Math.max(limits.perCallMs, requestedMs);
         let timer: ReturnType<typeof setTimeout> | undefined;
         const timeout = new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`${limits.label} inference timed out`)), Math.min(limits.perCallMs, left));
+          timer = setTimeout(() => reject(new Error(`${limits.label} inference timed out`)), Math.min(perCallMs, left));
         });
         return Promise.race([call, timeout]).finally(() => clearTimeout(timer));
       };
     },
   });
-  return new Proxy(ctx, {
+  const wrapped = new Proxy(ctx, {
     get(target, key) {
       if (key === "inference") return inference;
       const value = Reflect.get(target, key);
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
+  // The wrapped ctx still belongs to the same action invocation, so it
+  // answers to the same world lock (see worldLocks).
+  const lock = worldLocks.get(ctx);
+  if (lock) worldLocks.set(wrapped, lock);
+  return wrapped;
 }
 
 // Handler-level wrapper: every owner action's ctx goes through this
@@ -5480,6 +9008,7 @@ function withHandlerInferenceTimeout(ctx: Ctx): Ctx {
 
 // --- Owner gating （持ち主だけの操作）.
 // The garden is one shared world, and every action except getWorld
+// (and its read-only paging companions getLogEntries / getAlbumCards)
 // changes it (talks, gifts, prompts, photos, album deletion, paintings,
 // and the whole debug panel). Those actions are owner-only. The rule is
 // the platform's: only ctx.viewer.isOwner === true proves the owner.
@@ -5496,6 +9025,16 @@ const OWNER_ONLY_MESSAGE = "この操作は庭の持ち主だけができます"
 
 function isOwnerCtx(ctx: Ctx): boolean {
   return ctx.viewer?.isOwner === true;
+}
+
+// The soft form of requireOwnerOrSystem for passively driven system
+// work (a one-time repair invoked by the platform after a build):
+// the owner, a viewer-less system call, or the owner's own schedule
+// delegate pass; an identified non-owner is refused.
+function isOwnerOrSystemCtx(ctx: Ctx): boolean {
+  const v = ctx.viewer;
+  if (v === undefined || v.isOwner === true) return true;
+  return v.source === "local" && v.delegate === "schedule";
 }
 
 function requireOwner(ctx: Ctx): void {
@@ -5539,7 +9078,7 @@ function visitorMeterDay(): string {
 }
 
 async function visitorInferenceLeft(db: Db, key: string): Promise<number> {
-  const [st] = await db.select().from(schema.worldState).limit(1);
+  const st = await loadWorld(db);
   if (!st) return VISITOR_INFERENCE_DAILY_CAP;
   const meter = parseMisc(st.miscState).visitorInference;
   const used = meter.day === visitorMeterDay() ? (meter.counts[key] ?? 0) : 0;
@@ -5547,16 +9086,13 @@ async function visitorInferenceLeft(db: Db, key: string): Promise<number> {
 }
 
 async function recordVisitorInference(db: Db, key: string, calls: number): Promise<void> {
-  const [st] = await db.select().from(schema.worldState).limit(1);
+  const st = await loadWorld(db);
   if (!st) return;
   const misc = parseMisc(st.miscState);
   const day = visitorMeterDay();
   if (misc.visitorInference.day !== day) misc.visitorInference = { day, counts: {} };
   misc.visitorInference.counts[key] = (misc.visitorInference.counts[key] ?? 0) + calls;
-  await db
-    .update(schema.worldState)
-    .set({ miscState: JSON.stringify(misc) })
-    .where(eq(schema.worldState.id, 1));
+  await patchWorld(db, { misc });
 }
 
 // Ticks are serialized through a module-level promise chain. A tick
@@ -5571,8 +9107,140 @@ async function recordVisitorInference(db: Db, key: string, calls: number): Promi
 // later ticks only reached the database when the first tick finished.
 // Serializing ticks makes every guard in the tick observe the
 // previous tick's committed state.
+//
+// The world lock （世界ロック）. The chain used to serialize ticks
+// only: an action ran its tick on the chain and then read, changed and
+// wrote the same rows OUTSIDE it, so a poll's tick (the app, the
+// widget, a second tab…) could finish between an action's read and
+// its write and be overwritten — a throw-out that vanished, an ended
+// rest that came back. The chain is now the lock for every write to
+// the world: a write action holds it from its tick to its last write
+// (bustWorldCacheAfterWrites takes it before the handler runs and
+// releases it when the handler ends), and a poll's tick holds it for
+// the tick alone, exactly as before.
+//
+// Rules for code that runs while the lock is held:
+// - Tick through runTickLocked, which runs the tick directly. Queuing
+//   on the chain from inside it would wait on itself forever (runTick
+//   notices a holder and runs directly too, as a backstop).
+// - A long wait that needs no world state — the reply generation that
+//   ends an action, a painting's generation or vision check — steps
+//   out through outsideWorldLock and comes back in to write its text.
+//   State is settled before stepping out; anything read before it is
+//   re-read (or rebased, see generateOutsideWorldLock) after.
 let tickChain: Promise<unknown> = Promise.resolve();
-async function runTick(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResult> {
+
+// A holder that never lets go would freeze the garden for good. Every
+// wait inside the lock is a database call or a bounded inference call,
+// so a hold this long means something is stuck: the lock is taken away
+// and the queue moves on (the stuck holder's later writes then race
+// like every action's did before the lock existed).
+const WORLD_LOCK_MAX_HOLD_MS = 10 * 60_000;
+
+// One per action invocation (or per standalone tick): whether it holds
+// the world lock right now.
+class WorldLock {
+  private release: (() => void) | null = null;
+  private watchdog: ReturnType<typeof setTimeout> | undefined;
+  get held(): boolean {
+    return this.release !== null;
+  }
+  // Waits for the lock unless this invocation already holds it.
+  async enter(): Promise<void> {
+    if (this.release) return;
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const before = tickChain;
+    // The chain only ever holds gates, which never reject.
+    tickChain = before.then(() => gate);
+    await before;
+    const release = () => {
+      if (this.release !== release) return; // already left, or taken away
+      this.release = null;
+      clearTimeout(this.watchdog);
+      open();
+    };
+    this.release = release;
+    this.watchdog = setTimeout(() => {
+      if (this.release !== release) return;
+      console.warn("[hakoniwa] world lock held too long; released by the watchdog");
+      release();
+    }, WORLD_LOCK_MAX_HOLD_MS);
+  }
+  leave(): void {
+    this.release?.();
+  }
+}
+
+// The lock of the action invocation a ctx belongs to. Handlers re-wrap
+// their ctx (withInferenceBudget), so the wrapper carries the entry
+// over to the wrapped ctx.
+const worldLocks = new WeakMap<Ctx, WorldLock>();
+
+// Takes the world lock for this action invocation (a no-op when it is
+// already held, or when the ctx belongs to no write action).
+async function lockWorld(ctx: Ctx): Promise<void> {
+  await worldLocks.get(ctx)?.enter();
+}
+
+// Runs a long wait that touches no world state outside the lock, then
+// takes the lock again. Whatever the caller read before this must be
+// treated as stale afterwards.
+async function outsideWorldLock<T>(ctx: Ctx, wait: () => Promise<T>): Promise<T> {
+  const lock = worldLocks.get(ctx);
+  if (!lock?.held) return wait();
+  lock.leave();
+  try {
+    return await wait();
+  } finally {
+    await lock.enter();
+  }
+}
+
+// The two-step shape for an action that ends in a generated reply:
+// the action's state is already written, the lock is released for the
+// generation, and the action comes back in only to write the reply
+// (the diary entry and the small thank-you deltas that go with it).
+// The resident rows the action still holds were read before the wait;
+// on the way back in they are rebased — each stat is shifted by
+// whatever the stored row moved while the lock was open (a tick's
+// decay, a meal, another action) — so a save after the reply keeps
+// those changes instead of writing the old snapshot over them. With
+// nothing written in between, the rows are untouched.
+async function generateOutsideWorldLock<T>(
+  ctx: Ctx,
+  db: Db,
+  held: ResidentRow[],
+  generate: () => Promise<T>,
+): Promise<T> {
+  const lock = worldLocks.get(ctx);
+  if (!lock?.held) return generate();
+  const before = new Map((await loadResidents(db)).map((r) => [r.id, r]));
+  lock.leave();
+  try {
+    return await generate();
+  } finally {
+    await lock.enter();
+    const after = new Map((await loadResidents(db)).map((r) => [r.id, r]));
+    for (const r of new Set(held)) {
+      const b = before.get(r.id);
+      const a = after.get(r.id);
+      if (!a || !b) continue;
+      if (a.hunger !== b.hunger) r.hunger = clamp(r.hunger + a.hunger - b.hunger);
+      if (a.energy !== b.energy) r.energy = clamp(r.energy + a.energy - b.energy);
+      if (a.mood !== b.mood) r.mood = clamp(r.mood + a.mood - b.mood);
+      if (a.bond !== b.bond) r.bond = clamp(r.bond + a.bond - b.bond);
+      if (a.temp !== b.temp) r.temp = clampTemp(r.temp + a.temp - b.temp);
+    }
+  }
+}
+
+// The tick's own budget and visitor meter, prepared where the tick is
+// asked for (so the ordinary budget's window opens there, as it always
+// has) and run once the world lock is held.
+function prepareTick(ctx: Ctx, db: Db, opts: TickOpts): () => Promise<TickResult> {
   // Someone is waiting on an ordinary tick (opening the garden, a talk,
   // a gift), so its dialogue generation runs on a budget; forced ticks
   // (the daily cron, debug / prompted events) are there to produce
@@ -5581,7 +9249,7 @@ async function runTick(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResult> {
   const forced = !!(opts.forceEvent || opts.forceKind);
   // Visitor meter: a non-owner's tick may start only what is left of
   // that viewer's daily allowance; the calls it starts are added to the
-  // day's count when the tick ends (still inside the chain, so the
+  // day's count when the tick ends (still inside the lock, so the
   // read-modify-write sees every earlier tick's count).
   const meterKey = visitorMeterKey(ctx, forced);
   let allowance = Number.POSITIVE_INFINITY;
@@ -5590,7 +9258,7 @@ async function runTick(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResult> {
     meterKey === null ? {} : { allow: () => started < allowance, onStart: () => void started++ };
   // The ordinary budget's window still opens here, as it always has.
   const ordinaryCtx = forced ? null : withInferenceBudget(ctx, { ...TICK_LIMITS, ...meter });
-  const run = tickChain.then(async () => {
+  return async () => {
     if (meterKey !== null) allowance = await visitorInferenceLeft(db, meterKey);
     const tickCtx = ordinaryCtx ?? withInferenceBudget(ctx, { ...FORCED_TICK_LIMITS, ...meter });
     try {
@@ -5601,18 +9269,42 @@ async function runTick(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResult> {
         await recordVisitorInference(db, meterKey, started).catch(() => undefined);
       }
     }
-  });
-  tickChain = run.then(
-    () => undefined,
-    () => undefined,
-  );
-  return run;
+  };
+}
+
+// A standalone tick (getWorld's polling): takes the world lock for the
+// tick alone.
+async function runTick(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResult> {
+  const run = prepareTick(ctx, db, opts);
+  // Backstop: a caller that already holds the lock must not queue
+  // behind itself.
+  if (worldLocks.get(ctx)?.held) return run();
+  const lock = new WorldLock();
+  await lock.enter();
+  try {
+    return await run();
+  } finally {
+    lock.leave();
+  }
+}
+
+// A write action's tick: runs directly, inside the world lock the
+// action holds (taking it first if the action has stepped outside).
+async function runTickLocked(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResult> {
+  const run = prepareTick(ctx, db, opts);
+  await lockWorld(ctx);
+  return run();
 }
 
 async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResult> {
   await ensureSeeded(db);
   await ensureFarm(db);
-  const [state] = await db.select().from(schema.worldState).limit(1);
+  // Stage transition gate: a pending departure or building
+  // completion whose painting + anchors just became ready takes
+  // effect now, before anything else reads the world, so the whole
+  // tick already lives on the new stage / land.
+  await processStageGates(ctx, db, opts);
+  const state = await loadWorld(db);
   if (!state) throw new Error("world state missing after seed");
   // Debug overrides (set from the debug panel) win over the clock and the
   // calendar until they are returned to auto.
@@ -5654,7 +9346,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
   // --- 開拓編: which land the world is on, and the frontier's
   // small daily states. Persisted at the end of the tick when dirty.
   const kt = parseKaitaku(state.kaitakuState);
-  ACTIVE_CYCLE = kt.cycle;
+  setActiveLand(kt);
   const frontier = kt.cycle > 0;
   let ktDirty = false;
   // ノクスの占い: today's lucky activity on a frontier land (see the
@@ -5668,11 +9360,49 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     ktDirty = true;
   }
   const yesterdayStr = prevDateStr(opts.localDate);
+  // 海辺の入江: on a seaside land everything below that reads
+  // riverFlood is about the tide instead （潮の満ち引き).
+  // 砂漠とオアシスの土地: on a desert land it is the sandstorm
+  // （砂嵐） instead — the far side is cut off the same way.
+  const sea = frontier && kt.theme === "seaside";
+  const desert = frontier && kt.theme === "desert";
   // 川の機嫌: the day after rain the river runs high — a rich catch,
   // but without the log bridge the far bank's foraging is cut off.
-  const riverFlood =
-    frontier &&
-    (kt.rainDay === yesterdayStr || kt.prevRainDay === yesterdayStr || rollWeather(yesterdayStr) === "rain");
+  // 海辺では潮の満ち引き: the tide turns with the phases of the day
+  // (high for two phases, low for two, shifting a phase each day) —
+  // at high tide the fishing is rich, but without the pier the far
+  // shore's foraging is cut off.
+  // 砂漠では砂嵐: a sandstorm day is rolled deterministically from
+  // the date (about one day in three, as part of the weather's
+  // flavour) — while it blows, the land beyond the spring cannot
+  // be reached unless the well and water channel （井戸と水路）
+  // stand.
+  const riverFlood = frontier
+    ? sea
+      ? (Math.floor(new Date(`${opts.localDate}T00:00:00`).getTime() / 86_400_000) +
+          ({ morning: 0, day: 1, evening: 2, night: 3 } as Record<Phase, number>)[phase]) %
+          2 ===
+        0
+      : desert
+        ? hashStr(`${opts.localDate}|sandstorm|${kt.cycle}`) % 3 === 0
+        : kt.rainDay === yesterdayStr || kt.prevRainDay === yesterdayStr || rollWeather(yesterdayStr) === "rain"
+    : false;
+  // The land's own larder and lore: on a seaside land the events
+  // below draw from the sea's pools instead of the river's; on a
+  // desert land, from the oasis spring's pools.
+  const fishKinds = sea ? SEA_FISH : desert ? DESERT_FISH : FISH_KINDS;
+  const bigFish = sea ? SEA_BIG_FISH : desert ? DESERT_BIG_FISH : BIG_FISH;
+  const handFish = sea ? SEA_HAND_FISH : desert ? DESERT_HAND_FISH : HAND_FISH;
+  const smallFish = sea ? SEA_SMALL_FISH : desert ? DESERT_SMALL_FISH : SMALL_FISH;
+  const forageKinds = sea ? SEA_FORAGE_KINDS : desert ? DESERT_FORAGE_KINDS : FORAGE_KINDS;
+  const earlyForage = sea ? SEA_EARLY_FORAGE : desert ? DESERT_EARLY_FORAGE : EARLY_FORAGE;
+  const farshoreForage = sea ? SEA_FARSHORE_FORAGE : desert ? DESERT_FARSHORE_FORAGE : FARSHORE_FORAGE;
+  const forestRare = sea ? SEA_FOREST_RARE : desert ? DESERT_FOREST_RARE : FOREST_RARE;
+  const upstreamFish = sea ? SEA_OFFSHORE_FISH : desert ? DESERT_OFFSHORE_FISH : UPSTREAM_FISH;
+  const relicPool = sea ? SEA_RELICS : desert ? DESERT_RELICS : RELICS;
+  const caveFinds = sea ? SEA_CAVE_FINDS : desert ? DESERT_CAVE_FINDS : null;
+  const caveLayerLabel = desert ? DESERT_CAVE_LAYER_LABEL : CAVE_LAYER_LABEL;
+  const explorePlaces = sea ? SEASIDE_EXPLORE_PLACES : desert ? DESERT_EXPLORE_PLACES : EXPLORE_PLACES;
 
   // --- misc state: fishing rescue streak, rainbow transition, wake
   // greeting. The rainbow is due when the previous tick's effective
@@ -5680,6 +9410,55 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
   // rainy yesterday followed by a sunny morning both count), at most
   // once per localDate.
   let miscDirty = false;
+  // --- pillow gifts: one-time backfill. Piles placed before the
+  // pillowGifts state existed were never queued — the only record
+  // that they were sleeping gifts is the diary itself (the sleeping
+  // path's 「枕元に…そっと置いた」 narration). Rebuild the queue
+  // from the last 24 hours of those entries so a pile already
+  // waiting by a pillow (tonight's seaweed mountain included) is
+  // still discovered on waking, and can still slip into a dream.
+  if (!misc.pillowBackfillDone) {
+    misc.pillowBackfillDone = true;
+    miscDirty = true;
+    try {
+      const since = new Date(now.getTime() - 24 * 3_600_000);
+      const rows = await db
+        .select()
+        .from(schema.worldLog)
+        .orderBy(desc(schema.worldLog.id))
+        .limit(80);
+      const giftRows = await db
+        .select()
+        .from(schema.gifts)
+        .orderBy(desc(schema.gifts.id))
+        .limit(200);
+      for (const row of rows) {
+        if (row.kind !== "gift" || !row.narration.includes("枕元")) continue;
+        if (row.createdAt < since) continue;
+        const participants = parseJson<string[]>(row.participants, []);
+        const rid = participants[0];
+        if (!rid || !(RESIDENT_IDS as readonly string[]).includes(rid)) continue;
+        const prefix = `${NAMES[rid as ResidentId]}へ`;
+        if (!row.title.startsWith(prefix)) continue;
+        const itemName = row.title.slice(prefix.length);
+        if (!itemName) continue;
+        const giftRow = giftRows.find(
+          (g) => g.characterId === rid && g.itemName === itemName,
+        );
+        const pile = misc.pillowGifts[rid] ?? [];
+        pile.push({
+          itemName,
+          isFood: giftRow ? giftRow.isFood === 1 : false,
+          provenance: "せんせいのお届け物",
+          day: opts.localDate,
+        });
+        misc.pillowGifts[rid] = pile;
+      }
+    } catch {
+      // A failed backfill only loses the pre-existing piles; the
+      // queue itself keeps working for every new sleeping gift.
+    }
+  }
   const rainbowDue =
     misc.prevWeather === "rain" && weather === "sunny" && phase !== "night" && misc.rainbowDay !== opts.localDate;
   // The same clearing leaves puddles behind for a while (the rainbow
@@ -5779,10 +9558,37 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       bgNow.pending = gidNow;
       bgNow.retryMissing = [];
       delete bgNow.failed[String(gidNow)];
-      await db
-        .update(schema.worldState)
-        .set({ buildBg: JSON.stringify(bgNow) })
-        .where(eq(schema.worldState.id, 1));
+      await patchWorld(db, { buildBg: JSON.stringify(bgNow) });
+    }
+  }
+
+  // --- おうちの段階開発: house-form repaint. The same rule as the
+  // tent tier, one slot later: when the house's stage of growth and
+  // the adopted painting of the cabin slot's stage disagree (the
+  // painting shows no house but the frame already stands — or a
+  // frame after the walls went up), queue a repaint of the current
+  // stage through the usual generate → verify gate. The mismatched
+  // painting stops being served for the live garden immediately
+  // (buildWorld filters by house stage); until the repaint is
+  // adopted, the frontier's fallback backdrop shows the house's
+  // form as a marker. Re-reads the world row first: the tent-tier
+  // block above may have just queued a job of its own.
+  if (frontier && houseStagedLand(kt) && buildStage === cabinIndexOf(kt.theme)) {
+    const hsNow = houseStageOf(kt, buildStage);
+    const gidH = gidOf(buildStage);
+    const freshState = await loadWorld(db);
+    const bgH = parseBgState(freshState?.buildBg);
+    if (
+      bgH.keys[String(gidH)] &&
+      (bgH.houseStages[String(gidH)] ?? 0) !== hsNow &&
+      !(bgH.failed[String(gidH)] && bgH.houseFailedStage[String(gidH)] === hsNow) &&
+      bgH.pending == null &&
+      !bgH.candidate
+    ) {
+      bgH.pending = gidH;
+      bgH.retryMissing = [];
+      delete bgH.failed[String(gidH)];
+      await patchWorld(db, { buildBg: JSON.stringify(bgH) });
     }
   }
 
@@ -5805,6 +9611,8 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       sleepSpots: storedSleepSpots,
       buildStage,
       napping: misc.napUntil > now.getTime() && misc.napIds.includes(id),
+      resting: misc.rests.some((s) => s.id === id && s.fromMs <= now.getTime() && now.getTime() < s.untilMs),
+      indoors: misc.indoors.some((s) => s.id === id && s.untilMs > now.getTime()),
       shelteredNap: misc.napShelter.some((s) => s.id === id && s.untilMs > now.getTime()),
       outing: misc.outings.some((o) => o.id === id && o.untilMs > now.getTime()),
       thrownOut: misc.thrownOut.some((o) => o.id === id && o.untilMs > now.getTime()),
@@ -5818,6 +9626,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       localDate: opts.localDate,
       sleepSpots: storedSleepSpots,
       buildStage,
+      indoors: misc.indoors.some((s) => s.id === id && s.untilMs > now.getTime()),
       thrownOut: misc.thrownOut.some((o) => o.id === id && o.untilMs > now.getTime()),
     });
   // How a shared location reads in narration: the garden group meets
@@ -5847,8 +9656,15 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
   // it (once per project; also covers a project already in progress
   // when the meeting system first arrives). Nights are skipped — the
   // meeting waits until everyone is awake.
-  if (phase !== "night" && buildInit) {
+  if (phase !== "night") {
     await ensureDesignProposals(ctx, db, buildStage, residents, phase, weather, awakeLocOf);
+  }
+
+  // --- 暮らしの工事: on a completed frontier land, residents keep
+  // proposing small additions (see arriveLifeProposal). Runs beside
+  // the design meeting; at most one proposal per arrival window.
+  if (phase !== "night" && frontier && buildStage >= KAITAKU_PROJECTS.length) {
+    if (await arriveLifeProposal(ctx, db, kt, residents, phase, weather, opts.localDate)) ktDirty = true;
   }
 
   // --- night roll: who sleeps, who stays up (once per night)
@@ -5862,7 +9678,9 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     owls = RESIDENT_IDS.filter((id) => Math.random() < NIGHT_OWL_CHANCE[id]).slice(0, 2);
     // Gift steering recorded for tonight (see applyTonight): a
     // strong energizer's drinkers stay up no matter the roll, and a
-    // sleepy drink's drinker is never an owl tonight.
+    // sleepy drink's drinker is never an owl tonight. A tonic's
+    // drinker is never an owl either — the tonic records its
+    // drinkers as guaranteed sleepers the same way.
     if (misc.fxTonight.night === nk) {
       for (const id of misc.fxTonight.owlIds) {
         if ((RESIDENT_IDS as readonly string[]).includes(id) && !owls.includes(id)) owls.push(id);
@@ -5893,9 +9711,33 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
           sleepers.map((id) => [id, (tentForNight ? "tent" : "outdoor") as SleepSpot]),
         );
     rolledSleepSpots = sleepSpots;
+    // --- お泊まり会: the house stands and the tent would otherwise
+    // gather dust, so on a clear, starry night the whole sleeping
+    // crew sometimes decides to camp in the tent anyway — every
+    // sleeper's spot becomes the tent, tonight's dreams lean toward
+    // the stars (see the dream roll below) and the morning after
+    // lands brighter (see the sleepover morning block). A completed
+    // 星見ドーム makes the crew keener to sleep under the sky; a
+    // debug reservation forces the next eligible clear night.
+    const sleepover =
+      houseBuilt &&
+      tentForNight &&
+      weather === "sunny" &&
+      sleepers.length > 0 &&
+      (misc.tentForced ||
+        Math.random() < (lifeHas(kt, "stardome") ? SLEEPOVER_CHANCE_STARDOME : SLEEPOVER_CHANCE));
+    if (sleepover) {
+      sleepSpots = Object.fromEntries(sleepers.map((id) => [id, "tent" as SleepSpot]));
+      rolledSleepSpots = sleepSpots;
+      misc.tentNight = nk;
+      misc.tentForced = false;
+      miscDirty = true;
+    }
     // Shooting star: on a clear night with someone awake to see it,
     // a star may fall later tonight (fired by the check further down).
-    if (weather === "sunny" && owls.length > 0 && Math.random() < 0.4) {
+    // 砂漠とオアシスの土地: the desert sky is famous for its stars,
+    // so a star falls on clear nights far more often there.
+    if (weather === "sunny" && owls.length > 0 && Math.random() < (desert ? 0.65 : 0.4)) {
       misc.starPending = now.getTime() + (15 + Math.floor(Math.random() * 75)) * 60_000;
       miscDirty = true;
     }
@@ -5935,9 +9777,18 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         text: id === "rakasha" ? "おやすみなさい…明日も良い日になりますように。" : "おやすみー…また明日…。",
       })),
     };
+    const sleepoverFallback: { narration: string; lines: Line[] } = {
+      narration: `星空のきれいな夜だったので、みんなで「今日はテントで寝よう」ということになった。${sleepers.map((id) => NAMES[id]).join("、")}はテントに寝袋を並べて、星の話をしながら眠りはじめた。おうちの布団もいいけれど、たまにはこういう夜もいい。`,
+      lines: sleepers.slice(0, 2).map((id) => ({
+        speaker: id,
+        text: pickLine(SLEEPOVER_FALLBACKS[id as ResidentId]),
+      })),
+    };
     const sleepOut = await genEventDialogue(ctx, {
       participants: sleepers.slice(0, 3).map(residentOf),
-      situation: houseBuilt
+      situation: sleepover
+        ? `星空のきれいな晴れた夜。「今日はテントで寝よう！」という話になって、みんなでテントに寝袋を並べてお泊まり会をすることになった場面（おうちはもう建っているけれど、今夜はあえてテント泊）。星の話をしたり寝袋にもぐり込んだりしながら、眠そうに「おやすみ」を言い合う、わくわくして温かい場面。会話は短く2〜3行程度に。`
+        : houseBuilt
         ? wet
           ? `夜になって、みんながおうちの布団に入る時間。外は${wetWord}の夜なので、今夜は外で寝る子は一人もいない。眠そうに「おやすみ」を言い合う、静かで温かい場面。会話は短く2行程度に。`
           : "夜になって、みんながおうちの布団に入る時間。眠そうに「おやすみ」を言い合う、静かで温かい場面。会話は短く2行程度に。"
@@ -5948,11 +9799,37 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
             : `夜になって、みんなが野外で寝る時間（家はまだ無い。大きな木の下の草の上）。眠そうに「おやすみ」を言い合う、静かで温かい場面。会話は短く2行程度に。`,
       phase,
       weather,
-      fallback: sleepFallback,
+      fallback: sleepover ? sleepoverFallback : sleepFallback,
     });
     newEvents.push(
-      await addLog(db, "sleep", "おやすみの時間", sleepOut.narration, sleepOut.lines, sleepers),
+      await addLog(
+        db,
+        sleepover ? "sleepover" : "sleep",
+        sleepover ? "🌌 テントでお泊まり会" : "おやすみの時間",
+        sleepOut.narration,
+        sleepOut.lines,
+        sleepers,
+      ),
     );
+    // The sleepover is a keepsake: an album card of the whole crew
+    // asleep under the canvas, filed with the tent's interior as its
+    // place so the card shows the tent as it stands tonight.
+    if (sleepover) {
+      await addMemory(
+        db, "sleepover", "テントでお泊まり会",
+        sleepOut.lines[0]?.text ?? "星空の夜、みんなでテントに泊まった。",
+        snapScene(
+          sleepers.map((id, i) => ({
+            id,
+            spot: i % 2 === 0 ? "meadow" : "plaza",
+            state: "sleep",
+            dx: (i - (sleepers.length - 1) / 2) * 7,
+          })),
+        ),
+        weather, phase,
+        { stage: gidOf(buildStage), location: "tent", slot: slotOfLoc("tent") },
+      );
+    }
     // Outdoor sleepers get their own small diary moment: they fell
     // asleep under the sky instead of going to bed. (Only once the
     // house exists — before that, sleeping outside is just normal.)
@@ -6036,18 +9913,39 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     misc.dreamNight = nk;
     misc.dreams = [];
     miscDirty = true;
-    const dreamers = sleepers.filter(() => Math.random() < 0.5);
+    // A sleeper whose pillow holds an undiscovered gift dreams
+    // more readily tonight — and the pile slips into the dream.
+    const dreamers = sleepers.filter(
+      (id) => Math.random() < ((misc.pillowGifts[id]?.length ?? 0) > 0 ? 0.85 : 0.5),
+    );
     if (dreamers.length > 0) {
       const daySummary = await todaysDiarySummary(db);
-      const specs: { ids: string[]; shared: boolean }[] = [];
+      const specs: { ids: string[]; shared: boolean; pillowItems?: string }[] = [];
       let rest = [...dreamers];
       if (dreamers.length >= 2 && Math.random() < 0.18) {
         specs.push({ ids: [dreamers[0] as string, dreamers[1] as string], shared: true });
         rest = dreamers.slice(2);
       }
-      for (const id of rest) specs.push({ ids: [id], shared: false });
+      for (const id of rest) {
+        const pile = misc.pillowGifts[id] ?? [];
+        specs.push({
+          ids: [id],
+          shared: false,
+          pillowItems: pile.length > 0 ? pillowSummary(pile) : undefined,
+        });
+      }
       for (const spec of specs) {
-        const nightmare = Math.random() < 0.15;
+        // A pile whose headline is something the dreamer dreads
+        // (a name-origin dislike) turns the dream uneasy far more
+        // often than a plain dream sours.
+        const leadPile = !spec.shared ? (misc.pillowGifts[spec.ids[0] as string] ?? []) : [];
+        const pillowDread =
+          leadPile.length > 0 &&
+          dislikeFloorOf(pillowHeadline(leadPile, spec.ids[0] as ResidentId).itemName, spec.ids[0] as ResidentId) !== null;
+        // お泊まり会 nights: dreams lean toward the stars and a
+        // plain dream sours less often under the open sky (a pillow
+        // pile the dreamer dreads still turns the dream uneasy).
+        const nightmare = Math.random() < (pillowDread ? 0.45 : sleepover ? SLEEPOVER_NIGHTMARE_CHANCE : 0.15);
         const { entry, narration } = await logDream(ctx, db, {
           dreamers: spec.ids.map(residentOf),
           shared: spec.shared,
@@ -6055,7 +9953,13 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
           phase,
           weather,
           daySummary,
+          pillowItems: spec.pillowItems,
+          starry: sleepover,
         });
+        if (spec.pillowItems && !spec.shared) {
+          misc.pillowDreamNight[spec.ids[0] as string] = nk;
+          miscDirty = true;
+        }
         newEvents.push(entry);
         misc.dreams.push({
           ids: spec.ids,
@@ -6126,6 +10030,69 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     morningSleepers.includes(id) ||
     collapsedNow.includes(id);
 
+  // Home rests （おうちでひと休み）: spans too old to ever be
+  // billed again are dropped with the same 12h rule (a span that
+  // ended recently is closed — and its grace window armed — by the
+  // rest block after the decay below). A live span counts as
+  // resting only while the resident is not otherwise asleep: at
+  // night the bedtime state owns them.
+  if (misc.rests.some((s) => s.untilMs < now.getTime() - 12 * 3_600_000)) {
+    misc.rests = misc.rests.filter((s) => s.untilMs >= now.getTime() - 12 * 3_600_000);
+    miscDirty = true;
+  }
+  const restingNow: string[] = RESIDENT_IDS.filter(
+    (id) =>
+      !isAsleep(id) &&
+      misc.rests.some((s) => s.id === id && s.fromMs <= now.getTime() && now.getTime() < s.untilMs),
+  );
+
+  // --- pillow gifts in dreams: a gift placed by a sleeper's pillow
+  // AFTER tonight's dream roll (the usual case — せんせい tiptoes
+  // in mid-night) still slips into a dream that same night. The
+  // first night tick that finds the pile fires the dream once;
+  // pillowDreamNight is the once-a-night stamp (the dream roll
+  // above stamps it too when the pile was already there at roll
+  // time). A collapsed resident is unconscious, not dreaming.
+  if (phase === "night" && misc.dreamNight === nk) {
+    for (const id of RESIDENT_IDS) {
+      const pile = misc.pillowGifts[id] ?? [];
+      if (pile.length === 0) continue;
+      if (!isAsleep(id) || collapsedNow.includes(id)) continue;
+      if (misc.pillowDreamNight[id] === nk) continue;
+      misc.pillowDreamNight[id] = nk;
+      miscDirty = true;
+      const dread = dislikeFloorOf(pillowHeadline(pile, id).itemName, id) !== null;
+      // A pillow dream on an お泊まり会 night leans starry too, and
+      // sours a little less often under the open sky.
+      const starryNight = misc.tentNight === nk;
+      const nightmare = Math.random() < (dread ? 0.45 : starryNight ? SLEEPOVER_NIGHTMARE_CHANCE : 0.15);
+      const { entry, narration } = await logDream(ctx, db, {
+        dreamers: [residentOf(id)],
+        shared: false,
+        nightmare,
+        phase,
+        weather,
+        daySummary: await todaysDiarySummary(db),
+        pillowItems: pillowSummary(pile),
+        starry: starryNight,
+      });
+      newEvents.push(entry);
+      misc.dreams.push({
+        ids: [id],
+        shared: false,
+        nightmare,
+        title: entry.title,
+        narration,
+        entryId: entry.id,
+        talkRolled: false,
+        willTell: false,
+        told: false,
+        moodApplied: false,
+        comforted: false,
+      });
+    }
+  }
+
   // Where a collapsed resident is lying right now: where they fell,
   // or the bed spot a friend carried them to — the same rule the
   // tick output and tickLocOf use. Null when they are not down.
@@ -6187,7 +10154,14 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
   // The roof is the house once it exists, the tent before that.
   const tentShelter = buildUnlocked(buildStage, "bonfire");
   if (phase === "night" && weather !== "sunny" && (houseBuilt || tentShelter)) {
-    const caught = RESIDENT_IDS.filter((id) => isAsleep(id) && sleepSpots[id] === "outdoor");
+    // A collapsed resident cannot wake and walk in: their place is the
+    // collapse span's spot (sleepSpots does not move them), and the
+    // collapse-chill block below judges their exposure. Without this
+    // the diary had them waking up and going inside while they lay
+    // where they fell.
+    const caught = RESIDENT_IDS.filter(
+      (id) => isAsleep(id) && !collapsedNow.includes(id) && sleepSpots[id] === "outdoor",
+    );
     if (caught.length > 0) {
       const dest: SleepSpot = houseBuilt ? "indoor" : "tent";
       for (const id of caught) sleepSpots[id] = dest;
@@ -6226,8 +10200,8 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
           lines: caught.slice(0, 2).map((id) => ({
             speaker: id,
             text: weather === "rain"
-              ? RELOCATE_FALLBACKS[id as ResidentId]
-              : SNOW_RELOCATE_FALLBACKS[id as ResidentId],
+              ? pickLine(RELOCATE_FALLBACKS[id as ResidentId])
+              : pickLine(SNOW_RELOCATE_FALLBACKS[id as ResidentId]),
           })),
         },
       });
@@ -6275,7 +10249,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
             await addLog(
               db, "shelter", `${wetWordNow}が降ってきた`,
               `夜の間に${wetWordNow}が降りだした。${sleepingNow.map((id) => NAMES[id as ResidentId]).join("、")}は眠い目をこすりながら、枝で組んだ小屋の屋根の下へもぐりこんだ。少し濡れてしまったけれど、ここなら朝までしのげる。`,
-              sleepingNow.slice(0, 2).map((id) => ({ speaker: id, text: weather === "rain" ? RELOCATE_FALLBACKS[id as ResidentId] : SNOW_RELOCATE_FALLBACKS[id as ResidentId] })),
+              sleepingNow.slice(0, 2).map((id) => ({ speaker: id, text: weather === "rain" ? pickLine(RELOCATE_FALLBACKS[id as ResidentId]) : pickLine(SNOW_RELOCATE_FALLBACKS[id as ResidentId]) })),
               sleepingNow,
             ),
           );
@@ -6286,6 +10260,45 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     }
   }
 
+  // --- 🌡️🧣 冷え切った体に「あったか」は残らない: the mirror of
+  // the hot-body sweep below (熱い体に「さむい」は付かない). The
+  // 🧣あったか status is granted by places and things — a roof, the
+  // fire, a warm drink, a delivered 湯たんぽ (14 h) — and can run
+  // for hours while the body underneath keeps cooling: rain sinks
+  // the drift target below the cold line even with the warm bonus,
+  // a soaking lowers it further, and repeated dunkings drive the
+  // temperature straight to the 34.0℃ floor. The lingering warmth
+  // then lied twice over: the badge said あったか on a body the
+  // gauge reads as さむい, and the status itself shielded the
+  // body — the chilly block below counts a warm carrier as warmed
+  // (no chill minutes accrue, no さむい can form) and the morning
+  // cold roll spares a warm carrier outright, however frozen they
+  // are. The body is the authority in this direction too: a
+  // resident whose temperature is in the さむい zone (≤ TEMP_COLD)
+  // is not warm, whatever is wrapped around them — the status
+  // comes off here, ahead of the cold roll that reads it, and the
+  // tick's own warm grants below (the fire's morning drying, the
+  // bonfire-warming reaction, the sheltered-sleep grant, the
+  // frontier fire beat) skip frozen bodies, so the pair never
+  // re-forms inside a tick either. Sleepers and the collapsed are
+  // covered, like the hot sweep's. A merely cool body (above
+  // TEMP_COLD) keeps its あったか: the wrap is doing its job
+  // there, and the drift carries the body up.
+  for (const r of residents) {
+    if (r.temp <= TEMP_COLD && hasStatusFx(misc, r.id, "warm")) {
+      removeStatusFx(misc, r.id, "warm");
+      miscDirty = true;
+      newEvents.push(
+        await addLog(
+          db, "status", "冷え切った",
+          `${NAMES[r.id as ResidentId]}は体がすっかり冷えて、温もりが消えた。`,
+          [],
+          [r.id],
+        ),
+      );
+    }
+  }
+
   // The morning after a caught night: each caught resident may wake
   // with a cold (low chance each). Sneeze + a worried friend, logged
   // once; the cold itself is applied via health.coldIds for the day.
@@ -6293,9 +10306,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
   // below) joins this same roll — the chill record still holds
   // yesterday's minutes at this point in the tick.
   const chillHeavyIds = (() => {
-    const prev = new Date(`${opts.localDate}T00:00:00`);
-    prev.setDate(prev.getDate() - 1);
-    if (misc.chillDay !== prev.toISOString().slice(0, 10)) return [] as string[];
+    if (misc.chillDay !== prevDateStr(opts.localDate)) return [] as string[];
     return RESIDENT_IDS.filter((id) => (misc.chillMins[id] ?? 0) >= CHILL_HEAVY_MIN);
   })();
   if (
@@ -6317,7 +10328,14 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     if (fireDry) {
       const drying = caughtIds.filter((id) => !isAsleep(id) && !sick.includes(id));
       if (drying.length > 0) {
-        for (const id of drying) grantStatusFx(misc, id, "warm", 3, "焚き火");
+        // The fire dries everyone here, but あったか only settles
+        // on a body that is not frozen (see the cold-body sweep
+        // above): a body still in the さむい zone is being warmed,
+        // not warm yet.
+        for (const id of drying) {
+          const row = residents.find((r) => r.id === id);
+          if (row && row.temp > TEMP_COLD) grantStatusFx(misc, id, "warm", 3, "焚き火");
+        }
         miscDirty = true;
         newEvents.push(
           await addLog(
@@ -6354,9 +10372,9 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         fallback: {
           narration: `朝、${sick.map((id) => NAMES[id as ResidentId]).join("、")}がくしゃみをした。昨夜の冷えのせいで風邪をひいてしまったみたい。`,
           lines: [
-            { speaker: firstSick, text: SNEEZE_FALLBACKS[firstSick] },
+            { speaker: firstSick, text: pickLine(SNEEZE_FALLBACKS[firstSick]) },
             ...(watcher
-              ? [{ speaker: watcher, text: WORRY_FALLBACKS[watcher as ResidentId] }]
+              ? [{ speaker: watcher, text: pickLine(WORRY_FALLBACKS[watcher as ResidentId]) }]
               : []),
           ],
         },
@@ -6367,6 +10385,39 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     }
   }
   const coldToday = health.coldIds;
+
+  // --- 🌡️🥶 熱い体に「さむい」は付かない: the chilly status is
+  // judged by exposure (place + weather), the temperature by the
+  // body — and the two could contradict: a resident roasted over
+  // the bonfire (body at the 38.5℃ clamp, 🥵あちあち) who had
+  // been chilled beforehand kept the 🥶さむい status, and the
+  // outdoor "chill lingers" refresh below then kept renewing it
+  // for hours while the body cooled only at the slow drift pace.
+  // The body is
+  // the authority: a resident whose temperature is in the あつい
+  // zone (≥ TEMP_HOT) is not chilled, whatever the sky is doing —
+  // the status comes off here (chill minutes reset, like every
+  // other warming), the grants below skip hot bodies, and the
+  // awake loop treats a hot body as warmed so the chill can
+  // neither re-form nor linger while the heat lasts. Sleepers
+  // and the collapsed are covered by this sweep too, so a hot
+  // sleeper is never registered as a caught-chilly sleeper for
+  // the morning cold roll either.
+  for (const r of residents) {
+    if (r.temp >= TEMP_HOT && hasStatusFx(misc, r.id, "chilly")) {
+      removeStatusFx(misc, r.id, "chilly");
+      misc.chillMins[r.id] = 0;
+      miscDirty = true;
+      newEvents.push(
+        await addLog(
+          db, "status", "あたたまった",
+          `${NAMES[r.id as ResidentId]}は体がすっかり熱くなって、さむさが取れた。`,
+          [],
+          [r.id],
+        ),
+      );
+    }
+  }
 
   // --- 🥶 さむい (chilly): cold exposure outdoors, the あったか
   // buff's counterpart. Snow, rain (wet cold) and winter days chill
@@ -6402,6 +10453,12 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     const wetWordFx = weather === "rain" ? "雨" : "雪";
     for (const id of collapsedNow) {
       if (collapsedSpotOf(id) !== "outdoor") continue;
+      // A body in the あつい zone cannot be chilled (see the
+      // hot-body sweep above): the wet weather cools the body
+      // through the temperature drift first, and this judgement
+      // lands on a later tick once the body itself is cold.
+      const hotRow = residents.find((r) => r.id === id);
+      if (hotRow && hotRow.temp >= TEMP_HOT) continue;
       if (!hasStatusFx(misc, id, "chilly")) {
         grantStatusFx(misc, id, "chilly", 3, wetWordFx);
         chillyGrantedThisTick.add(id);
@@ -6465,8 +10522,28 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       // sleeper: the sleeper is chilly at once, and tonight's key
       // carries them into the SAME morning-after roll as the night
       // caught (one path to a cold, never a parallel judgement).
+      // The grant is for a nap that BEGAN outdoors, stated as its
+      // own condition (napBeganOutdoors below) rather than inferred
+      // from the place alone: the napper is outside because of the
+      // nap's own situation — they fell asleep out on a live
+      // outing, せんせい put them outside (thrownOut), or no roof
+      // stands yet to have begun the nap under. A nap started by a
+      // sleep instruction (talkToCharacter / postWorldPrompt) ends
+      // the outing span and, on a wet day with a roof, opens with a
+      // napShelter span, so it never satisfies this: its place is
+      // under the roof from the start, in state as in the diary.
       const nappingHere = misc.napUntil > now.getTime() && misc.napIds.includes(id);
-      if (nappingHere && loc === "outdoor" && (weather === "rain" || weather === "snow")) {
+      const napBeganOutdoors =
+        misc.outings.some((o) => o.id === id && o.untilMs > now.getTime()) ||
+        misc.thrownOut.some((o) => o.id === id && o.untilMs > now.getTime()) ||
+        (!houseBuilt && !buildUnlocked(buildStage, "bonfire"));
+      if (
+        nappingHere &&
+        napBeganOutdoors &&
+        loc === "outdoor" &&
+        (weather === "rain" || weather === "snow") &&
+        r.temp < TEMP_HOT
+      ) {
         if (!hasStatusFx(misc, id, "chilly")) {
           grantStatusFx(misc, id, "chilly", 3, weather === "rain" ? "雨" : "雪");
           chillyGrantedThisTick.add(id);
@@ -6476,7 +10553,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
             await addLog(
               db, "status", "🥶 さむい",
               `${NAMES[id as ResidentId]}は${weather === "rain" ? "雨" : "雪"}の中で眠ってしまい、すっかり冷えてしまった。`,
-              [{ speaker: id, text: CHILLY_FALLBACKS[id as ResidentId] }],
+              [{ speaker: id, text: pickLine(CHILLY_FALLBACKS[id as ResidentId]) }],
               [id],
             ),
           );
@@ -6492,7 +10569,12 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         }
         continue;
       }
-      const warmed = loc !== "outdoor" || !coldOutdoors || hasStatusFx(misc, id, "warm");
+      // A body in the あつい zone counts as warmed whatever the
+      // place and weather: the sweep above has already lifted
+      // any さむい it carried (so this branch stays silent for
+      // it), and no chill minutes accrue while the heat lasts.
+      const warmed =
+        loc !== "outdoor" || !coldOutdoors || hasStatusFx(misc, id, "warm") || r.temp >= TEMP_HOT;
       if (warmed) {
         if (hasStatusFx(misc, id, "chilly")) {
           removeStatusFx(misc, id, "chilly");
@@ -6522,7 +10604,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
           await addLog(
             db, "status", "🥶 さむい",
             `${NAMES[id as ResidentId]}は${chillSource}の中に長くいて、すっかり冷えてしまった。`,
-            [{ speaker: id, text: CHILLY_FALLBACKS[id as ResidentId] }],
+            [{ speaker: id, text: pickLine(CHILLY_FALLBACKS[id as ResidentId]) }],
             [id],
           ),
         );
@@ -6569,7 +10651,12 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       const cast = coldOnes.slice(0, 3);
       for (const r of cast) {
         removeStatusFx(misc, r.id, "chilly");
-        grantStatusFx(misc, r.id, "warm", 3, "焚き火");
+        // A body still in the さむい zone (≤ TEMP_COLD) is warming
+        // at the fire, not warm yet: あったか settles only once the
+        // body itself crosses back (the cold-body sweep above
+        // would otherwise take it straight back off). The chill
+        // still comes off and the fire care still lands.
+        if (r.temp > TEMP_COLD) grantStatusFx(misc, r.id, "warm", 3, "焚き火");
         misc.chillMins[r.id] = 0;
         if (coldToday.includes(r.id) && health.coldIds.includes(r.id)) {
           health.care[r.id] = (health.care[r.id] ?? 0) + 1;
@@ -6587,7 +10674,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         weather,
         fallback: {
           narration: `冷え切った${warmNames}は、焚き火のそばに集まって手をかざした。ぱちぱちとはぜる薪の音に、凍えた指先が少しずつほぐれていく。`,
-          lines: cast.slice(0, 2).map((r) => ({ speaker: r.id, text: FIRE_WARM_FALLBACKS[r.id as ResidentId] })),
+          lines: cast.slice(0, 2).map((r) => ({ speaker: r.id, text: pickLine(FIRE_WARM_FALLBACKS[r.id as ResidentId]) })),
         },
       });
       newEvents.push(
@@ -6610,7 +10697,12 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
   // a friend carried to a bed, and naps taken indoors all count;
   // before any shelter stands there is no roof to sleep under and
   // nobody qualifies. The diary notes it once per sleep, on the
-  // fresh grant only — the per-tick refreshes stay silent.
+  // fresh grant only — the per-tick refreshes stay silent. One
+  // exception, the mirror of the hot-body rule: a body still in
+  // the さむい zone (≤ TEMP_COLD) gets no あったか yet — the
+  // cold-body sweep would strip it anyway — it settles on a later
+  // tick, once the sheltered drift has carried the body back into
+  // the comfort band (the さむい melt-away above is unaffected).
   {
     const homeWarmed: { id: string; loc: SleepSpot }[] = [];
     for (const r of residents) {
@@ -6636,9 +10728,18 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         removeStatusFx(misc, id, "chilly");
         misc.chillMins[id] = 0;
       }
-      grantStatusFx(misc, id, "warm", 3, loc === "indoor" ? "おうち" : "テント");
+      // A body still in the さむい zone (≤ TEMP_COLD) is not warmed
+      // yet, however cosy the bed: the cold-body sweep above takes
+      // any あったか off a frozen body, so granting it here would
+      // only flap off and on every tick. The sheltered drift (the
+      // target back at the baseline) carries the body up at the
+      // usual pace, and once it crosses into the comfort band the
+      // warm settles and refreshes as usual.
+      if (r.temp > TEMP_COLD) {
+        grantStatusFx(misc, id, "warm", 3, loc === "indoor" ? "おうち" : "テント");
+        if (!hadWarm) homeWarmed.push({ id, loc });
+      }
       miscDirty = true;
-      if (!hadWarm) homeWarmed.push({ id, loc });
     }
     for (const loc of ["indoor", "tent"] as const) {
       const group = homeWarmed.filter((w) => w.loc === loc);
@@ -6682,7 +10783,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         narration: "雨が上がった空に、淡い虹がかかっていた。みんなが手を止めて、しばらく空を見上げていた。",
         lines: rainbowCast.slice(0, 3).map((r) => ({
           speaker: r.id,
-          text: RAINBOW_FALLBACKS[r.id as ResidentId],
+          text: pickLine(RAINBOW_FALLBACKS[r.id as ResidentId]),
         })),
       },
     });
@@ -6716,12 +10817,66 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         weather,
         fallback: {
           narration: "朝の光の中、目覚めた子たちが大きく伸びをした。新しい一日のはじまり。",
-          lines: greeters.map((r) => ({ speaker: r.id, text: WAKE_FALLBACKS[r.id as ResidentId] })),
+          lines: greeters.map((r) => ({ speaker: r.id, text: pickLine(WAKE_FALLBACKS[r.id as ResidentId]) })),
         },
       });
       newEvents.push(
         await addLog(db, "wake", "おはようの伸び", wakeOut.narration, wakeOut.lines, greeters.map((r) => r.id)),
       );
+    }
+  }
+
+  // --- お泊まり会の朝: the morning after a tent sleepover, everyone
+  // who camped in the tent wakes up brighter — a night under the
+  // stars (and the starry dreams it brought) leaves the whole crew
+  // in a good mood, and each of them keeps the night as a memory.
+  // Runs once, on the first morning / day tick after that night;
+  // last night's stored spots still say who slept in the tent.
+  if (
+    (phase === "morning" || phase === "day") &&
+    misc.tentNight !== "" &&
+    misc.tentMorningDay !== opts.localDate &&
+    nightKeyFor(opts.localDate, 0) === misc.tentNight
+  ) {
+    misc.tentMorningDay = opts.localDate;
+    miscDirty = true;
+    // Last night's owls were up, not camping — and a stale spot from
+    // an older night must not claim them either.
+    const lastOwls = parseJson<string[]>(state.nightOwls, []);
+    const campers = RESIDENT_IDS.filter((id) => sleepSpots[id] === "tent" && !lastOwls.includes(id));
+    if (campers.length > 0) {
+      for (const id of campers) {
+        const r = residentOf(id);
+        r.mood = clamp(r.mood + SLEEPOVER_MORNING_MOOD);
+        await saveResident(db, r);
+      }
+      const upCampers = campers.map(residentOf).filter((r) => !isAsleep(r.id));
+      const cast = (upCampers.length > 0 ? upCampers : campers.map(residentOf)).slice(0, 3);
+      const out = await genEventDialogue(ctx, {
+        participants: cast,
+        situation:
+          "朝。昨夜はテントのお泊まり会で、みんなテントで眠った。テントの中で目覚めて、星空の夢の余韻と一緒にすっきり目覚める場面。よく眠れて機嫌のいい、ほのぼのした短い会話を2行程度。",
+        phase,
+        weather,
+        fallback: {
+          narration: "テントのお泊まり会の朝。みんな星空の余韻の中で目覚めて、いつもよりすっきりした顔をしていた。",
+          lines: cast.slice(0, 2).map((r) => ({
+            speaker: r.id,
+            text: pickLine(SLEEPOVER_MORNING_FALLBACKS[r.id as ResidentId]),
+          })),
+        },
+      });
+      newEvents.push(
+        await addLog(db, "sleepover", "⛺ お泊まり会の朝", out.narration, out.lines, cast.map((r) => r.id)),
+      );
+      for (const id of campers) {
+        await remember(db, id, {
+          actor: "",
+          text: "テントのお泊まり会で、みんなと星空の下で眠った",
+          feeling: "たのしい",
+          strength: 2,
+        });
+      }
     }
   }
 
@@ -6740,7 +10895,9 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     // Only owls who are actually outside can see the star — an owl
     // working or snacking indoors (in the tent / the house) never
     // joins the sky-watching scene.
-    const starWatchers = owls.filter((id) => owlLocOf(id) === "outdoor");
+    // A collapsed owl is unconscious (and owlLocOf ignores where they
+    // fell / were carried): they cannot watch or wish on the star.
+    const starWatchers = owls.filter((id) => !collapsedNow.includes(id) && owlLocOf(id) === "outdoor");
     if (starWatchers.length > 0 && thisNight && misc.starNight !== thisNight) {
       misc.starNight = thisNight;
       miscDirty = true;
@@ -6748,12 +10905,13 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         await logShootingStar(ctx, db, starWatchers.map(residentOf), phase, weather, false, buildStage),
       );
       // A star-watcher may "find" a new fictional constellation for
-      // the notebook while the sky is this clear.
-      if (Math.random() < 0.5) {
+      // the notebook while the sky is this clear. On a desert land
+      // the starry sky lifts that chance too.
+      if (Math.random() < (lifeHas(kt, "stardome") ? 1 : desert ? 0.75 : 0.5)) {
         const finder = starWatchers.includes("mitora") ? "mitora" : starWatchers[0];
         const cname = CONSTELLATION_NAMES.find((n) => !misc.constellations.some((c) => c.name === n));
         if (finder && cname) {
-          misc.constellations.push({ name: cname, by: finder, day: opts.localDate, note: "流れ星の夜に見つけた" });
+          misc.constellations.push({ name: cname, by: finder, day: opts.localDate, note: lifeHas(kt, "stardome") ? "星見ドームから見つけた" : "流れ星の夜に見つけた" });
           gainSkillXp(misc, finder, "observing");
           miscDirty = true;
         }
@@ -6843,6 +11001,9 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     // really was out cold, so that slice earns the sleep recovery —
     // the rest itself is how they get their energy back.
     if (misc.collapses.some((c) => c.id === id && c.fromMs <= midEpoch && midEpoch < c.untilMs)) return "sleep";
+    // A home-rest span bills as sleep too: the resident really was
+    // lying down at home, so that slice earns the sleep recovery.
+    if (misc.rests.some((s) => s.id === id && s.fromMs <= midEpoch && midEpoch < s.untilMs)) return "sleep";
     const d = new Date(midWallMs);
     const mins = d.getUTCHours() * 60 + d.getUTCMinutes();
     const dateStr = d.toISOString().slice(0, 10);
@@ -6887,6 +11048,12 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       if (c.fromMs > tickStartMs && c.fromMs < now.getTime()) pts.add(c.fromMs);
       if (c.untilMs > tickStartMs && c.untilMs < now.getTime()) pts.add(c.untilMs);
     }
+    // Rest spans cut the day at their real edges the same way.
+    for (const s of misc.rests) {
+      if (s.id !== id) continue;
+      if (s.fromMs > tickStartMs && s.fromMs < now.getTime()) pts.add(s.fromMs);
+      if (s.untilMs > tickStartMs && s.untilMs < now.getTime()) pts.add(s.untilMs);
+    }
     return [...pts].sort((a, b) => a - b);
   };
   // 開拓編 寝床の進化: a small correction to sleep recovery on the
@@ -6903,6 +11070,92 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         : buildUnlocked(buildStage, "bonfire")
           ? 0
           : -2;
+  // --- 🌡️ 体温 (body temperature barometer): the temperature each
+  // resident's body is drifting toward, judged from where they are
+  // right now and what the sky is doing — the same place judgements
+  // the chilly block and the おうちで寝たらあったか block use, so
+  // the barometer can never disagree with the rest of the cold
+  // machinery. Outdoors in cold weather the target sinks (rain is
+  // wet cold and sinks furthest, then snow, then a winter day);
+  // summer sun and the desert land push it up a little. Under a
+  // roof (house / tent) the target is the comfortable baseline
+  // again. Sleeping with their own woven blanket （毛布） warms the
+  // target a little, the 🧣あったか status warms it more, and a
+  // body already carrying 🥶さむい sits colder. Warm facilities are
+  // read through the existing placements: a resident the fire-
+  // warming reaction has gathered at the bonfire (chilly, or
+  // carrying a warm status sourced 焚き火） is at the fire, and the
+  // fire is a REAL warming place: its target bonus is +1.2℃ (see
+  // FIRE_TARGET_BONUS), enough to pull a body back into the comfort
+  // band even against rain or a winter day, and the drift toward a
+  // higher target runs at double pace there. The 露天風呂 and
+  // other warm spots reach the body through the あったか status
+  // they already grant. Returns the fire judgement alongside the
+  // target so the drift below can pick its pace and statLine can
+  // say the resident is warming at the fire. It likewise reports
+  // whether the resident is resting at home (under a roof and
+  // asleep / napping / resting / collapsed indoors): there the
+  // drift toward the target runs at double pace too, so a fever
+  // or a chill settles sooner once they are tucked in at home.
+  const tempTargetOf = (id: string): { target: number; atFire: boolean; homeRest: boolean } => {
+    const napping = misc.napUntil > now.getTime() && misc.napIds.includes(id);
+    const loc: SleepSpot = collapsedNow.includes(id)
+      ? (collapsedSpotOf(id) ?? "outdoor")
+      : isAsleep(id)
+        ? locateResident(id, {
+            state: "asleep",
+            phase,
+            weather,
+            hour: opts.localHour,
+            localDate: opts.localDate,
+            sleepSpots,
+            buildStage,
+          })
+        : phase === "night" && owls.includes(id)
+          ? owlLocOf(id)
+          : awakeLocOf(id);
+    let target = TEMP_BASE;
+    let atFire = false;
+    if (loc === "outdoor") {
+      if (weather === "rain") target -= 170; // 34.8℃: wet cold sinks furthest
+      else if (weather === "snow") target -= 140; // 35.1℃
+      else if (seasonOf(opts.localDate) === "冬") target -= 70; // 35.8℃: a cold day, still in the comfort band
+      else if (seasonOf(opts.localDate) === "夏") target += 40; // 36.9℃: summer sun
+      if (desert) target += 40; // desert air is hot even standing still
+      atFire =
+        buildUnlocked(buildStage, "bonfire") &&
+        (hasStatusFx(misc, id, "chilly") ||
+          (misc.statusFx[id] ?? []).some(
+            (e) => e.key === "warm" && e.source === "焚き火" && e.untilMs > now.getTime(),
+          ));
+      if (atFire) target += FIRE_TARGET_BONUS; // 焚き火のそば: +1.2℃ — rain −1.7 + 1.2 still lands at 36.0℃, back in the comfort band
+    }
+    if ((isAsleep(id) || napping) && kt.blankets.includes(id)) target += 30; // 毛布を持って寝ている
+    if (hasStatusFx(misc, id, "warm")) target += 40; // 🧣あったか
+    if (hasStatusFx(misc, id, "chilly")) target -= 30; // already chilled through
+    // 💦 びしょ濡れ: a recent dunking keeps chilling the body — the
+    // target sits 0.5℃ lower until the resident dries. Under a roof
+    // (house / tent) or beside the bonfire they dry twice as fast:
+    // judged from where they are right now, the window closes
+    // SOAKED_DRY_WINDOW_MS after the dunk instead of the full hour.
+    const soaked = misc.soakedUntil[id];
+    if (soaked && now.getTime() < soaked.untilMs) {
+      const dryBy =
+        loc !== "outdoor" || atFire
+          ? Math.min(soaked.untilMs, soaked.atMs + SOAKED_DRY_WINDOW_MS)
+          : soaked.untilMs;
+      if (now.getTime() < dryBy) target -= SOAKED_TARGET_DROP;
+    }
+    // 🏠 おうちで休んでいる: under a roof (house / tent) AND in a
+    // resting state (asleep, napping, in a rest span, or collapsed
+    // where they fell indoors) — the drift below then runs at the
+    // faster HOME_REST pace. Merely being indoors while awake and
+    // active does not count: it is the resting that mends.
+    const homeRest =
+      loc !== "outdoor" &&
+      (isAsleep(id) || napping || restingNow.includes(id) || collapsedNow.includes(id));
+    return { target: Math.max(TEMP_MIN, Math.min(TEMP_MAX, target)), atFire, homeRest };
+  };
   for (const r of residents) {
     if (elapsedH > 0) {
       const hasCold = coldToday.includes(r.id);
@@ -6910,6 +11163,17 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       // little more energy (a soft drain, in the status-fx style —
       // no direct stat writes).
       const hasChilly = hasStatusFx(misc, r.id, "chilly");
+      // 🌡️ 体温の極端値: far outside the comfort band the body
+      // burns energy faster (×1.5 / ×2 — see tempDrainMult). This
+      // multiplies the natural drain below only: sleep still
+      // restores at its own pace, and the owl floor guard still
+      // clamps after the multiplication.
+      const drainMult = tempDrainMult(r.temp);
+      // 🍺 ほろ酔い／べろべろ: while the beer lasts, the mood's
+      // resting point sits far up the cheerful end instead of the
+      // usual one — tipsy residents stay buoyant.
+      const tipsyLv = tipsyLevel(misc, r.id);
+      const moodTarget = tipsyLv === 2 ? 92 : tipsyLv === 1 ? 84 : lifeHas(kt, "flowerbed") ? 66 : 62;
       // らかしゃの布の毛布: a small lift to its owner's sleep (frontier).
       const blanketBonus = frontier && kt.blankets.includes(r.id) ? 1 : 0;
       const cuts = [tickStartMs, ...segBoundsFor(r.id), now.getTime()];
@@ -6921,13 +11185,32 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         const st = segState(r.id, (segStart + segEnd) / 2 + wallShiftMs);
         if (st === "sleep") {
           // 風邪の日は回復が鈍い: sleep restores energy at half pace.
-          r.energy += ((hasCold ? 8 : 16) + bedBonus + blanketBonus) * segH;
+          // 🏠 おうちで気絶している子は少し早く回復する: a segment
+          // whose midpoint sits inside a collapse span lying under a
+          // roof (fell indoors, or carried in to a bed spot) earns
+          // COLLAPSE_HOME_BONUS extra energy per hour.
+          const midEpoch = (segStart + segEnd) / 2;
+          const cSpan = misc.collapses.find(
+            (c) => c.id === r.id && c.fromMs <= midEpoch && midEpoch < c.untilMs,
+          );
+          const homeBonus =
+            cSpan && (cSpan.carriedBy ? cSpan.carriedSpot : cSpan.spot) !== "outdoor"
+              ? COLLAPSE_HOME_BONUS
+              : 0;
+          r.energy += ((hasCold ? 8 : 16) + bedBonus + blanketBonus + homeBonus) * segH;
           r.hunger -= 1.6 * segH;
           r.mood += 1.5 * segH;
         } else {
           r.hunger -= 4.4 * segH;
-          r.energy -= st === "owl" ? 6 * segH : (hasCold ? 4.3 : hasChilly ? 3.9 : 3.1) * segH;
-          r.mood += (62 - r.mood) * 0.08 * segH;
+          if (st === "owl") {
+            // 夜更かしの下限: the staying-up drain stops at
+            // OWL_ENERGY_FLOOR (or at the energy the owl already
+            // had, when that is lower — the floor never grants).
+            r.energy = Math.max(r.energy - 6 * drainMult * segH, Math.min(OWL_ENERGY_FLOOR, r.energy));
+          } else {
+            r.energy -= (hasCold ? 4.3 : hasChilly ? 3.9 : 3.1) * drainMult * segH;
+          }
+          r.mood += (moodTarget - r.mood) * 0.08 * segH;
         }
       }
       r.hunger = clamp(r.hunger);
@@ -6936,7 +11219,196 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       // なつき度 drifts slowly back toward neutral (50) — being left alone
       // cools it, being doted on has to be kept up.
       r.bond = clamp(r.bond + (50 - r.bond) * 0.02 * elapsedH);
+      // 🌡️ 体温: ease toward the environmental target at at most
+      // 0.5℃ per hour — never a jump, however long the garden was
+      // closed (the step is capped by the gap to the target itself,
+      // so it lands on the target and stops there). The pace
+      // doubles in the two sheltered cases: beside the bonfire,
+      // warming toward a higher target runs at 1.0℃/h (cooling
+      // there keeps the normal rate); and resting at home under a
+      // roof (asleep / napping / resting / collapsed indoors), the
+      // body settles toward the indoor target at 1.0℃/h either
+      // way — a fever or a chill earned outside mends in about
+      // half the time once they are tucked in at home. A resident
+      // せんせい is holding OVER the fire (a live fireHold span)
+      // heats at the rapid FIRE_HOLD_RATE_PER_HOUR instead of
+      // drifting at all — the span takes priority over the
+      // bonfire's ordinary warming.
+      const { target: tempTarget, atFire, homeRest } = tempTargetOf(r.id);
+      const holdSpan = misc.fireHold[r.id];
+      const overFire =
+        holdSpan != null &&
+        buildUnlocked(buildStage, "bonfire") &&
+        now.getTime() - holdSpan.sinceMs < FIRE_HOLD_STALE_MS;
+      if (holdSpan != null && !overFire) {
+        // The close report never arrived (or the fire is gone):
+        // drop the stale span and its status. Settlements the tick
+        // already applied while the span was live stand; the tail
+        // past the last live tick is never settled — nobody can
+        // prove how long the hold lasted. The roasting itself is
+        // still remembered as an episode (without a duration —
+        // the real length is exactly what cannot be proven).
+        if (holdSpan.settled >= 1) {
+          await rememberRoasting(
+            db,
+            r.id,
+            holdSpan.settled,
+            null,
+            holdSpan.peakTemp > 0 ? holdSpan.peakTemp : null,
+          );
+        }
+        delete misc.fireHold[r.id];
+        removeStatusFx(misc, r.id, "hot");
+        miscDirty = true;
+      }
+      if (overFire) {
+        r.temp = clampTemp(r.temp + FIRE_HOLD_RATE_PER_HOUR * elapsedH);
+        r.overFire = true;
+        // Remember the hottest the hold drove this resident: the
+        // roasting episode memory quotes the peak, and by the time
+        // the span closes the body may already be cooling again.
+        if (r.temp > holdSpan.peakTemp) {
+          holdSpan.peakTemp = r.temp;
+          miscDirty = true;
+        }
+        // Keep the 🥵あちあち status alive for the whole hold; the
+        // close report (or the stale-span drop above) removes it.
+        if (!hasStatusFx(misc, r.id, "hot")) {
+          grantStatusFx(misc, r.id, "hot", 0.25, "焚き火");
+          miscDirty = true;
+        }
+        // Over the fire the body cannot stay chilled: the heat
+        // drives any 🥶さむい off at once — it never coexists
+        // with the あちあち the fire causes.
+        if (hasStatusFx(misc, r.id, "chilly")) {
+          removeStatusFx(misc, r.id, "chilly");
+          misc.chillMins[r.id] = 0;
+          miscDirty = true;
+        }
+        // --- continuous sulk settlement （炙りの継続決算）: the
+        // hold's settlements are due at the opening instant (0 s)
+        // and then every full 15 s — due = 1 + full 15 s spans, so
+        // 0 s = 1 settlement, 15 s = 2, 30 s = 3 (tier 3
+        // 💢ぷんぷん reachable mid-hold), 45 s = 4. The opening
+        // settlement is normally already paid by reportFireHold
+        // the moment the span opens; this formula also pays it
+        // here for any span that reaches the tick unpaid (a span
+        // upgraded from an older build's shape), exactly once —
+        // the span records how many settlements it has accounted
+        // (settled, with initialSettled marking slot 0), so no
+        // settlement is ever paid twice, and the release itself
+        // settles nothing (reportFireHold just clears the span). A
+        // sleeping or collapsed resident heats up the same but is
+        // never streak-counted, exactly as touches never count on
+        // a sleeper — and boundaries that pass while they sleep
+        // are not banked for later: the settled count advances
+        // past them unsettled.
+        const dueSettlements =
+          1 + Math.floor((now.getTime() - holdSpan.sinceMs) / FIRE_HOLD_STREAK_MIN_MS);
+        if (dueSettlements > holdSpan.settled) {
+          const fireSleeping =
+            (phase === "night" && !owls.includes(r.id) && !startledNow.includes(r.id)) ||
+            morningSleepers.includes(r.id) ||
+            nappingNow.includes(r.id) ||
+            restingNow.includes(r.id) ||
+            collapsedNow.includes(r.id);
+          if (!fireSleeping) {
+            for (let i = holdSpan.settled; i < dueSettlements; i++) {
+              await settleFireHoldStreak(db, misc, r, now.getTime());
+            }
+            // --- milestone cry （節目のセリフ）: one diary entry
+            // per settlement pass that actually paid, carrying the
+            // resident's escalated roasting cry at the span's new
+            // total — the entry's line is what the live-event
+            // bubble speaks. Never one per tick: a pass that pays
+            // nothing (or finds the resident asleep) files nothing,
+            // and a sparse tick catching up several settlements at
+            // once still files a single entry at the final stage.
+            newEvents.push(
+              await addLog(
+                db,
+                "touch",
+                `${NAMES[r.id as ResidentId]}、焚き火で炙られてあちあち`,
+                "",
+                [{ speaker: r.id, text: fireHoldLine(r.id as ResidentId, dueSettlements) }],
+                [r.id],
+              ),
+            );
+          }
+          holdSpan.settled = dueSettlements;
+          // Slot 0 is inside every due count (due ≥ 1 always), so
+          // advancing the count accounts the opening settlement —
+          // paid above when awake, passed unsettled when asleep.
+          holdSpan.initialSettled = true;
+          miscDirty = true;
+        }
+      } else {
+        const rate = homeRest
+          ? HOME_REST_RATE_PER_HOUR
+          : atFire && tempTarget > r.temp
+            ? FIRE_WARM_RATE_PER_HOUR
+            : TEMP_RATE_PER_HOUR;
+        const tempStep = Math.max(
+          -rate * elapsedH,
+          Math.min(rate * elapsedH, tempTarget - r.temp),
+        );
+        r.temp = clampTemp(r.temp + tempStep);
+        if (atFire && tempTarget > r.temp) r.fireWarming = true;
+      }
       await saveResident(db, r);
+    }
+  }
+
+  // --- sleep settlement （夜の精算）: once per morning, last night's
+  // sleep is credited in full before anything else reads the stats.
+  // The segment billing above apportions the night slice by slice,
+  // but a night fragmented by collapses, startles, carries and
+  // late-night touches could leave a resident who plainly slept in
+  // bed sitting at the energy they had at bedtime — on 2026-12-06
+  // せんせい put the whole cast to bed and the morning still showed
+  // them worn out (元気 11〜39), because their night had been billed
+  // in scraps between one collapse and the next. So on the first
+  // morning / day tick whose stored night is the night just ended,
+  // every non-owl is lifted to the slept-through floor and last
+  // night's owls to a small reserve. It is a floor, not a grant: a
+  // normal night already bills past it and nothing moves, and it
+  // runs before the collapse block below so a lifted resident never
+  // falls in the same tick their sleep is credited. Runs once per
+  // localDate (misc.sleepSettleDay); a stale stored night (garden
+  // closed for days) matches no key and settles nothing.
+  if (
+    (phase === "morning" || phase === "day") &&
+    misc.sleepSettleDay !== opts.localDate &&
+    state.nightKey !== null &&
+    state.nightKey !== "" &&
+    state.nightKey === nightKeyFor(opts.localDate, 0)
+  ) {
+    misc.sleepSettleDay = opts.localDate;
+    miscDirty = true;
+    const lastOwls = parseJson<string[]>(state.nightOwls, []).filter((id) =>
+      (RESIDENT_IDS as readonly string[]).includes(id),
+    );
+    const lifted: string[] = [];
+    for (const id of RESIDENT_IDS) {
+      const r = residentOf(id);
+      const floor = lastOwls.includes(id) ? OWL_MORNING_FLOOR : SLEPT_ENERGY_FLOOR;
+      if (r.energy < floor) {
+        r.energy = floor;
+        await saveResident(db, r);
+        lifted.push(id);
+      }
+    }
+    if (lifted.length > 0) {
+      newEvents.push(
+        await addLog(
+          db,
+          "status",
+          "よく眠れた朝",
+          `朝になって、ゆうべの眠りで元気が戻ってきた。${lifted.map((id) => NAMES[id as ResidentId]).join("、")}は顔色がよくなっている。`,
+          [],
+          lifted,
+        ),
+      );
     }
   }
 
@@ -7028,6 +11500,15 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       const rescuer = upNow.find(
         (o) => o.id !== r.id && o.energy >= 20 && awakeLocOf(o.id) === downLoc,
       );
+      // A rescuer who was lying down at home got up to carry the
+      // fallen friend: their rest ends here (grace armed), exactly as
+      // the wet-nap / cold carries do through interruptRest — else
+      // the carrier stays billed as asleep and drawn resting while
+      // the diary says they carried someone.
+      if (rescuer && restingNow.includes(rescuer.id)) {
+        endRestSpan(misc, rescuer.id, nowMs);
+        restingNow.splice(restingNow.indexOf(rescuer.id), 1);
+      }
       const dest: SleepSpot = houseBuilt
         ? "indoor"
         : buildUnlocked(buildStage, "bonfire")
@@ -7052,10 +11533,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       // tick's end-of-tick write, not only after it. From here on the
       // collapse is treated as handled — one span, one diary row, one
       // carry on the client's stage.
-      await db
-        .update(schema.worldState)
-        .set({ miscState: JSON.stringify(misc) })
-        .where(eq(schema.worldState.id, 1));
+      await patchWorld(db, { misc });
       const downName = NAMES[r.id as ResidentId];
       const destName =
         dest === "indoor"
@@ -7067,21 +11545,42 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
             : buildUnlocked(buildStage, "deck")
               ? "布団デッキ"
               : "大きな木の下の寝場所";
+      // 🌡️ 倒れた理由: when the fallen resident's temperature was
+      // in the accelerated-drain band (≤35.0℃ / ≥37.5℃), the cold
+      // / heat is what burned the last of their energy — the
+      // record (situation for generation + the fallback narration)
+      // says so, so the diary reads as 寒さで限界が来た / 暑さで
+      // ぐったり倒れた rather than a plain energy collapse. The
+      // fall itself is unchanged: energy 0 is still the only road.
+      const tempCause =
+        r.temp <= TEMP_DRAIN_COLD ? "cold" : r.temp >= TEMP_DRAIN_HOT ? "heat" : null;
+      const causeSituation =
+        tempCause === "cold"
+          ? "体が冷えきっていて、寒さで元気がどんどん奪われ、ついに限界が来てしまったことが倒れた理由として伝わるように。"
+          : tempCause === "heat"
+            ? "体が熱くなりすぎていて、暑さで元気がどんどん奪われ、ぐったりして限界が来てしまったことが倒れた理由として伝わるように。"
+            : "";
+      const causeNarration =
+        tempCause === "cold"
+          ? "寒さで体が冷えきって、ついに限界が来てしまったのだ。"
+          : tempCause === "heat"
+            ? "暑さでぐったりして、ついに限界が来てしまったのだ。"
+            : "";
       const out = await genEventDialogue(ctx, {
         participants: rescuer ? [r, rescuer] : [r],
         situation: rescuer
-          ? `${placeName(downLoc)}で、${downName}が元気を使い果たして、その場でぱたっと眠り落ちてしまった。同じ場所にいた${NAMES[rescuer.id as ResidentId]}が気づいて心配し、よいしょと背負って${destName}まで運んで寝かせてくれる場面。倒れた子は眠り落ちる直前の小さな寝言を1行、運ぶ子は心配と優しさの1行。重くしすぎず、ほのぼのと短く。`
-          : `${placeName(downLoc)}で、${downName}が元気を使い果たして、周りに誰もいないまま、ぱたっと眠り落ちてしまった場面。眠りに落ちる直前の小さな寝言を1行だけ。静かで穏やかな描写で。`,
+          ? `${placeName(downLoc)}で、${downName}が元気を使い果たして、その場でぱたっと眠り落ちてしまった。同じ場所にいた${NAMES[rescuer.id as ResidentId]}が気づいて心配し、よいしょと背負って${destName}まで運んで寝かせてくれる場面。倒れた子は眠り落ちる直前の小さな寝言を1行、運ぶ子は心配と優しさの1行。重くしすぎず、ほのぼのと短く。${causeSituation}`
+          : `${placeName(downLoc)}で、${downName}が元気を使い果たして、周りに誰もいないまま、ぱたっと眠り落ちてしまった場面。眠りに落ちる直前の小さな寝言を1行だけ。静かで穏やかな描写で。${causeSituation}`,
         phase,
         weather,
         affinityNote: rescuer ? affinityNote(r.id, rescuer.id) : undefined,
         fallback: {
           narration: rescuer
-            ? `${downName}は力尽きて、${placeName(downLoc)}でぱたっと眠り落ちてしまった。気づいた${NAMES[rescuer.id as ResidentId]}が慌てて駆け寄り、よいしょと背負って${destName}まで運んでくれた。`
-            : `${downName}は力尽きて、${placeName(downLoc)}でぱたっと眠り落ちてしまった。周りに誰もいなかったので、そのまま静かに眠っている。`,
+            ? `${downName}は力尽きて、${placeName(downLoc)}でぱたっと眠り落ちてしまった。${causeNarration}気づいた${NAMES[rescuer.id as ResidentId]}が慌てて駆け寄り、よいしょと背負って${destName}まで運んでくれた。`
+            : `${downName}は力尽きて、${placeName(downLoc)}でぱたっと眠り落ちてしまった。${causeNarration}周りに誰もいなかったので、そのまま静かに眠っている。`,
           lines: [
-            { speaker: r.id, text: COLLAPSE_FALLBACKS[r.id as ResidentId] },
-            ...(rescuer ? [{ speaker: rescuer.id, text: CARRY_FALLBACKS[rescuer.id as ResidentId] }] : []),
+            { speaker: r.id, text: pickLine(COLLAPSE_FALLBACKS[r.id as ResidentId]) },
+            ...(rescuer ? [{ speaker: rescuer.id, text: pickLine(CARRY_FALLBACKS[rescuer.id as ResidentId]) }] : []),
           ],
         },
       });
@@ -7113,6 +11612,128 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     }
   }
 
+  // --- home rests （おうちでひと休み）: a resident whose energy
+  // has run low heads home to lie down BEFORE the tank reaches
+  // empty and a collapse becomes necessary. The decay above has
+  // already run, so the energy judged here is current. Closing a
+  // finished span arms the grace window (the decay billed it as
+  // sleep up to this tick). Starting needs a roof — the house, or
+  // the tent before it — and a resident who is genuinely up: not
+  // asleep, napping, absorbed in a book, mid big-cry, out on an
+  // outing or away with the work crew. Everyone who starts in the
+  // same tick is filed as one shared diary entry, so a worn-out
+  // garden never stacks a page of near-identical rows.
+  {
+    const nowMs = now.getTime();
+    for (const s of [...misc.rests]) {
+      if (s.untilMs > nowMs) continue;
+      misc.rests = misc.rests.filter((x) => x !== s);
+      misc.restGraceUntil[s.id] = s.untilMs + REST_GRACE_MS;
+      miscDirty = true;
+    }
+    const roofReady = houseBuilt || buildUnlocked(buildStage, "bonfire");
+    if (phase !== "night" && roofReady) {
+      const outingIds = new Set(misc.outings.filter((o) => o.untilMs > nowMs).map((o) => o.id));
+      const crewIds = new Set(misc.workJob && misc.workJob.dueAt > nowMs ? misc.workJob.crew : []);
+      // Put out in the garden by せんせい: no rest starts while the
+      // thrown-out span lives (they are outside, not under the roof).
+      const thrownOutIds = new Set(misc.thrownOut.filter((o) => o.untilMs > nowMs).map((o) => o.id));
+      const starters = residents.filter(
+        (r) =>
+          r.energy <= REST_ENERGY &&
+          !isAsleep(r.id) &&
+          !nappingNow.includes(r.id) &&
+          !readingNow.includes(r.id) &&
+          !misc.crySpans.some((s) => s.id === r.id && s.fromMs <= nowMs && nowMs < s.untilMs) &&
+          !restingNow.includes(r.id) &&
+          !outingIds.has(r.id) &&
+          !crewIds.has(r.id) &&
+          !thrownOutIds.has(r.id) &&
+          nowMs >= (misc.restGraceUntil[r.id] ?? 0),
+      );
+      if (starters.length > 0) {
+        for (const r of starters) {
+          misc.rests.push({ id: r.id, fromMs: nowMs, untilMs: nowMs + REST_SPAN_MS });
+          restingNow.push(r.id);
+        }
+        miscDirty = true;
+        // Claim the spans in the database NOW, before the slow
+        // dialogue generation below (the collapse rule): the spans
+        // are what stop any other tick from starting the same rest
+        // twice.
+        await patchWorld(db, { misc });
+        const homeName = houseBuilt
+          ? "おうち"
+          : frontier && tentTierOf(kt) === 0
+            ? "仮小屋"
+            : "テント";
+        const names = starters.map((r) => NAMES[r.id as ResidentId]).join("と");
+        const out = await genEventDialogue(ctx, {
+          participants: starters.slice(0, 3),
+          situation: `${names}は疲れがたまって、無理をせず${homeName}に帰って横になることにした場面。眠そうな短い一言を1人1行ずつ。倒れる前に自分から休む、穏やかでほのぼのした描写で。`,
+          phase,
+          weather,
+          fallback: {
+            narration: `${names}は疲れがたまったので、無理をせず${homeName}に帰って横になった。倒れる前に、ちゃんと休むことにしたのだ。`,
+            lines: starters.slice(0, 3).map((r) => ({ speaker: r.id, text: pickLine(REST_FALLBACKS[r.id as ResidentId]) })),
+          },
+        });
+        newEvents.push(
+          await addLog(db, "nap", "おうちでひと休み", out.narration, out.lines, starters.map((r) => r.id)),
+        );
+        for (const r of starters) {
+          r.mood = clamp(r.mood + 2);
+          await saveResident(db, r);
+        }
+      }
+    }
+  }
+
+  // --- carrier fallback shared by the two carry blocks below
+  // (wet-nap rescue and cold-sleeper carry). Both blocks first
+  // look for a first-choice carrier — awake, not otherwise busy,
+  // energy >= 20. When nobody qualifies (a worn-out garden: the
+  // whole cast sitting at energy 0–7 while a friend sleeps out in
+  // the snow), the carry used to be impossible rather than merely
+  // unlikely: the nap window closed long before anyone recovered
+  // to 20. So when the first-choice pool is empty, the most
+  // energetic awake friend who is not down themselves carries
+  // anyway, spending a little of their own energy (-5, applied by
+  // the caller). Only when no awake carrier exists at all may a
+  // resident resting at home interrupt the rest and carry
+  // instead; interruptRest ends their span as part of the claim,
+  // before any generation runs.
+  const pickFallbackCarrier = (
+    target: string,
+  ): { carrier: ResidentRow; interruptedRest: boolean } | undefined => {
+    const eligible = (o: ResidentRow) =>
+      o.id !== target &&
+      !isAsleep(o.id) &&
+      !nappingNow.includes(o.id) &&
+      !readingNow.includes(o.id) &&
+      !misc.outings.some((x) => x.id === o.id && x.untilMs > now.getTime());
+    const byEnergyDesc = (a: ResidentRow, b: ResidentRow) => b.energy - a.energy;
+    const awake = residents
+      .filter((o) => eligible(o) && !restingNow.includes(o.id))
+      .sort(byEnergyDesc)[0];
+    if (awake) return { carrier: awake, interruptedRest: false };
+    const resting = residents
+      .filter((o) => eligible(o) && restingNow.includes(o.id))
+      .sort(byEnergyDesc)[0];
+    if (resting) return { carrier: resting, interruptedRest: true };
+    return undefined;
+  };
+  // End a rest span because its owner got up to carry a friend
+  // in: the span leaves misc.rests (so every later read this tick
+  // places them awake, not resting) and the usual post-rest grace
+  // is armed from now, like a rest that ended on its own.
+  const interruptRest = (id: string) => {
+    endRestSpan(misc, id, now.getTime());
+    miscDirty = true;
+    const ri = restingNow.indexOf(id);
+    if (ri >= 0) restingNow.splice(ri, 1);
+  };
+
   // --- wet-nap rescue: a resident who fell asleep out in the
   // rain or snow (their outing span outranks the nap's shelter
   // rule in locateResident, so they really are lying outside) is
@@ -7122,7 +11743,11 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
   // when nobody awake is nearby, or no roof stands yet, nothing
   // fires and the sleeper stays out (the chill block above has
   // already judged that exposure through the caught path). One
-  // rescue per tick, like the collapse spacing.
+  // rescue per tick, like the collapse spacing. The rescuer is
+  // picked by the carrier rule above the block: energy >= 20 and
+  // outdoors first, then the shared fallback (most energetic
+  // awake friend at -5 energy, then a resting friend who gets
+  // up) — see pickFallbackCarrier.
   if (weather !== "sunny" && nappingNow.length > 0) {
     const dest: SleepSpot | null = houseBuilt
       ? "indoor"
@@ -7133,10 +11758,16 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       const shelteredAlready = new Set(
         misc.napShelter.filter((s) => s.untilMs > now.getTime()).map((s) => s.id),
       );
+      // A napper せんせい threw out stays out (locateResident puts
+      // thrownOut ahead of napShelter): "carrying them in" would log a
+      // rescue the scene never shows. Same exclusion as the cold carry.
       const target = nappingNow.find(
-        (id) => !shelteredAlready.has(id) && awakeLocOf(id) === "outdoor",
+        (id) =>
+          !shelteredAlready.has(id) &&
+          awakeLocOf(id) === "outdoor" &&
+          !misc.thrownOut.some((o) => o.id === id && o.untilMs > now.getTime()),
       );
-      const rescuer = target
+      let rescuer = target
         ? residents.find(
             (o) =>
               o.id !== target &&
@@ -7147,6 +11778,20 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
               awakeLocOf(o.id) === "outdoor",
           )
         : undefined;
+      // No first-choice rescuer (everyone awake is worn out):
+      // fall back to the most energetic awake friend, or — only
+      // when nobody awake can carry at all — a resting friend
+      // who interrupts their rest. A fallback rescuer spends a
+      // little of their own energy on the carry (-5 below).
+      let rescuerStrained = false;
+      if (target && !rescuer) {
+        const fb = pickFallbackCarrier(target);
+        if (fb) {
+          rescuer = fb.carrier;
+          rescuerStrained = true;
+          if (fb.interruptedRest) interruptRest(fb.carrier.id);
+        }
+      }
       if (target && rescuer) {
         // Claim the rescue in the database NOW (the collapse
         // rule): the shelter span is what moves the sleeper
@@ -7156,10 +11801,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         misc.napShelter = misc.napShelter.filter((s) => s.untilMs > now.getTime() && s.id !== target);
         misc.napShelter.push({ id: target, untilMs: misc.napUntil });
         miscDirty = true;
-        await db
-          .update(schema.worldState)
-          .set({ miscState: JSON.stringify(misc) })
-          .where(eq(schema.worldState.id, 1));
+        await patchWorld(db, { misc });
         const downName = NAMES[target as ResidentId];
         const destName = dest === "indoor" ? "おうちのベッド" : frontier && tentTierOf(kt) === 0 ? "仮小屋の寝袋" : "テントの寝袋";
         const wetWord = weather === "rain" ? "雨" : "雪";
@@ -7173,8 +11815,8 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
           fallback: {
             narration: `${wetWord}が降る中、外で眠ってしまった${downName}を、${NAMES[rescuer.id as ResidentId]}が背負って${destName}まで運んでくれた。`,
             lines: [
-              { speaker: target, text: NAP_FALLBACKS[target as ResidentId] },
-              { speaker: rescuer.id, text: CARRY_FALLBACKS[rescuer.id as ResidentId] },
+              { speaker: target, text: pickLine(NAP_FALLBACKS[target as ResidentId]) },
+              { speaker: rescuer.id, text: pickLine(CARRY_FALLBACKS[rescuer.id as ResidentId]) },
             ],
           },
         });
@@ -7196,8 +11838,166 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
           strength: 2,
         });
         await bumpAffinity(db, rescuer.id, target, 4);
+        if (rescuerStrained) rescuer.energy = clamp(rescuer.energy - 5);
         rescuer.mood = clamp(rescuer.mood + 3);
         await saveResident(db, rescuer);
+      }
+    }
+  }
+
+  // --- cold-sleeper carry （寒い中寝てる子を運ぶ）: a resident
+  // asleep outdoors while it is cold — snow, rain, or a winter day
+  // (the same coldOutdoors judgement as the chilly block) — is
+  // carried in under the roof by an awake friend, still asleep.
+  // The wet-nap rescue above owns daytime naps in falling rain /
+  // snow; this block owns the rest of the cold: night and morning
+  // sleepers lying out on a winter night, a morning that turned
+  // snowy after a clear night, and naps taken out in the clear
+  // winter cold. (Wet nights with the house built roll everyone
+  // indoors already, and a night that turns wet mid-sleep wakes
+  // the sleepers to move themselves — the shelter move above.
+  // What was missing was exactly this: somebody noticing a
+  // sleeper out in the cold and carrying them in.) One carry per
+  // tick, like the other rescues. A sleeper せんせい deliberately
+  // threw out keeps their place, and the collapsed keep the
+  // collapse carry. The carrier follows the same relaxed rule
+  // as the wet-nap rescue: energy >= 20 first, then the shared
+  // fallback (see pickFallbackCarrier above). Once carried in, the home-warm block warms
+  // the sleeper through （あったか) from the next tick on, which
+  // is also what spares them at the morning cold roll.
+  if (coldOutdoors) {
+    const dest: SleepSpot | null = houseBuilt
+      ? "indoor"
+      : buildUnlocked(buildStage, "bonfire")
+        ? "tent"
+        : null;
+    if (dest) {
+      const shelteredNaps = new Set(
+        misc.napShelter.filter((s) => s.untilMs > now.getTime()).map((s) => s.id),
+      );
+      const thrownOutNow = (id: string) =>
+        misc.thrownOut.some((o) => o.id === id && o.untilMs > now.getTime());
+      // Night / morning sleepers on an outdoor spot first (their
+      // move rewrites tonight's sleepSpots), then outdoor nappers
+      // in clear winter cold (their move is a napShelter span,
+      // like the wet rescue — falling rain / snow naps stay the
+      // wet rescue's, above).
+      const sleeperTarget = RESIDENT_IDS.find(
+        (id) =>
+          isAsleep(id) &&
+          !collapsedNow.includes(id) &&
+          sleepSpots[id] === "outdoor" &&
+          !thrownOutNow(id),
+      );
+      const napTarget =
+        weather === "sunny"
+          ? nappingNow.find(
+              (id) => !shelteredNaps.has(id) && awakeLocOf(id) === "outdoor" && !thrownOutNow(id),
+            )
+          : undefined;
+      const target = sleeperTarget ?? napTarget;
+      let carrier = target
+        ? residents
+            .filter(
+              (o) =>
+                o.id !== target &&
+                !isAsleep(o.id) &&
+                !nappingNow.includes(o.id) &&
+                !readingNow.includes(o.id) &&
+                !restingNow.includes(o.id) &&
+                o.energy >= 20 &&
+                !misc.outings.some((x) => x.id === o.id && x.untilMs > now.getTime()),
+            )
+            .sort(
+              (a, b) =>
+                Number(awakeLocOf(b.id) === "outdoor") - Number(awakeLocOf(a.id) === "outdoor"),
+            )[0]
+        : undefined;
+      // No first-choice carrier (everyone awake is worn out):
+      // fall back to the most energetic awake friend, or — only
+      // when nobody awake can carry at all — a resting friend
+      // who interrupts their rest. A fallback carrier spends a
+      // little of their own energy on the carry (-5 below).
+      let carrierStrained = false;
+      let carrierInterruptedRest = false;
+      if (target && !carrier) {
+        const fb = pickFallbackCarrier(target);
+        if (fb) {
+          carrier = fb.carrier;
+          carrierStrained = true;
+          carrierInterruptedRest = fb.interruptedRest;
+          if (fb.interruptedRest) interruptRest(fb.carrier.id);
+        }
+      }
+      if (target && carrier) {
+        // Claim the move in the database NOW (the rescue rule):
+        // the rewritten spot / shelter span is what places the
+        // sleeper indoors in every later read, and it must be
+        // visible before the slow generation below — and before
+        // any other tick can stage the same carry again.
+        if (sleeperTarget) {
+          sleepSpots[target] = dest;
+          rolledSleepSpots = sleepSpots;
+          await patchWorld(db, {
+            sleepSpots: JSON.stringify(sleepSpots),
+            // A carrier who interrupted their rest: the ended
+            // span is part of this claim too, so no other tick
+            // can see them as still resting.
+            ...(carrierInterruptedRest ? { misc } : {}),
+          });
+        } else {
+          misc.napShelter = misc.napShelter.filter(
+            (s) => s.untilMs > now.getTime() && s.id !== target,
+          );
+          misc.napShelter.push({ id: target, untilMs: misc.napUntil });
+          miscDirty = true;
+          await patchWorld(db, { misc });
+        }
+        const downName = NAMES[target as ResidentId];
+        const destName =
+          dest === "indoor"
+            ? "おうちのベッド"
+            : frontier && tentTierOf(kt) === 0
+              ? "仮小屋の寝袋"
+              : "テントの寝袋";
+        const coldWord =
+          weather === "snow" ? "雪の降る寒さ" : weather === "rain" ? "冷たい雨" : "冬の冷たい空気";
+        const targetRow = residents.find((r) => r.id === target) as ResidentRow;
+        const out = await genEventDialogue(ctx, {
+          participants: [targetRow, carrier],
+          situation: `${coldWord}の中、${downName}が外で寝てしまっている。気づいた${NAMES[carrier.id as ResidentId]}が、起こさないようにそっと背負って${destName}まで運んで寝かせてくれる場面。眠っている子は小さな寝言を1行、運ぶ子は心配と優しさの1行。重くしすぎず、ほのぼのと短く。`,
+          phase,
+          weather,
+          affinityNote: affinityNote(target, carrier.id),
+          fallback: {
+            narration: `${coldWord}の中、外で寝てしまった${downName}を、${NAMES[carrier.id as ResidentId]}が起こさないようにそっと背負って、${destName}まで運んでくれた。`,
+            lines: [
+              { speaker: target, text: pickLine(NAP_FALLBACKS[target as ResidentId]) },
+              { speaker: carrier.id, text: pickLine(CARRY_FALLBACKS[carrier.id as ResidentId]) },
+            ],
+          },
+        });
+        newEvents.push(
+          await addLog(
+            db,
+            "shelter",
+            `${downName}を${dest === "indoor" ? "おうち" : frontier && tentTierOf(kt) === 0 ? "仮小屋" : "テント"}に運んでくれた`,
+            out.narration,
+            out.lines,
+            [target, carrier.id],
+          ),
+        );
+        // Carried in out of the cold while asleep: remembered warmly.
+        await remember(db, target, {
+          actor: carrier.id,
+          text: `寒い中で外で寝てしまったとき、${NAMES[carrier.id as ResidentId]}に背負って運んでもらった`,
+          feeling: "ありがたい",
+          strength: 2,
+        });
+        await bumpAffinity(db, carrier.id, target, 4);
+        if (carrierStrained) carrier.energy = clamp(carrier.energy - 5);
+        carrier.mood = clamp(carrier.mood + 3);
+        await saveResident(db, carrier);
       }
     }
   }
@@ -7295,27 +12095,31 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         comforter = [...friends].sort((x, y) => affOf(y) - affOf(x))[0];
       }
       const cName = NAMES[crier.id as ResidentId];
-      const out = await genEventDialogue(ctx, {
-        participants: comforter ? [crier, comforter] : [crier],
-        situation: comforter
-          ? `${cName}は機嫌が限界まで落ちて、その場に座り込んで大泣きし始めた。同じ場所にいた${NAMES[comforter.id as ResidentId]}が駆け寄って、頭をなでたり、そばに座って寄り添ったりしてなぐさめる場面。${cName}の大泣きの泣き声を1行、なぐさめる側の優しい一言を1行。`
-          : `${cName}は機嫌が限界まで落ちて、その場に座り込んで一人で大泣きし始めた。近くには誰もいない。泣き声を1行だけ。`,
-        phase,
-        weather,
-        fallback: {
-          narration: comforter
-            ? `${cName}がその場に座り込んで大泣きし始めた。${NAMES[comforter.id as ResidentId]}がそばに駆け寄って、なぐさめている。`
-            : `${cName}がその場に座り込んで、一人で大泣きし始めた。`,
-          lines: comforter
-            ? [
-                { speaker: crier.id, text: CRY_FALLBACKS[crier.id as ResidentId] },
-                { speaker: comforter.id, text: CRY_COMFORT_FALLBACKS[comforter.id as ResidentId] },
-              ]
-            : [{ speaker: crier.id, text: CRY_FALLBACKS[crier.id as ResidentId] }],
-        },
-      });
+      const cryFallback = {
+        narration: comforter
+          ? `${cName}がその場に座り込んで大泣きし始めた。${NAMES[comforter.id as ResidentId]}がそばに駆け寄って、なぐさめている。`
+          : `${cName}がその場に座り込んで、一人で大泣きし始めた。`,
+        lines: comforter
+          ? [
+              lazyFixedLine(crier.id, CRY_FALLBACKS[crier.id as ResidentId]),
+              lazyFixedLine(comforter.id, CRY_COMFORT_FALLBACKS[comforter.id as ResidentId]),
+            ]
+          : [lazyFixedLine(crier.id, CRY_FALLBACKS[crier.id as ResidentId])],
+      };
+      const out =
+        Math.random() < CRY_FIXED_LINE_CHANCE
+          ? cryFallback
+          : await genEventDialogue(ctx, {
+              participants: comforter ? [crier, comforter] : [crier],
+              situation: comforter
+                ? `${cName}は機嫌が限界まで落ちて、その場に座り込んで大泣きし始めた。同じ場所にいた${NAMES[comforter.id as ResidentId]}が駆け寄って、頭をなでたり、そばに座って寄り添ったりしてなぐさめる場面。${cName}の大泣きの泣き声を1行、なぐさめる側の優しい一言を1行。`
+                : `${cName}は機嫌が限界まで落ちて、その場に座り込んで一人で大泣きし始めた。近くには誰もいない。泣き声を1行だけ。`,
+              phase,
+              weather,
+              fallback: cryFallback,
+            });
       const cryLine =
-        out.lines.find((l) => l.speaker === crier.id)?.text ?? CRY_FALLBACKS[crier.id as ResidentId];
+        out.lines.find((l) => l.speaker === crier.id)?.text ?? pickLine(CRY_FALLBACKS[crier.id as ResidentId]);
       misc.crySpans.push({
         id: crier.id,
         fromMs: nowMs,
@@ -7365,7 +12169,11 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
 
   const awake = residents.filter(
     (r) =>
-      !isAsleep(r.id) && !nappingNow.includes(r.id) && !readingNow.includes(r.id) && !cryingNow.includes(r.id),
+      !isAsleep(r.id) &&
+      !nappingNow.includes(r.id) &&
+      !restingNow.includes(r.id) &&
+      !readingNow.includes(r.id) &&
+      !cryingNow.includes(r.id),
   );
 
   // Awake residents grouped by where they actually are. Every
@@ -7510,6 +12318,104 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     }
   }
 
+  // --- pillow gifts: the discovery. The first tick that finds a
+  // resident AWAKE with gifts still waiting by their pillow fires
+  // the wake-up reaction: the pile's headline item is judged like
+  // a waking gift (the deterministic dislike floors included), the
+  // reaction is filed to the diary, remembered, and lands as a
+  // mood nudge (the items' own stat effects were already accounted
+  // by the legacy path when they were placed). One discovery per
+  // pile, however many items it holds.
+  for (const id of RESIDENT_IDS) {
+    const pile = misc.pillowGifts[id] ?? [];
+    if (pile.length === 0) continue;
+    if (isAsleep(id) || nappingNow.includes(id) || restingNow.includes(id)) continue;
+    misc.pillowGifts = { ...misc.pillowGifts, [id]: [] };
+    miscDirty = true;
+    const me = residentOf(id);
+    const myName = NAMES[id];
+    const headline = pillowHeadline(pile, id);
+    const summary = pillowSummary(pile);
+    const pre = classifyGift(headline.itemName, headline.isFood, id);
+    const review = await reviewGift(ctx, {
+      itemName: headline.itemName,
+      isFood: headline.isFood,
+      characterId: id,
+      pre,
+      me,
+      phase,
+      weather,
+      localDate: opts.localDate,
+    });
+    const floorReason = dislikeFloorOf(headline.itemName, id);
+    const alcohol = isAlcoholItem(headline.itemName);
+    const disliked = !alcohol && (floorReason !== null || review?.verdict === "disliked");
+    const liked = !disliked && (review?.verdict === "liked" || pre.favorite || alcohol);
+    const reason = floorReason ?? review?.reason ?? "";
+    const before = { mood: me.mood, bond: me.bond };
+    if (disliked) {
+      me.mood = clamp(me.mood - 8);
+      grantStatusFx(misc, id, "sulky", 3, headline.itemName);
+    } else if (liked) {
+      me.mood = clamp(me.mood + 6);
+      me.bond = clamp(me.bond + 2);
+    } else {
+      me.mood = clamp(me.mood + 3);
+    }
+    await saveResident(db, me);
+    await remember(db, id, {
+      actor: "sensei",
+      text: disliked
+        ? `起きたら枕元に苦手な「${headline.itemName}」が置いてあった`
+        : `起きたら枕元にせんせいからの贈り物「${headline.itemName}」が置いてあった`,
+      feeling: disliked ? "かなしい" : "うれしい",
+      strength: disliked || liked ? 2 : 1,
+    });
+    const wakeWord =
+      phase === "morning"
+        ? "朝、目を覚ますと"
+        : phase === "night"
+          ? "夜中に目を覚ますと"
+          : phase === "evening"
+            ? "夕方、目を覚ますと"
+            : "目を覚ますと";
+    const moodDelta = me.mood - before.mood;
+    const bondDelta = me.bond - before.bond;
+    const fxParts: string[] = [];
+    if (moodDelta !== 0) fxParts.push(`😊機嫌 ${moodDelta >= 0 ? `+${moodDelta}` : `${moodDelta}`}`);
+    if (bondDelta !== 0) fxParts.push(`🌸なつき +${bondDelta}`);
+    const fallbackLine = disliked
+      ? `…なんで、枕元に${headline.itemName}が…。せんせい…？`
+      : liked
+        ? `わぁ！枕元に${headline.itemName}！せんせいが置いてくれたんだ！ありがとう！`
+        : `あれ、枕元に${headline.itemName}が置いてある…せんせいが来てくれたんだ。ありがとう。`;
+    const out = await genEventDialogue(ctx, {
+      participants: [me],
+      situation:
+        `${myName}が眠っている間に、せんせいが枕元へ贈り物（${summary}）をそっと置いていった。${wakeWord}、その山に気づいた瞬間の場面。` +
+        (pile.length > 1 ? `贈り物は全部で${pile.length}個ある。` : "") +
+        (disliked
+          ? `中でも「${headline.itemName}」はこの子にとって苦手・複雑な気持ちになるもの。驚いて、しょんぼり・困惑した反応を1〜2行。審査メモ: ${reason}`
+          : liked
+            ? `中でも「${headline.itemName}」は嬉しいもの。驚いて喜ぶ反応を1〜2行。${reason ? `審査メモ: ${reason}` : ""}`
+            : `驚きと感謝の反応を1〜2行。${reason ? `審査メモ: ${reason}` : ""}`),
+      phase,
+      weather,
+      fallback: {
+        narration: `${wakeWord}、${myName}の枕元にせんせいからの贈り物（${summary}）が置いてあった。`,
+        lines: [{ speaker: id, text: review?.reaction ?? fallbackLine }],
+      },
+    });
+    const narration =
+      `${wakeWord}、${myName}の枕元にせんせいからの贈り物が置いてあった（${summary}）。` +
+      (reason ? `審査メモ: ${reason}。` : "") +
+      (disliked ? "ちょっとしょんぼりしてしまった。" : "") +
+      (fxParts.length > 0 ? `（${fxParts.join(" ")}）` : "");
+    newEvents.push(
+      await addLog(db, "gift", `🎁 ${myName}、枕元の贈り物に気づく`, narration, out.lines, [id]),
+    );
+  }
+
   // --- gift review: a finished book. When a reader's absorption
   // runs out, they may write their impression into the exchange
   // diary (the usual diary entry, kind "diary").
@@ -7592,7 +12498,6 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
           if (friend) {
             dream.comforted = true;
             miscDirty = true;
-            const fb = NIGHTMARE_FALLBACKS[dreamerAwake.id as ResidentId];
             const out = await genEventDialogue(ctx, {
               participants: [dreamerAwake, friend],
               situation: `朝。昨夜、少し怖い夢（悪夢）を見た${NAMES[dreamerAwake.id as ResidentId]}が、まだ少し元気がない。同じ場所にいた${NAMES[friend.id as ResidentId]}が心配して寄ってくる小さな場面。悪夢の内容は「${dream.narration}」。ほのぼのと短く2行。`,
@@ -7601,8 +12506,8 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
               fallback: {
                 narration: `${NAMES[dreamerAwake.id as ResidentId]}は昨夜の悪夢のせいで、朝から少し元気がない。${NAMES[friend.id as ResidentId]}が心配して、そっと寄ってきた。`,
                 lines: [
-                  { speaker: dreamerAwake.id, text: fb.line },
-                  { speaker: friend.id, text: DREAM_COMFORT_FALLBACKS[friend.id as ResidentId] },
+                  lazyBagLine(dreamerAwake.id, NIGHTMARE_POOLS[dreamerAwake.id as ResidentId], (fb) => fb.line),
+                  lazyFixedLine(friend.id, DREAM_COMFORT_FALLBACKS[friend.id as ResidentId]),
                 ],
               },
             });
@@ -7651,7 +12556,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
                     ? `朝の集まりで、${dream.ids.map((id) => NAMES[id as ResidentId]).join("と")}が「同じ夢を見た！」と大盛り上がりした。`
                     : `朝、${NAMES[(dreamersAwake[0] as ResidentRow).id as ResidentId]}が昨夜の夢の話をした。`,
                   lines: [
-                    ...dreamersAwake.map((r) => ({ speaker: r.id, text: DREAM_TALK_FALLBACKS[r.id as ResidentId] })),
+                    ...dreamersAwake.map((r) => ({ speaker: r.id, text: pickLine(DREAM_TALK_FALLBACKS[r.id as ResidentId]) })),
                     { speaker: (listeners[0] as ResidentRow).id, text: dream.shared ? "えっ、同じ夢！？すごい、夢の中で会ってたんだ！" : "へぇー！夢って不思議だね。" },
                   ],
                 },
@@ -7696,7 +12601,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
             weather,
             fallback: {
               narration: `${NAMES[writer.id as ResidentId]}が、せんせいからの返事を何度も読み返して嬉しそうにしていた。`,
-              lines: [{ speaker: writer.id, text: LETTER_REACTION_FALLBACKS[writer.id as ResidentId] }],
+              lines: [{ speaker: writer.id, text: pickLine(LETTER_REACTION_FALLBACKS[writer.id as ResidentId]) }],
             },
           });
           newEvents.push(
@@ -7758,7 +12663,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       weather,
       fallback: {
         narration: `${NAMES[finder.id as ResidentId]}が、庭で光っていた「${item.itemName}」を見つけて拾った。`,
-        lines: [{ speaker: finder.id, text: LOST_FIND_FALLBACKS[finder.id as ResidentId] }],
+        lines: [{ speaker: finder.id, text: pickLine(LOST_FIND_FALLBACKS[finder.id as ResidentId]) }],
       },
     });
     newEvents.push(
@@ -7821,9 +12726,13 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     const def = SEASONAL_EVENTS.find((d) => d.id === opts.forceKind?.slice("seasonal:".length));
     if (def) await fireSeasonal(def, true);
   } else if (phase !== "night" && misc.seasonalDay !== opts.localDate) {
-    const [, sm = 1, sd = 1] = opts.localDate.split("-").map(Number);
-    const def = SEASONAL_EVENTS.find((d) => d.match(sm, sd, weather, phase, buildStage));
-    if (def && hashStr(`${opts.localDate}|seasonal`) % 100 < 60) await fireSeasonal(def);
+    // The rites follow the garden calendar, read at sub-day
+    // resolution so day-keyed rites （七夕） can actually match;
+    // the 60% gate re-rolls per garden date, and the seasonalDay
+    // stamp still caps the rites at one per real day.
+    const gd = gardenNowOf(now);
+    const def = SEASONAL_EVENTS.find((d) => d.match(gd.month, gd.day, weather, phase, buildStage));
+    if (def && hashStr(`${gd.year}-${gd.month}-${gd.day}|seasonal`) % 100 < 60) await fireSeasonal(def);
   }
 
   // --- garden creatures: a butterfly / bird / pond frog visits on
@@ -7840,7 +12749,11 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
   // いい香り (a fragrant resident) draws the garden's creatures in.
   const fragrantDraw = awake.some((r) => hasStatusFx(misc, r.id, "fragrant")) ? 0.12 : 0.06;
   if (!creatureActive && (phase === "morning" || phase === "day") && weather === "sunny" && Math.random() < fragrantDraw) {
-    const kinds: CreatureKind[] = buildUnlocked(buildStage, "pond") ? ["butterfly", "bird", "frog"] : ["butterfly", "bird"];
+    const kinds: CreatureKind[] = sea
+      ? ["gull", "hermit", "crab"]
+      : desert
+        ? ["fennec", "lizard", "sandbird"]
+        : buildUnlocked(buildStage, "pond") ? ["butterfly", "bird", "frog"] : ["butterfly", "bird"];
     const kind = pick(kinds);
     misc.creatureKind = kind;
     misc.creatureUntil = now.getTime() + 20 * 60_000;
@@ -7858,15 +12771,15 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     miscDirty = true;
     const reactor = outdoorAwake.find((r) => r.id === "mitora") ?? pick(outdoorAwake);
     gainSkillXp(misc, reactor.id, "observing");
-    const c = CREATURES[creatureActive];
+    const c = creatureDef(creatureActive);
     const out = await genEventDialogue(ctx, {
       participants: [reactor],
-      situation: `庭に${c.name}がやってきた場面。${NAMES[reactor.id as ResidentId]}がその子の性格らしい反応（追いかける／じっと観察する／記録する／驚く等）をする短い一言を1行。生き物は言葉を話さない。`,
+      situation: `${sea ? "浜辺" : desert ? "泉のほとり" : "庭"}に${c.name}がやってきた場面。${NAMES[reactor.id as ResidentId]}がその子の性格らしい反応（追いかける／じっと観察する／記録する／驚く等）をする短い一言を1行。生き物は言葉を話さない。`,
       phase,
       weather,
       fallback: {
-        narration: `庭に、${c.name}がやってきた。`,
-        lines: [{ speaker: reactor.id, text: CREATURE_REACTION_FALLBACKS[reactor.id as ResidentId] }],
+        narration: `${sea ? "浜辺" : desert ? "泉のほとり" : "庭"}に、${c.name}がやってきた。`,
+        lines: [{ speaker: reactor.id, text: pickLine((sea ? SEASIDE_CREATURE_REACTION_FALLBACKS : desert ? DESERT_CREATURE_REACTION_FALLBACKS : CREATURE_REACTION_FALLBACKS)[reactor.id as ResidentId]) }],
       },
     });
     newEvents.push(
@@ -8190,13 +13103,13 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     const foods = [...new Set(eaten.map((e) => e.food).filter((f) => f !== ""))];
     const picked = eaten.some((e) => e.food === "");
     const what = [
-      ...foods.map((f) => (HAND_FISH.includes(f) || FISH_KINDS.includes(f) ? `手づかみの${f}` : f)),
+      ...foods.map((f) => (handFish.includes(f) || fishKinds.includes(f) ? `手づかみの${f}` : f)),
       ...(picked ? ["その場で摘んだ木の実"] : []),
     ].join("・");
     const names = eaters.map((r) => NAMES[r.id as ResidentId]).join("と");
     const out = await genEventDialogue(ctx, {
       participants: eaters,
-      situation: `開拓地にはまだ焚き火がないので、料理はできない。お腹が空いた${names}が、採ってきたもの（${what}）を火を通さずにそのまま食べる場面。木の実をかじったり、川の水で洗ってかぶりついたり、素朴だけれど「早く焚き火がほしいね」という気持ちも少しにじむ、短い会話を1〜2行。料理をした・焼いた・煮たとは絶対に書かない。`,
+      situation: `開拓地にはまだ焚き火がないので、料理はできない。お腹が空いた${names}が、採ってきたもの（${what}）を火を通さずにそのまま食べる場面。木の実をかじったり、${sea ? "潮だまりの水で洗って" : desert ? "泉の水で洗って" : "川の水で洗って"}かぶりついたり、素朴だけれど「早く焚き火がほしいね」という気持ちも少しにじむ、短い会話を1〜2行。料理をした・焼いた・煮たとは絶対に書かない。`,
       phase,
       weather,
       fallback: {
@@ -8254,8 +13167,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       // the safe stock — eaten first on wet days and in winter, last
       // otherwise. With nothing in store, whoever cooks picks wild
       // greens on the spot: a smaller meal, but never no meal.
-      const month = Number(opts.localDate.slice(5, 7));
-      const lean = weather !== "sunny" || month === 12 || month <= 2;
+      const lean = weather !== "sunny" || gardenDateOf(opts.localDate).season === "winter";
       const order: PantryKind[] = lean
         ? ["preserved", "fish", "forage", "crop"]
         : ["fish", "forage", "crop", "preserved"];
@@ -8275,8 +13187,8 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         menu = `${got.name}の串焼き`;
         // One fish on a skewer: a big fish feeds everyone present a
         // full portion; a small one is two portions, divided beyond.
-        servings = BIG_FISH.includes(got.name) ? 5 : 2;
-        stockNote = `川で釣れた${got.name}を使う。`;
+        servings = bigFish.includes(got.name) ? 5 : 2;
+        stockNote = sea ? `海で釣れた${got.name}を使う。` : desert ? `泉で釣れた${got.name}を使う。` : `川で釣れた${got.name}を使う。`;
       } else if (got.kind === "forage") {
         menu = `${got.name}の焚き火鍋`;
         stockNote = `採集してきた${got.name}を使う。`;
@@ -8296,7 +13208,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       const fishName = Math.random() < 0.75 ? await pantryTake(db, "fish") : null;
       if (fishName) {
         menu = `${fishName}の塩焼き定食`;
-        servings = BIG_FISH.includes(fishName) ? 5 : 2;
+        servings = bigFish.includes(fishName) ? 5 : 2;
         stockNote = `池で釣れた${fishName}を使う。`;
       } else {
         const cropName = Math.random() < 0.75 ? await pantryTake(db, "crop") : null;
@@ -8391,7 +13303,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
             await addLog(
               db, "cold", "風邪、治ってきた",
               `${NAMES[id as ResidentId]}は温かいごはんを食べて、風邪が治ってきたみたい。`,
-              [{ speaker: id, text: CURE_FALLBACKS[id as ResidentId] }],
+              [{ speaker: id, text: pickLine(CURE_FALLBACKS[id as ResidentId]) }],
               [id],
             ),
           );
@@ -8445,8 +13357,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         w: 2.6,
       });
     }
-    const month = Number(opts.localDate.slice(5, 7));
-    if (month === 12 || month <= 2) themeW("spot", 1.5); // cold months: the warm spot matters
+    if (gardenDateOf(opts.localDate).season === "winter") themeW("spot", 1.5); // garden winter: the warm spot matters
     if (group.loc === "outdoor") themeW("found", 1.6);
     else themeW("spot", 1.6);
     let triggerDef: FightTriggerDef = pool[0]?.def ?? { theme: "food", text: "最後の一口の取り合い" };
@@ -8641,21 +13552,19 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       });
       mediator.mood = clamp(mediator.mood - 6); await saveResident(db, mediator);
     }
-    await db.update(schema.worldState)
-      .set({
-        pendingReconcile: JSON.stringify({
-          a: a.id,
-          b: b.id,
-          shape,
-          theme,
-          trigger,
-          ...(mediator && (shape === "mediate" || shape === "mediate_mess")
-            ? { mediator: mediator.id }
-            : {}),
-          ...(teary ? { teary: teary.id } : {}),
-        }),
-      })
-      .where(eq(schema.worldState.id, 1));
+    await patchWorld(db, {
+      pendingReconcile: JSON.stringify({
+        a: a.id,
+        b: b.id,
+        shape,
+        theme,
+        trigger,
+        ...(mediator && (shape === "mediate" || shape === "mediate_mess")
+          ? { mediator: mediator.id }
+          : {}),
+        ...(teary ? { teary: teary.id } : {}),
+      }),
+    });
     didEvent = true;
     return true;
   };
@@ -8774,7 +13683,8 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     const rodBonus = frontier && !byHand ? (rodTier - 1) * 0.06 : 0;
     const floodBonus = riverFlood ? (byHand ? 0.05 : 0.15) : 0;
     const frontierBonus = frontier
-      ? (fortuneOn("fishing") ? 0.08 : 0) + (kt.gadgets.includes("簡易釣り針") && !byHand ? 0.03 : 0)
+      ? (fortuneOn("fishing") ? 0.08 : 0) + (kt.gadgets.includes("簡易釣り針") && !byHand ? 0.03 : 0) +
+        (lifeHas(kt, "pier") ? 0.06 : 0) // 川向こうの桟橋：糸が深いところまで届く
       : 0;
     const luckBonus =
       (misc.fx[fisher.id]?.luck ?? 0) * 0.04 +
@@ -8783,15 +13693,19 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       rodBonus +
       floodBonus +
       frontierBonus;
-    const shore = frontier ? (riverFlood ? "増水した川のほとり" : "川のほとり") : "池のほとり";
+    const shore = frontier
+      ? sea
+        ? riverFlood ? "満潮の浜辺" : "浜辺"
+        : riverFlood ? "増水した川のほとり" : "川のほとり"
+      : "池のほとり";
     gainSkillXp(misc, fisher.id, "fishing");
     for (const r of party) if (r.id !== fisher.id) gainSkillXp(misc, r.id, "fishing");
     miscDirty = true;
     const caught = forced ? true : rescue ? true : Math.random() < (byHand ? 0.3 : 0.68) + luckBonus;
     const fish = byHand
-      ? pick(HAND_FISH)
-      : forced ? pick(BIG_FISH) : rescue ? pick(SMALL_FISH) : pick(FISH_KINDS);
-    const big = byHand ? false : forced ? true : caught && !rescue && BIG_FISH.includes(fish) && Math.random() < 0.6;
+      ? pick(handFish)
+      : forced ? pick(bigFish) : rescue ? pick(smallFish) : pick(fishKinds);
+    const big = byHand ? false : forced ? true : caught && !rescue && bigFish.includes(fish) && Math.random() < 0.6;
     if (!forced) {
       const nextMisses = caught ? 0 : misc.fishMisses + 1;
       if (nextMisses !== misc.fishMisses) {
@@ -8806,7 +13720,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     for (const r of party) {
       if (r.id === fisher.id) continue;
       if (Math.random() < (byHand ? 0.3 : 0.5)) {
-        extraCatches.push({ by: r.id, fish: byHand ? pick(HAND_FISH) : pick(SMALL_FISH) });
+        extraCatches.push({ by: r.id, fish: byHand ? pick(handFish) : pick(smallFish) });
       }
     }
     const extraText =
@@ -8901,7 +13815,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         kt.milestones.firstFish = opts.localDate;
         ktDirty = true;
         newEvents.push(
-          await writeKaitakuJournal(ctx, db, kt, opts.localDate, "川で初めての一匹", byHand ? `${NAMES[fisher.id as ResidentId]}が川の浅瀬で、${fish}を手づかみでつかまえた。開拓地で最初の魚。` : `${NAMES[fisher.id as ResidentId]}が川で${fish}を釣り上げた。開拓地で最初の魚。`, phase, weather),
+          await writeKaitakuJournal(ctx, db, kt, opts.localDate, sea ? "海で初めての一匹" : desert ? "泉で初めての一匹" : "川で初めての一匹", byHand ? (sea ? `${NAMES[fisher.id as ResidentId]}が浜の浅瀬で、${fish}を手づかみでつかまえた。開拓地で最初の魚。` : desert ? `${NAMES[fisher.id as ResidentId]}が泉の浅瀬で、${fish}を手づかみでつかまえた。開拓地で最初の魚。` : `${NAMES[fisher.id as ResidentId]}が川の浅瀬で、${fish}を手づかみでつかまえた。開拓地で最初の魚。`) : (sea ? `${NAMES[fisher.id as ResidentId]}が海で${fish}を釣り上げた。開拓地で最初の魚。` : desert ? `${NAMES[fisher.id as ResidentId]}が泉で${fish}を釣り上げた。開拓地で最初の魚。` : `${NAMES[fisher.id as ResidentId]}が川で${fish}を釣り上げた。開拓地で最初の魚。`), phase, weather),
         );
       }
       fisher.mood = clamp(fisher.mood + 5);
@@ -8926,7 +13840,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         ktDirty = true;
         const first = extraCatches[0] as { by: string; fish: string };
         newEvents.push(
-          await writeKaitakuJournal(ctx, db, kt, opts.localDate, "川で初めての一匹", `${NAMES[first.by as ResidentId]}が川で${first.fish}を${byHand ? "手づかみでつかまえた" : "釣り上げた"}。開拓地で最初の魚。`, phase, weather),
+          await writeKaitakuJournal(ctx, db, kt, opts.localDate, sea ? "海で初めての一匹" : desert ? "泉で初めての一匹" : "川で初めての一匹", `${NAMES[first.by as ResidentId]}が${sea ? "海" : desert ? "泉" : "川"}で${first.fish}を${byHand ? "手づかみでつかまえた" : "釣り上げた"}。開拓地で最初の魚。`, phase, weather),
         );
       }
       for (const r of party) {
@@ -9099,7 +14013,17 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
   const doBuilding = async () => {
     // The building site is in the garden: every worker must be outside.
     if (buildStage >= activeProjects().length || phase === "night" || outdoorAwake.length === 0) return false;
+    // While a completion waits on its painting （移行ゲート）, the
+    // site stands finished: no more work sessions on it.
+    if (frontier && parseBgState(state.buildBg).gate) return false;
     const project = activeProjects()[buildStage] as BuildProject;
+    // おうちの段階開発: on a staged land (cycle 3+), work on the
+    // cabin slot is work on the house's current stage of growth —
+    // its own progress, its own share of the materials, its own
+    // celebration per stage (see celebrateHouseStage).
+    const stagedHouse =
+      frontier && houseStagedLand(kt) && project.key === "cabin" && houseStageOf(kt, buildStage) < HOUSE_STAGE_TOTAL;
+    const hsNow = stagedHouse ? houseStageOf(kt, buildStage) : 0;
     const workers = shuffle([...outdoorAwake]).slice(0, Math.min(outdoorAwake.length, 3));
     // 集中 (focus) and building skill make the work go a little faster.
     const focusBonus = workers.some((r) => hasStatusFx(misc, r.id, "focus")) ? 3 : 0;
@@ -9116,7 +14040,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       if (fortuneOn("building")) gain += 3;
       if (kt.gadgets.includes("木の滑車")) gain += 1;
       const before = { ...kt.materials };
-      gain = consumeForProgress(kt, buildStage, gain);
+      gain = stagedHouse ? consumeForHouseProgress(kt, gain) : consumeForProgress(kt, buildStage, gain);
       if (gain <= 0) return false;
       ktDirty = true;
       const used = MATERIAL_KEYS.filter((m) => before[m] > kt.materials[m]).map(
@@ -9126,13 +14050,61 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     }
     for (const w of workers) gainSkillXp(misc, w.id, "building");
     miscDirty = true;
-    const calc = calcProgress(buildStage, buildProgress, gain);
-    buildStage = calc.stage;
-    buildProgress = calc.progress;
-    const completed = calc.done[0];
-    if (completed) {
+    // おうちの段階開発: the gain lands on the current house stage.
+    // Finishing stage 1 or 2 celebrates that stage and rolls the
+    // overflow into the next; finishing stage 3 completes the cabin
+    // project itself, through the ordinary calc + painting gate.
+    let calc = calcProgress(buildStage, buildProgress, gain);
+    let completed = calc.done[0];
+    let houseDoneStage = -1;
+    if (stagedHouse) {
+      const total = buildProgress + gain;
+      if (total < 100) {
+        calc = { stage: buildStage, progress: total, done: [] };
+        completed = undefined;
+      } else if (hsNow < HOUSE_STAGE_TOTAL - 1) {
+        houseDoneStage = hsNow;
+        kt.houseStage = hsNow + 1;
+        ktDirty = true;
+        calc = { stage: buildStage, progress: total - 100, done: [] };
+        completed = undefined;
+      } else {
+        kt.houseStage = HOUSE_STAGE_TOTAL;
+        ktDirty = true;
+        calc = calcProgress(buildStage, 100, total - 100);
+        completed = calc.done[0];
+      }
+    }
+    // 移行ゲート: a frontier completion whose next-stage painting is
+    // not yet adopted + anchor-measured holds the stage — the work
+    // is done (progress rests at 100, the session logs as work) and
+    // processStageGates performs the transition, celebration
+    // included, once the picture is ready.
+    let gated = false;
+    if (completed && frontier && !paintingGateReady(parseBgState(state.buildBg), gidOf(buildStage + 1))) {
+      gated = true;
+      const bgT = parseBgState(state.buildBg);
+      bgT.gate = { toGid: gidOf(buildStage + 1) };
+      queueGatePainting(bgT, gidOf(buildStage + 1));
+      await patchWorld(db, { buildBg: JSON.stringify(bgT) });
+      buildProgress = 100; // buildStage stays where it was
+    }
+    if (completed && !gated) {
+      buildStage = calc.stage;
+      buildProgress = calc.progress;
       await celebrateCompletion(ctx, db, completed, workers, phase, weather, frontier ? kt : undefined, opts.localDate);
+    } else if (houseDoneStage >= 0) {
+      // おうちの段階開発: a house stage finished — celebrate the
+      // stage (the celebration handles the builders' mood/energy,
+      // like a completion does) and keep building the next one.
+      buildStage = calc.stage;
+      buildProgress = calc.progress;
+      await celebrateHouseStage(ctx, db, kt, houseDoneStage, workers, phase, weather, opts.localDate);
     } else {
+      if (!gated) {
+        buildStage = calc.stage;
+        buildProgress = calc.progress;
+      }
       const w0 = workers[0] as ResidentRow;
       const w1 = workers[1];
       const workLine = (r: ResidentRow, carry: boolean): string => {
@@ -9147,13 +14119,18 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         if (r.id === "mozuku") return "トントントン…形になってきたー！";
         return "トントン…形になってきましたね。";
       };
+      const hsDef = stagedHouse ? houseStageDef(hsNow) : null;
       const out = await genEventDialogue(ctx, {
         participants: workers,
-        situation: `「${project.name}」を作る工事の場面。材料を運んだり、トントンと打ち付けたり、測ったり。完成までの進み具合は${buildProgress}%くらい。働く手応えと、完成したら何ができるかのワクワクを込めて、短い会話を2行ほど。`,
+        situation: hsDef
+          ? `開拓地で「${project.name}」を段階的に作る工事の場面。今は${hsNow + 1}段階目の「${hsDef.name}」を作っている（${hsDef.desc}）。材料を運んだり、トントンと打ち付けたり、測ったり。この段階の進み具合は${buildProgress}%くらい。働く手応えと、おうちが一段ずつ育っていくワクワクを込めて、短い会話を2行ほど。`
+          : `「${project.name}」を作る工事の場面。材料を運んだり、トントンと打ち付けたり、測ったり。完成までの進み具合は${buildProgress}%くらい。働く手応えと、完成したら何ができるかのワクワクを込めて、短い会話を2行ほど。`,
         phase,
         weather,
         fallback: {
-          narration: `${workers.map((r) => NAMES[r.id as ResidentId]).join("と")}が${project.name}の工事をしている。進み具合は${buildProgress}%くらいだ。`,
+          narration: hsDef
+            ? `${workers.map((r) => NAMES[r.id as ResidentId]).join("と")}が${project.name}の${hsDef.name}を作っている。この段階の進み具合は${buildProgress}%くらいだ。`
+            : `${workers.map((r) => NAMES[r.id as ResidentId]).join("と")}が${project.name}の工事をしている。進み具合は${buildProgress}%くらいだ。`,
           lines: [
             { speaker: w0.id, text: workLine(w0, true) },
             ...(w1 ? [{ speaker: w1.id, text: workLine(w1, false) }] : []),
@@ -9161,7 +14138,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         },
       });
       newEvents.push(
-        await addLog(db, "building", `工事中：${project.name}（${buildProgress}%）`, `${out.narration}${usedNote}`, out.lines, workers.map((r) => r.id)),
+        await addLog(db, "building", hsDef ? `工事中：${project.name}・${hsDef.name}（${buildProgress}%）` : `工事中：${project.name}（${buildProgress}%）`, `${out.narration}${usedNote}`, out.lines, workers.map((r) => r.id)),
       );
       for (const r of workers) {
         r.energy = clamp(r.energy - 4);
@@ -9169,6 +14146,103 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         await saveResident(db, r);
       }
     }
+    didEvent = true;
+    return true;
+  };
+
+  // ---- 暮らしの工事 (on a completed frontier land): the adopted
+  // life work advances with the same loop as a frontier project —
+  // up to three awake residents, the stock permitting, recorded as
+  // an in-progress building note, and on completion the facility
+  // joins the land for good (celebrateLifeCompletion).
+  const doLifeBuilding = async (): Promise<boolean> => {
+    if (!frontier || phase === "night" || outdoorAwake.length === 0 || !kt.lifeCurrent) return false;
+    const def = lifeDef(kt.lifeCurrent.key);
+    if (!def) {
+      kt.lifeCurrent = null;
+      ktDirty = true;
+      return false;
+    }
+    const workers = shuffle([...outdoorAwake]).slice(0, Math.min(outdoorAwake.length, 3));
+    const focusBonus = workers.some((r) => hasStatusFx(misc, r.id, "focus")) ? 3 : 0;
+    const skillBonus = Math.max(0, ...workers.map((r) => skillLevel(misc, r.id, "building")));
+    // The workbench stands on a completed land (+6, as for projects).
+    let gain = 14 + Math.floor(Math.random() * 7) + 6 + focusBonus + skillBonus;
+    if (workers.some((r) => r.id === "mekabu")) gain += 2;
+    if (fortuneOn("building")) gain += 3;
+    if (kt.gadgets.includes("木の滑車")) gain += 1;
+    if (lifeHas(kt, "workshop")) gain += 3; // 工房の拡張：工事がはかどる
+    const before = { ...kt.materials };
+    gain = Math.min(gain, consumeForLifeProgress(kt, gain));
+    if (gain <= 0) return false;
+    ktDirty = true;
+    const used = MATERIAL_KEYS.filter((m) => before[m] > kt.materials[m]).map(
+      (m) => `${MATERIAL_META[m].label}${before[m] - kt.materials[m]}`,
+    );
+    const usedNote = used.length > 0 ? `（${used.join("・")}を使った）` : "";
+    for (const w of workers) gainSkillXp(misc, w.id, "building");
+    miscDirty = true;
+    const done = kt.lifeCurrent.progress + gain >= 100;
+    if (!done) {
+      kt.lifeCurrent.progress += gain;
+      const w0 = workers[0] as ResidentRow;
+      const out = await genEventDialogue(ctx, {
+        participants: workers,
+        situation: `開拓が完了した土地で、暮らしの工事「${def.name}」を作っている場面。${def.desc}。材料を運んだり、トントンと打ち付けたり、測ったり。進み具合は${kt.lifeCurrent.progress}%くらい。働く手応えと完成へのワクワクを込めて、短い会話を2行ほど。`,
+        phase, weather,
+        fallback: {
+          narration: `${workers.map((r) => NAMES[r.id as ResidentId]).join("と")}が${def.name}の工事をしている。進み具合は${kt.lifeCurrent.progress}%くらいだ。`,
+          lines: [{ speaker: w0.id, text: w0.id === "mekabu" ? "よいしょ！材料運ぶの、ぼくに任せて！" : w0.id === "mozuku" ? "よいしょー！材料運ぶの、もづくに任せてー！" : w0.id === "rakasha" ? "よいしょ…材料、落とさないように運びますね。" : w0.id === "mitora" ? "よいしょ！材料運び、探検みたいで楽しい！" : "…よいしょ。運ぶのも、作るのも、どちらも大事。" }],
+        },
+      });
+      newEvents.push(
+        await addLog(db, "building", `工事中：${def.name}（${kt.lifeCurrent.progress}%）`, `${out.narration}${usedNote}`, out.lines, workers.map((r) => r.id)),
+      );
+      for (const r of workers) {
+        r.energy = clamp(r.energy - 4);
+        r.mood = clamp(r.mood + 3);
+        await saveResident(db, r);
+      }
+      didEvent = true;
+      return true;
+    }
+    kt.lifeDone.push(def.key);
+    kt.lifeCurrent = null;
+    kt.lifeNextAt = Date.now() + LIFE_PAUSE_AFTER_COMPLETE_MS;
+    await celebrateLifeCompletion(ctx, db, def, workers, phase, weather, kt, opts.localDate);
+    didEvent = true;
+    return true;
+  };
+
+  // ---- 露天風呂 (a completed 暮らしの工事 facility): on a fine
+  // evening, residents who slept outdoors last night soak in the
+  // open-air bath and come out with 「あったか」 — the same status
+  // foundation as the campfire, warmed by the water this time.
+  const doBath = async (): Promise<boolean> => {
+    if (!frontier || !lifeHas(kt, "onsen")) return false;
+    const bathers = outdoorAwake.filter((r) => sleepSpots[r.id] === "outdoor");
+    if (bathers.length < 2) return false;
+    const crew = bathers.slice(0, 4);
+    for (const r of crew) {
+      grantStatusFx(misc, r.id, "warm", 3, "露天風呂");
+      r.mood = clamp(r.mood + 6);
+      r.energy = clamp(r.energy + 2);
+      await saveResident(db, r);
+    }
+    miscDirty = true;
+    const out = await genEventDialogue(ctx, {
+      participants: crew,
+      situation: `夕方、川辺の露天風呂に浸かっている場面。星が見え始めた空の下、湯気の中でほっと一息。あったかくて気持ちいい、短い会話を2〜3行。`,
+      phase, weather,
+      fallback: {
+        narration: `${crew.map((r) => NAMES[r.id as ResidentId]).join("と")}が、露天風呂にゆっくり浸かった。湯気の向こうに、星が見え始めた。`,
+        lines: [
+          { speaker: (crew[0] as ResidentRow).id, text: "はぁ〜…あったかい…。星も見えてきたね。" },
+          ...((crew[1] as ResidentRow | undefined) ? [{ speaker: (crew[1] as ResidentRow).id, text: "体がぽかぽかする…。いいお風呂だね。" }] : []),
+        ],
+      },
+    });
+    newEvents.push(await addLog(db, "bath", "♨️ 露天風呂", out.narration, out.lines, crew.map((r) => r.id)));
     didEvent = true;
     return true;
   };
@@ -9273,8 +14347,8 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     // something that has to wait for the fire).
     const early = !buildUnlocked(buildStage, "bonfire");
     const items = early
-      ? Array.from({ length: n }, () => (Math.random() < 0.8 ? pick(EARLY_FORAGE) : pick(FORAGE_KINDS)))
-      : shuffle([...FORAGE_KINDS]).slice(0, n);
+      ? Array.from({ length: n }, () => (Math.random() < 0.8 ? pick(earlyForage) : pick(forageKinds)))
+      : shuffle([...forageKinds]).slice(0, n);
     for (const it of items) await pantryAdd(db, it, "forage");
     const haulLabel = [...new Set(items)]
       .map((it) => {
@@ -9284,21 +14358,31 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       .join("・");
     for (const r of foragers) gainSkillXp(misc, r.id, "observing");
     miscDirty = true;
-    const where = farCut ? "川のこちら側" : riverFlood ? "丸太橋を渡った対岸の森" : pick(["森のはずれ", "川向こうの斜面", "岩場の陰"]);
+    const where = sea
+      ? farCut ? "浜のこちら側" : riverFlood ? "桟橋を渡った入江の向こう岸" : pick(["岩場の陰", "岬のふもと", "浜の奥"])
+      : desert
+        ? farCut ? "泉のこちら側" : riverFlood ? "水路を渡った砂丘の向こう" : pick(["ヤシの林", "遺跡の岩陰", "泉のほとり"])
+        : farCut ? "川のこちら側" : riverFlood ? "丸太橋を渡った対岸の森" : pick(["森のはずれ", "川向こうの斜面", "岩場の陰"]);
+    const farCutNote = sea
+      ? "潮が満ちていて、向こう岸の採集場には渡れなかった。"
+      : desert
+        ? "砂嵐が吹いていて、砂丘の向こうの採集場には行けなかった。"
+        : "雨のあとで川が増水していて、対岸の採集場には渡れなかった。";
+    const farCutShort = sea ? "満潮で向こう岸には渡れず、こちら側だけでの採集になった。" : desert ? "砂嵐で砂丘の向こうには行けず、こちら側だけでの採集になった。" : "増水で対岸には渡れず、こちら側だけでの採集になった。";
     const foragerNames = foragers.map((r) => NAMES[r.id as ResidentId]).join("と");
     const out = await genEventDialogue(ctx, {
       participants: foragers,
       situation:
         foragers.length > 1
-          ? `${foragerNames}が${where}で、みんなで採集をしている場面。${haulLabel}を見つけて、それぞれのかごに入れた。${farCut ? "雨のあとで川が増水していて、対岸の採集場には渡れなかった。" : ""}にぎやかな短い会話を1〜2行。`
-          : `${NAMES[forager.id as ResidentId]}が${where}で採集をしている場面。${haulLabel}を見つけてかごに入れた。${farCut ? "雨のあとで川が増水していて、対岸の採集場には渡れなかった。" : ""}その子らしい短い一言を1行。`,
+          ? `${foragerNames}が${where}で、みんなで採集をしている場面。${haulLabel}を見つけて、それぞれのかごに入れた。${farCut ? farCutNote : ""}にぎやかな短い会話を1〜2行。`
+          : `${NAMES[forager.id as ResidentId]}が${where}で採集をしている場面。${haulLabel}を見つけてかごに入れた。${farCut ? farCutNote : ""}その子らしい短い一言を1行。`,
       phase,
       weather,
       fallback: {
         narration:
           foragers.length > 1
-            ? `${foragerNames}が${where}で${haulLabel}を採ってきた。${farCut ? "増水で対岸には渡れず、こちら側だけでの採集になった。" : ""}`
-            : `${NAMES[forager.id as ResidentId]}が${where}で${haulLabel}を採ってきた。${farCut ? "増水で対岸には渡れず、こちら側だけでの採集になった。" : ""}`,
+            ? `${foragerNames}が${where}で${haulLabel}を採ってきた。${farCut ? farCutShort : ""}`
+            : `${NAMES[forager.id as ResidentId]}が${where}で${haulLabel}を採ってきた。${farCut ? farCutShort : ""}`,
         lines: [{ speaker: forager.id, text: `${items[0]}、見つけた！今夜のごはんにしよう。` }],
       },
     });
@@ -9316,10 +14400,10 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
   const mekabuRelicReaction = async (relicName: string, finder?: ResidentRow) => {
     const mekabu = residentOf("mekabu");
     const cast = finder && finder.id !== "mekabu" ? [mekabu, finder] : [mekabu];
-    const relic = RELICS.find((r) => r.name === relicName);
+    const relic = [...RELICS, ...SEA_RELICS, ...DESERT_RELICS].find((r) => r.name === relicName);
     const out = await genEventDialogue(ctx, {
       participants: cast,
-      situation: `洞窟の奥から出てきた分割界の昔の遺物「${relicName}」（${relic?.desc ?? "古い機械のかけら"}）を見て、工具と分解が大好きなめかぶが目を輝かせて大喜びする場面。サングラスの奥でも分かるくらい興奮して、仕組みを想像したり分解したがったりする。めかぶの一人称は必ず「ぼく」。2行ほど。`,
+      situation: `探検で見つかった昔の遺物「${relicName}」（${relic?.desc ?? "古い機械のかけら"}）を見て、工具と分解が大好きなめかぶが目を輝かせて大喜びする場面。サングラスの奥でも分かるくらい興奮して、仕組みを想像したり分解したがったりする。めかぶの一人称は必ず「ぼく」。2行ほど。`,
       phase,
       weather,
       fallback: {
@@ -9377,51 +14461,67 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     let relic: { name: string; desc: string } | null = null;
     let find: { name: string; kind: string } | null = null;
     if (depth >= 3) {
-      const unseen = RELICS.filter((r) => !kt.relics.some((k) => k.name === r.name));
+      const unseen = relicPool.filter((r) => !kt.relics.some((k) => k.name === r.name));
       if (unseen.length > 0 && (forced || Math.random() < 0.3)) relic = pick(unseen);
-      else if (Math.random() < 0.3) find = Math.random() < 0.5 ? { name: pick(CAVE_GEMS), kind: "gem" } : { name: pick(CAVE_FOSSILS), kind: "fossil" };
+      else if (Math.random() < 0.3) find = caveFinds ? pick(caveFinds) : Math.random() < 0.5 ? { name: pick(CAVE_GEMS), kind: "gem" } : { name: pick(CAVE_FOSSILS), kind: "fossil" };
     } else if (depth === 2 && Math.random() < 0.12) {
-      find = Math.random() < 0.4 ? { name: pick(CAVE_GEMS), kind: "gem" } : { name: pick(CAVE_FOSSILS), kind: "fossil" };
+      find = caveFinds ? pick(caveFinds) : Math.random() < 0.4 ? { name: pick(CAVE_GEMS), kind: "gem" } : { name: pick(CAVE_FOSSILS), kind: "fossil" };
     }
     const firstDepth = depth > kt.deepest;
     kt.deepest = Math.max(kt.deepest, depth);
     if (relic) kt.relics.push({ name: relic.name, desc: relic.desc, day: opts.localDate, by: (party[0] as ResidentRow).id });
     if (find) {
       kt.finds.push({ name: find.name, kind: find.kind, day: opts.localDate, by: (party[0] as ResidentRow).id });
-      await itemBoxAdd(db, find.name, { foundBy: (party[0] as ResidentRow).id, foundWhere: "洞窟" });
+      await itemBoxAdd(db, find.name, { foundBy: (party[0] as ResidentRow).id, foundWhere: sea ? (depth >= 3 ? "沖の沈船" : "海食洞窟") : desert ? (depth >= 3 ? "遺跡の星図の間" : "遺跡の発掘坑") : "洞窟" });
     }
     ktDirty = true;
     for (const r of party) gainSkillXp(misc, r.id, "observing");
     miscDirty = true;
-    const layer = CAVE_LAYER_LABEL[depth] ?? "入口";
+    const layer = caveLayerLabel[depth] ?? "入口";
+    // 海辺の入江: the deepest slot is not a deeper cave — it is the
+    // boat trip from the pier out to the sunken ship offshore.
+    // 砂漠とオアシスの土地: the cave is the ruins' excavation pit,
+    // and its layers are the ruins' own rooms （入口の広間／祭壇の
+    // 間／星図の間）.
+    const boatTrip = sea && depth >= 3;
+    const caveName = sea ? "海食洞窟" : desert ? "遺跡の発掘坑" : "洞窟";
+    const layerLabel = boatTrip ? "沖の沈船" : sea && depth === 2 ? "海食洞窟の鉱脈層" : layer;
     const haul = MATERIAL_KEYS.filter((m) => (got[m] ?? 0) > 0).map((m) => `${MATERIAL_META[m].label}${got[m]}`).join("・");
     const extra = relic
-      ? `そして奥の遺物スポットで、分割界の昔の遺物「${relic.name}」（${relic.desc}）を掘り当てた！`
+      ? boatTrip
+        ? `そして沈船の船倉で、昔の船の遺物「${relic.name}」（${relic.desc}）を引き揚げた！`
+        : desert
+          ? `そして星図の間で、古代の遺物「${relic.name}」（${relic.desc}）を掘り当てた！`
+          : `そして奥の遺物スポットで、分割界の昔の遺物「${relic.name}」（${relic.desc}）を掘り当てた！`
       : find
         ? `岩の割れ目から「${find.name}」も見つかった。`
         : "";
     const out = byHand ? await genEventDialogue(ctx, {
       participants: party,
-      situation: `開拓地にはまだツルハシがないので、${party.map((r) => NAMES[r.id as ResidentId]).join("と")}が洞窟の入口あたりと川原で、手ごろな石を拾い集めてきた場面。${haul}を持ち帰った。掘ったとは書かない。「道具ができたら奥まで行こう」というワクワクを込めた短い会話を1〜2行。`,
+      situation: `開拓地にはまだツルハシがないので、${party.map((r) => NAMES[r.id as ResidentId]).join("と")}が${sea ? "海食洞窟の入口あたりと浜辺" : desert ? "遺跡の入口の広間あたりと泉のほとり" : "洞窟の入口あたりと川原"}で、手ごろな石を拾い集めてきた場面。${haul}を持ち帰った。掘ったとは書かない。「道具ができたら奥まで行こう」というワクワクを込めた短い会話を1〜2行。`,
       phase,
       weather,
       fallback: {
-        narration: `${party.map((r) => NAMES[r.id as ResidentId]).join("と")}が洞窟の入口と川原で石を拾い集めて、${haul}を持ち帰った。ツルハシができたら、もっと奥へ行ける。`,
+        narration: `${party.map((r) => NAMES[r.id as ResidentId]).join("と")}が${sea ? "海食洞窟の入口と浜辺" : desert ? "遺跡の入口の広間と泉のほとり" : "洞窟の入口と川原"}で石を拾い集めて、${haul}を持ち帰った。ツルハシができたら、もっと奥へ行ける。`,
         lines: [{ speaker: (party[0] as ResidentRow).id, text: (party[0] as ResidentRow).id === "mekabu" ? "石、重いけどぼくに任せて！いっぱい運ぶよ！" : "手ごろな石、見つけた！道具ができたら、奥も探検しようね。" }],
       },
     }) : await genEventDialogue(ctx, {
       participants: party,
-      situation: `${party.map((r) => NAMES[r.id as ResidentId]).join("と")}が開拓地の洞窟に探検に出かけて、${layer}${depth === 3 ? "（地底湖がしずかに光る最深部）" : depth === 2 ? "（松明に照らされた鉱脈層）" : "（ひんやりした入口あたり）"}まで行って戻ってきた場面。${TOOL_TIER_LABEL[pickT]}のツルハシで掘って、${haul}を持ち帰った。${extra}ドキドキとワクワクの短い会話を2行ほど。`,
+      situation: boatTrip
+        ? `${party.map((r) => NAMES[r.id as ResidentId]).join("と")}が桟橋から小舟を漕いで、沖に沈む古い船（沈船）まで探検に出かけて戻ってきた場面。沈船の引き揚げ品や集めた${haul}を持ち帰った。${extra}波に揺られながらのドキドキとワクワクの短い会話を2行ほど。`
+        : `${party.map((r) => NAMES[r.id as ResidentId]).join("と")}が開拓地の${caveName}に探検に出かけて、${layer}${depth === 3 ? (desert ? "（古代の星図板が眠る最深部）" : "（地底湖がしずかに光る最深部）") : depth === 2 ? (desert ? "（松明に照らされた祭壇の間）" : "（松明に照らされた鉱脈層）") : "（ひんやりした入口あたり）"}まで行って戻ってきた場面。${TOOL_TIER_LABEL[pickT]}のツルハシで掘って、${haul}を持ち帰った。${extra}ドキドキとワクワクの短い会話を2行ほど。`,
       phase,
       weather,
       fallback: {
-        narration: `${party.map((r) => NAMES[r.id as ResidentId]).join("と")}が洞窟の${layer}まで探検して、${haul}を持ち帰った。${extra}`,
+        narration: boatTrip
+          ? `${party.map((r) => NAMES[r.id as ResidentId]).join("と")}が小舟で沖の沈船まで探検して、${haul}を持ち帰った。${extra}`
+          : `${party.map((r) => NAMES[r.id as ResidentId]).join("と")}が${caveName}の${layer}まで探検して、${haul}を持ち帰った。${extra}`,
         lines: [
-          { speaker: (party[0] as ResidentRow).id, text: depth >= 3 ? "地底湖、きれいだった…！また行こうね！" : "ひんやりしてたー！石、いっぱい掘れたよ！" },
+          { speaker: (party[0] as ResidentRow).id, text: boatTrip ? "沈船、すごかった…！波に揺られたけど、また行こうね！" : depth >= 3 ? (desert ? "星図の間、すごかった…！また行こうね！" : "地底湖、きれいだった…！また行こうね！") : "ひんやりしてたー！石、いっぱい掘れたよ！" },
         ],
       },
     });
-    newEvents.push(await addLog(db, "cave", byHand ? `石拾い（洞窟の入口）：${haul}` : `洞窟探検（${layer}）：${haul}${relic ? `・遺物「${relic.name}」` : find ? `・${find.name}` : ""}`, out.narration, out.lines, party.map((r) => r.id)));
+    newEvents.push(await addLog(db, "cave", byHand ? `石拾い（${caveName}の入口）：${haul}` : boatTrip ? `沖の沈船探検：${haul}${relic ? `・遺物「${relic.name}」` : find ? `・${find.name}` : ""}` : `${caveName}探検（${layerLabel}）：${haul}${relic ? `・遺物「${relic.name}」` : find ? `・${find.name}` : ""}`, out.narration, out.lines, party.map((r) => r.id)));
     for (const r of party) {
       r.energy = clamp(r.energy - 6);
       r.mood = clamp(r.mood + 3);
@@ -9430,14 +14530,14 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     if (firstDepth && depth >= 2) {
       kt.milestones[`depth${depth}`] = opts.localDate;
       newEvents.push(
-        await writeKaitakuJournal(ctx, db, kt, opts.localDate, depth === 3 ? "洞窟の最深部へ" : "洞窟の鉱脈層へ", depth === 3 ? "鉄のツルハシと坑道のおかげで、地底湖のある最深部までたどり着いた。" : "松明を灯して、鉱石の光る鉱脈層まで進めた。", phase, weather),
+        await writeKaitakuJournal(ctx, db, kt, opts.localDate, boatTrip ? "沖の沈船へ" : depth === 3 ? (desert ? "遺跡の星図の間へ" : "洞窟の最深部へ") : sea ? "海食洞窟の鉱脈層へ" : desert ? "遺跡の祭壇の間へ" : "洞窟の鉱脈層へ", boatTrip ? "桟橋から小舟を漕いで、沖に沈む古い船までたどり着いた。" : depth === 3 ? (desert ? "鉄のツルハシと遺跡の整備のおかげで、星図の間までたどり着いた。" : "鉄のツルハシと坑道のおかげで、地底湖のある最深部までたどり着いた。") : `松明を灯して、${caveName}の${desert ? "祭壇の間" : "鉱石の光る鉱脈層"}まで進めた。`, phase, weather),
       );
     }
     if (relic) {
       if (!kt.milestones.firstRelic) {
         kt.milestones.firstRelic = opts.localDate;
         newEvents.push(
-          await writeKaitakuJournal(ctx, db, kt, opts.localDate, "初めての遺物", `洞窟の最深部で、分割界の昔の遺物「${relic.name}」が見つかった。`, phase, weather),
+          await writeKaitakuJournal(ctx, db, kt, opts.localDate, "初めての遺物", sea ? `沖の沈船で、昔の船の遺物「${relic.name}」が見つかった。` : desert ? `遺跡の星図の間で、古代の遺物「${relic.name}」が見つかった。` : `洞窟の最深部で、分割界の昔の遺物「${relic.name}」が見つかった。`, phase, weather),
         );
       }
       const mekabuHere = !isAsleep("mekabu") && awake.some((r) => r.id === "mekabu") && awakeLocOf("mekabu") === "outdoor";
@@ -9499,8 +14599,11 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     const fresh = rows.filter((r) => (r.kind === "fish" || r.kind === "forage") && r.qty >= 2);
     if (fresh.length === 0) return false;
     const row = pick(fresh);
-    const n = Math.min(2, row.qty - 1);
-    for (let i = 0; i < n; i++) await pantryTake(db, row.kind as PantryKind);
+    const n = Math.min(lifeHas(kt, "dryroof") ? 3 : 2, row.qty - 1);
+    // Take the n units from THIS row (n ≤ qty - 1, so it stays): a
+    // pantryTake(kind) here took the first row of the kind instead —
+    // another fish/forage item vanished while this one barely moved.
+    await db.update(schema.pantry).set({ qty: row.qty - n }).where(eq(schema.pantry.id, row.id));
     const preservedName = row.kind === "fish" ? (Math.random() < 0.5 ? `${row.itemName}の干物` : `${row.itemName}の燻製`) : `干し${row.itemName}`;
     await pantryAdd(db, preservedName, "preserved", n);
     const maker = outdoorAwake.find((r) => r.id === "rakasha") ?? pick(outdoorAwake);
@@ -9844,7 +14947,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       const helper =
         outdoorAwake.find((r) => r.id !== "rakasha") ?? awake.find((r) => r.id !== "rakasha");
       const cast = helper ? [rakasha, helper] : [rakasha];
-      const [stDesign] = await db.select().from(schema.worldState).limit(1);
+      const stDesign = await loadWorld(db);
       const campDesign = parseDesigns(stDesign?.buildDesigns)[String(gidOf(0))];
       const tentOut = await genEventDialogue(ctx, {
         participants: cast,
@@ -9889,6 +14992,169 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     return spinThreadStep(rakasha);
   };
 
+  // --- 醸造: もづく builds 醸造樽 at the workbench first
+  // (wood 10 + clay 2 each — the state step is applyBrewStep,
+  // shared with the talk ask). Up to three barrels stand, and each
+  // free barrel takes its own batch from the pantry: beer from the
+  // field's wheat, a tonic from foraged greens. A batch ferments
+  // overnight; the finish beat below bottles it into the item box
+  // the next day. buildBarrel is the explicit 「醸造樽を作って」
+  // ask: another barrel, or an honest nothing at the cap.
+  const doBrew = async (want: BrewDrink | null = null, buildBarrel = false) => {
+    if (!frontier || phase === "night" || !buildUnlocked(buildStage, "workbench")) return false;
+    const brewer =
+      outdoorAwake.find((r) => r.id === "mozuku") ??
+      outdoorAwake.find((r) => r.id === "rakasha") ??
+      (outdoorAwake.length > 0 ? pick(outdoorAwake) : undefined);
+    if (!brewer) return false;
+    const res = await applyBrewStep(db, kt, want, opts.localDate, brewer.id, buildBarrel);
+    if (
+      res.type === "shortMaterials" ||
+      res.type === "barrelsFull" ||
+      res.type === "allFermenting" ||
+      res.type === "shortIngredients"
+    ) {
+      return false;
+    }
+    ktDirty = true;
+    gainSkillXp(misc, brewer.id, "building");
+    miscDirty = true;
+    if (res.type === "barrel") {
+      const helper = outdoorAwake.find((r) => r.id !== brewer.id);
+      const cast = helper ? [brewer, helper] : [brewer];
+      const nth = res.count > 1 ? `${res.count}つ目の` : "";
+      const out = await genEventDialogue(ctx, {
+        participants: cast,
+        situation: `開拓地の作業台で、${NAMES[brewer.id as ResidentId]}が木の板を組んで粘土で継ぎ目を埋め、飲み物を醸すための大きな「醸造樽」を作り上げた場面（これで醸造樽は${res.count}つ）。畑の麦からビール、山菜や木の実から栄養ドリンクが作れて、樽ごとに別々の仕込みができる。完成を喜ぶ短い会話を1〜2行。`,
+        phase,
+        weather,
+        fallback: {
+          narration: `${NAMES[brewer.id as ResidentId]}が作業台で木の板を組み、粘土で継ぎ目を埋めて、${nth}醸造樽を作り上げた。これでビールや栄養ドリンクが仕込める。（🪵木材−10・🟫粘土−2）`,
+          lines: [{ speaker: brewer.id, text: brewer.id === "mozuku" ? "できたー！醸造樽！これでビールも栄養ドリンクも作れるよー！" : "醸造樽ができました。これで飲み物が仕込めますね。" }],
+        },
+      });
+      newEvents.push(await addLog(db, "brew", "醸造樽ができた", out.narration, out.lines, cast.map((r) => r.id)));
+      if (!kt.milestones.firstBarrel) {
+        kt.milestones.firstBarrel = opts.localDate;
+        newEvents.push(await writeKaitakuJournal(ctx, db, kt, opts.localDate, "文明の節目：醸造樽", "作業台で木の板を組んで、醸造樽を作った。畑の麦はビールに、山菜や木の実は栄養ドリンクになる。発酵は一晩。暮らしに「仕込んで待つ」楽しみが増えた。", phase, weather));
+      }
+      brewer.mood = clamp(brewer.mood + 6);
+      brewer.energy = clamp(brewer.energy - 4);
+      await saveResident(db, brewer);
+    } else {
+      const meta = BREW_META[res.drink];
+      const usedText = res.used.join("と");
+      const out = await genEventDialogue(ctx, {
+        participants: [brewer],
+        situation: `開拓地で、${NAMES[brewer.id as ResidentId]}が醸造樽に${usedText}を仕込んで、${meta.name}の醸造を始めた場面。発酵には一晩かかる。蓋をして静かな場所に置く。明日の出来上がりを楽しみにする、短い一言を1行。`,
+        phase,
+        weather,
+        fallback: {
+          narration: `${NAMES[brewer.id as ResidentId]}が醸造樽に${usedText}を仕込んだ。${meta.name}は一晩発酵させて、明日のお楽しみ。`,
+          lines: [{ speaker: brewer.id, text: `${meta.name}、仕込み完了！明日まで、じっくり発酵だよ。` }],
+        },
+      });
+      newEvents.push(await addLog(db, "brew", `醸造：${meta.name}を仕込んだ`, out.narration, out.lines, [brewer.id]));
+      brewer.mood = clamp(brewer.mood + 3);
+      await saveResident(db, brewer);
+    }
+    didEvent = true;
+    return true;
+  };
+
+  // --- 乾杯: in the evening, a finished drink from the box is
+  // shared. Beer — everyone's favourite, 労働をいたわる神の水 —
+  // lifts the mood and lands the ほろ酔い status (deepening for
+  // anyone already tipsy); the tonic puts the energy back (a
+  // solid +20), warms everyone through （🧣あったか) and never
+  // keeps anyone up tonight. One bottle per evening.
+  const doCheers = async () => {
+    if (phase !== "evening" || awake.length < 2) return false;
+    const rows = await db.select().from(schema.itemBox);
+    const has = (name: string) => rows.some((r) => r.itemName === name && r.qty > 0);
+    const drinkName = has("ビール") ? "ビール" : has("栄養ドリンク") ? "栄養ドリンク" : null;
+    if (!drinkName) return false;
+    const taken = await itemBoxTake(db, drinkName);
+    if (!taken) return false;
+    const party = awake.slice(0, 5);
+    const names = party.map((r) => NAMES[r.id as ResidentId]).join("と");
+    const isBeer = drinkName === "ビール";
+    const out = await genEventDialogue(ctx, {
+      participants: party,
+      situation: isBeer
+        ? `夕方、${names}が醸造樽でできた手づくりビールで乾杯している場面。ビールはみんなの大好物で、『労働をいたわる神の水』と呼ばれている。ほろ酔いで機嫌がよく、少し眠くなってくる。穏やかで楽しい短い会話を2行ほど。`
+        : `夕方、${names}が醸造樽でできた栄養ドリンクを分け合って飲んでいる場面。山菜と木の実の味で、体に元気が戻ってきて、体がぽかぽか温まる。夜ふかしになるような飲み物ではなく、今夜はふだん通りに眠れる。短い会話を2行ほど。`,
+      phase,
+      weather,
+      fallback: {
+        narration: isBeer
+          ? `${names}が手づくりビールで乾杯した。ほろ酔いで、みんな上機嫌。少し眠くなってきた。`
+          : `${names}が栄養ドリンクを分け合って飲んだ。体に元気が戻って、ぽかぽか温まった気がする。`,
+        lines: [{ speaker: (party[0] as ResidentRow).id, text: isBeer ? "かんぱーい！労働をいたわる神の水、今日もおいしいね！" : "栄養ドリンク、効くー！元気出てきたし、体があったかい！" }],
+      },
+    });
+    newEvents.push(await addLog(db, "brew", isBeer ? "乾杯：手づくりビール" : "みんなで栄養ドリンク", out.narration, out.lines, party.map((r) => r.id)));
+    for (const r of party) {
+      if (isBeer) {
+        r.mood = clamp(r.mood + 10);
+        r.energy = clamp(r.energy - 4);
+        grantTipsy(misc, r.id, "ビール");
+      } else {
+        r.energy = clamp(r.energy + 20);
+        r.mood = clamp(r.mood + 3);
+        grantStatusFx(misc, r.id, "refreshed", 3, "栄養ドリンク");
+        // The tonic warms its drinkers through （🧣あったか, the
+        // tick events' usual 3h) — and it never keeps anyone up:
+        // tonight's owl roll steers around everyone who drank
+        // (recorded on fxTonight below, like a sleepy drink).
+        grantStatusFx(misc, r.id, "warm", 3, "栄養ドリンク");
+      }
+      await saveResident(db, r);
+    }
+    if (!isBeer) {
+      const nkTonic = tonightKeyFor(opts.localDate, opts.localHour);
+      if (misc.fxTonight.night !== nkTonic) misc.fxTonight = { night: nkTonic, owlIds: [], sleepIds: [] };
+      for (const r of party) {
+        misc.fxTonight.owlIds = misc.fxTonight.owlIds.filter((id) => id !== r.id);
+        if (!misc.fxTonight.sleepIds.includes(r.id)) misc.fxTonight.sleepIds.push(r.id);
+      }
+    }
+    miscDirty = true;
+    didEvent = true;
+    return true;
+  };
+
+  // --- ほろ酔いの独り言: a tipsy resident hums happily to
+  // themselves — a small solo beat that only exists while someone
+  // is carrying the beer. Deeper in (べろべろ), the words slur a
+  // little and the gratitude to the 神の水 grows.
+  const doTipsyMutter = async () => {
+    if (phase === "night") return false;
+    const tipsy = awake.filter((r) => tipsyLevel(misc, r.id) > 0);
+    if (tipsy.length === 0) return false;
+    const r = pick(tipsy);
+    const lv = tipsyLevel(misc, r.id);
+    const name = NAMES[r.id as ResidentId];
+    const out = await genEventDialogue(ctx, {
+      participants: [r],
+      situation:
+        lv === 2
+          ? `${name}がビールですっかり酔って（べろべろ）、ふらふらしながら上機嫌に独り言を言っている場面。ビールは『労働をいたわる神の水』。呂律が少し怪しく、楽しくてたまらない様子。短い一言を1行。`
+          : `${name}がビールでほろ酔いになって、頬をほんのり赤くしながら鼻歌まじりに独り言を言っている場面。ビールは『労働をいたわる神の水』。短い一言を1行。`,
+      phase,
+      weather,
+      fallback: {
+        narration: `${name}が${lv === 2 ? "すっかり酔って、ふらふら" : "ほろ酔いで、ごきげんに"}独り言を言っている。`,
+        lines: [lazyFixedLine(r.id, TIPSY_MUTTERS[r.id as ResidentId])],
+      },
+    });
+    newEvents.push(await addLog(db, "talk", lv === 2 ? "べろべろの独り言" : "ほろ酔いの独り言", out.narration, out.lines, [r.id]));
+    r.mood = clamp(r.mood + 2);
+    await saveResident(db, r);
+    didEvent = true;
+    return true;
+  };
+
   // --- みとらの探検: beyond the cave — the deep woods, the river's
   // upper reaches, the far bank (once the log bridge stands) and the
   // hill with the big tree. Each place gives something different and
@@ -9917,11 +15183,11 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     const fresh = places.filter((p) => !kt.explored.includes(p));
     const place: ExploreKey = fresh.length > 0 && Math.random() < 0.6 ? pick(fresh) : pick(places);
     const lucky = fortuneOn("explore");
-    const P = EXPLORE_PLACES[place];
+    const P = explorePlaces[place];
     let haul = "";
     let scene = "";
     if (place === "forest") {
-      const rare = pick(FOREST_RARE);
+      const rare = pick(forestRare);
       await pantryAdd(db, rare, "forage");
       const wood = 1 + Math.floor(Math.random() * 2) + (lucky ? 1 : 0);
       kt.materials.wood += wood;
@@ -9929,31 +15195,53 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       scene = `めずらしい「${rare}」を見つけ、倒れた古木から木材も少し持ち帰った。`;
     } else if (place === "upstream") {
       if (Math.random() < 0.45 + (lucky ? 0.25 : 0)) {
-        const fish = pick(UPSTREAM_FISH);
+        const fish = pick(upstreamFish);
         await pantryAdd(db, fish, "fish");
         haul = fish;
-        scene = `小さな滝のそばの淵で、下流にはいない「${fish}」をつかまえた。`;
+        scene = sea
+          ? `小舟で漕ぎ出した沖で、浜辺にはいない「${fish}」をつかまえた。`
+          : desert
+            ? `水源の岩場の深い湧き口で、泉にはいない「${fish}」をつかまえた。`
+            : `小さな滝のそばの淵で、下流にはいない「${fish}」をつかまえた。`;
+      } else if (sea) {
+        haul = "沈船の影";
+        scene = "沖で、水面の下に沈む古い船の影を見つけた。";
+      } else if (desert) {
+        haul = "古代の水門";
+        scene = "水源で、古代の水門の跡を見つけた。";
       } else {
         haul = "小さな滝";
         scene = "上流で、白いしぶきをあげる小さな滝を見つけた。";
       }
     } else if (place === "farshore") {
       const n = 1 + (lucky ? 1 : 0);
-      const items = shuffle([...FARSHORE_FORAGE]).slice(0, n);
+      const items = shuffle([...farshoreForage]).slice(0, n);
       for (const it of items) await pantryAdd(db, it, "forage");
       haul = items.join("・");
-      scene = `丸太橋を渡った対岸で、こちら側にはない${items.join("と")}を見つけた。`;
+      scene = sea
+        ? `桟橋を渡った入江の向こう岸で、こちら側にはない${items.join("と")}を見つけた。`
+        : desert
+          ? `水路を渡った砂丘の向こうで、こちら側にはない${items.join("と")}を見つけた。`
+          : `丸太橋を渡った対岸で、こちら側にはない${items.join("と")}を見つけた。`;
     } else {
       const starry = phase === "evening" && weather === "sunny";
       const cname = starry ? CONSTELLATION_NAMES.find((n) => !misc.constellations.some((c) => c.name === n)) : undefined;
       if (cname) {
-        misc.constellations.push({ name: cname, by: leader.id, day: opts.localDate, note: "丘の大木から見つけた" });
+        misc.constellations.push({ name: cname, by: leader.id, day: opts.localDate, note: sea ? "岬の高台から見つけた" : desert ? "遺跡の高台から見つけた" : "丘の大木から見つけた" });
         miscDirty = true;
         haul = `星座ノート「${cname}」`;
-        scene = `丘の大木の根元から夕暮れの空を見上げて、新しい星座「${cname}」を見つけた。`;
+        scene = sea
+          ? `岬の高台から夕暮れの空を見上げて、新しい星座「${cname}」を見つけた。`
+          : desert
+            ? `遺跡の高台から夕暮れの空を見上げて、新しい星座「${cname}」を見つけた。`
+            : `丘の大木の根元から夕暮れの空を見上げて、新しい星座「${cname}」を見つけた。`;
       } else {
         haul = "開拓地の眺め";
-        scene = "丘の大木にのぼって、開拓地と川と森をぐるりと見渡した。";
+        scene = sea
+          ? "岬の高台にのぼって、入江と海と開拓地をぐるりと見渡した。"
+          : desert
+            ? "遺跡の高台にのぼって、オアシスと砂丘と遺跡をぐるりと見渡した。"
+            : "丘の大木にのぼって、開拓地と川と森をぐるりと見渡した。";
       }
     }
     const firstVisit = !kt.explored.includes(place);
@@ -10003,6 +15291,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         ? [{ act: "building", label: "工事" }]
         : []),
       ...(buildUnlocked(buildStage, "workbench") ? [{ act: "weave", label: "布づくり" }] : []),
+      ...(kt.brewBarrels > 0 ? [{ act: "brew", label: "醸造" }] : []),
     ];
     const f = forced
       ? pick(options)
@@ -10032,19 +15321,89 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
   };
 
   // --- 川の機嫌: the morning the river is up, say so once.
+  // 海辺の入江では潮の満ち引き: the tide's turn gets the same once-
+  // a-day note, in the cove's words.
+  // 砂漠とオアシスの土地では砂嵐: the sandstorm's arrival gets the
+  // same once-a-day note, in the oasis's words.
   if (frontier && riverFlood && phase !== "night" && kt.floodLogDay !== opts.localDate) {
     kt.floodLogDay = opts.localDate;
     ktDirty = true;
     const bridge = buildUnlocked(buildStage, "bridge");
     newEvents.push(
-      await addLog(
-        db, "river", "川が増水している",
-        bridge
-          ? "昨日の雨で川が増水している。魚は豊漁の気配。丸太橋があるので、対岸の採集場にもいつも通り渡れる。"
-          : "昨日の雨で川が増水している。魚は豊漁の気配だけれど、橋がないので今日は対岸の採集場に渡れない。",
-        [], [],
-      ),
+      sea
+        ? await addLog(
+            db, "river", "潮が満ちてきた",
+            bridge
+              ? "潮が満ちてきて、浜が狭くなっている。魚は豊漁の気配。桟橋があるので、沖の岩場や入江の向こう岸にもいつも通り渡れる。"
+              : "潮が満ちてきて、浜が狭くなっている。魚は豊漁の気配だけれど、桟橋がないので潮が引くまで向こう岸の採集場には渡れない。",
+            [], [],
+          )
+        : desert
+          ? await addLog(
+              db, "river", "砂嵐が来た",
+              bridge
+                ? "砂嵐が吹いて、砂丘の向こうが見えなくなっている。井戸と水路があるので、泉の向こうの畑地へはいつも通り行ける。"
+                : "砂嵐が吹いて、砂丘の向こうが見えなくなっている。水路がまだないので、今日は砂丘の向こうの採集場には行けない。",
+              [], [],
+            )
+          : await addLog(
+              db, "river", "川が増水している",
+              bridge
+                ? "昨日の雨で川が増水している。魚は豊漁の気配。丸太橋があるので、対岸の採集場にもいつも通り渡れる。"
+                : "昨日の雨で川が増水している。魚は豊漁の気配だけれど、橋がないので今日は対岸の採集場に渡れない。",
+              [], [],
+            ),
     );
+  }
+
+  // --- 醸造の発酵あがり: batches started yesterday are ready.
+  // Each barrel ferments its own batch, so every batch whose day
+  // has come is bottled into the item box (giftable, and shared by
+  // the evening 乾杯）; the brewer gets the first taste and the
+  // diary entry. A small beat, like the river's mood — it never
+  // takes the tick's event slot.
+  if (frontier && phase !== "night" && kt.brews.some((b) => b.readyDay <= opts.localDate)) {
+    const ready = kt.brews.filter((b) => b.readyDay <= opts.localDate);
+    kt.brews = kt.brews.filter((b) => b.readyDay > opts.localDate);
+    kt.brewTotal += ready.length;
+    ktDirty = true;
+    for (const done of ready) {
+      const meta = BREW_META[done.drink as BrewDrink] ?? BREW_META.beer;
+      const n = 3 + (fortuneOn("brew") ? 1 : 0);
+      for (let i = 0; i < n; i++) {
+        await itemBoxAdd(db, meta.name, { isFood: true, foundBy: done.by || "mozuku", foundWhere: "醸造樽" });
+      }
+      const brewerRow = residents.find((r) => r.id === done.by);
+      const brewerAwake = !!brewerRow && awake.some((r) => r.id === done.by);
+      if (brewerRow && brewerAwake) {
+        const out = await genEventDialogue(ctx, {
+          participants: [brewerRow],
+          situation: `朝、醸造樽の蓋を開けたら、仕込んでおいた${meta.name}がちょうど飲みごろに発酵していた場面。${NAMES[brewerRow.id as ResidentId]}が最初の一口を味見して、${n}本を瓶に詰めて持ち物箱にしまった。嬉しい短い一言を1行。`,
+          phase,
+          weather,
+          fallback: {
+            narration: `醸造樽の${meta.name}が飲みごろになった。${NAMES[brewerRow.id as ResidentId]}が味見をして、${n}本を持ち物箱にしまった。`,
+            lines: [{ speaker: brewerRow.id, text: `${meta.name}、できたー！いい発酵具合だよ！` }],
+          },
+        });
+        newEvents.push(await addLog(db, "brew", `${meta.emoji}${meta.name}ができた（×${n}）`, out.narration, out.lines, [brewerRow.id]));
+        brewerRow.mood = clamp(brewerRow.mood + 4);
+        await saveResident(db, brewerRow);
+      } else {
+        newEvents.push(
+          await addLog(
+            db, "brew", `${meta.emoji}${meta.name}ができた（×${n}）`,
+            `醸造樽の${meta.name}が飲みごろに発酵した。${n}本が瓶に詰められて、持ち物箱にしまった。`,
+            [], [],
+          ),
+        );
+      }
+    }
+    if (!kt.milestones.firstBrew) {
+      kt.milestones.firstBrew = opts.localDate;
+      const firstMeta = BREW_META[(ready[0] as { drink: string }).drink as BrewDrink] ?? BREW_META.beer;
+      newEvents.push(await writeKaitakuJournal(ctx, db, kt, opts.localDate, "文明の節目：はじめての醸造", `醸造樽の${firstMeta.name}が初めて飲みごろになった。一晩待つだけの、小さな醸造。夕方の乾杯が、開拓地の新しい楽しみになった。`, phase, weather));
+    }
   }
 
   // --- 畑荒らし: while the field's fence is still going up, a wild
@@ -10142,7 +15501,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         narration: chase
           ? `${NAMES[comp.owner as ResidentId]}と${comp.name}が、庭を元気に追いかけっこしている。`
           : `${NAMES[comp.owner as ResidentId]}が${comp.name}の隣で、のんびりひと休みしている。`,
-        lines: [{ speaker: comp.owner, text: chase ? fb.chase : fb.rest }],
+        lines: [{ speaker: comp.owner, text: pickLine(chase ? fb.chase : fb.rest) }],
       },
     });
     newEvents.push(
@@ -10162,10 +15521,11 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
   const doNap = async (forced = false) => {
     if (phase === "night") return false;
     // A sleepy gift (hot milk, herbal tea) invites its drinker to a
-    // nap outside the usual early-afternoon window too.
+    // nap outside the usual early-afternoon window too — and so
+    // does a resident who drank their way to べろべろ.
     const sleepyGuests =
       !forced && misc.napDay !== opts.localDate && opts.localHour >= 11 && opts.localHour < 17
-        ? awake.filter((r) => misc.fx[r.id]?.sleepyNap)
+        ? awake.filter((r) => misc.fx[r.id]?.sleepyNap || hasStatusFx(misc, r.id, "drunk"))
         : [];
     if (!forced && sleepyGuests.length === 0 && (phase !== "day" || opts.localHour < 13 || opts.localHour >= 16 || misc.napDay === opts.localDate)) return false;
     const candidates = sleepyGuests.length > 0 ? sleepyGuests : awake.filter((r) => r.energy < 88);
@@ -10209,7 +15569,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       weather,
       fallback: {
         narration: `午後の光の中で、${nappers.map((r) => NAMES[r.id as ResidentId]).join("と")}が${place}でごろんと横になった。短いお昼寝の時間だ。`,
-        lines: nappers.map((r) => ({ speaker: r.id, text: NAP_FALLBACKS[r.id as ResidentId] })),
+        lines: nappers.map((r) => ({ speaker: r.id, text: pickLine(NAP_FALLBACKS[r.id as ResidentId]) })),
       },
     });
     newEvents.push(await addLog(db, "nap", "お昼寝の時間", out.narration, out.lines, nappers.map((r) => r.id)));
@@ -10248,11 +15608,84 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         narration: hop
           ? `雨上がりの水たまりで、${NAMES[lead.id as ResidentId]}がぴょんと跳ねた。小さな水しぶきが、陽の光できらきら光る。`
           : `雨上がりの水たまりに、青い空が映っていた。${NAMES[lead.id as ResidentId]}がしばらく眺めていた。`,
-        lines: watchers.map((r) => ({ speaker: r.id, text: PUDDLE_FALLBACKS[r.id as ResidentId] })),
+        lines: watchers.map((r) => ({ speaker: r.id, text: pickLine(PUDDLE_FALLBACKS[r.id as ResidentId]) })),
       },
     });
     newEvents.push(await addLog(db, "puddle", hop ? "水たまりジャンプ" : "水たまりの空", out.narration, out.lines, watchers.map((r) => r.id)));
     for (const r of watchers) { r.mood = clamp(r.mood + 4); await saveResident(db, r); }
+    didEvent = true;
+    return true;
+  };
+
+  // --- water play （水遊び）: a resident whose body has run hot
+  // (あつい zone, ≥ TEMP_HOT) heads for the water on their own and
+  // splashes around until the heat lets go — the cooling-off the
+  // barometer was missing. The chill rides the same rails as a
+  // pond dunking: an immediate drop written here in the event
+  // itself, then the soaked window keeps the drift target 0.5℃
+  // low while they dry. But nobody was thrown in: no sulk streak,
+  // and no cold-weather chilly / caught registration either — they
+  // chose the water BECAUSE they were hot (and a body still in the
+  // あつい zone takes neither, exactly like the dunk's own hot
+  // exception). Every hot, awake resident joins in (up to three),
+  // hottest first; a resident already soaked is already cooling
+  // and sits the natural roll out. Snow is the one weather with
+  // no water play: nobody frolics in a frozen pond.
+  const doWaterPlay = async (forced = false) => {
+    if (phase === "night" || weather === "snow") return false;
+    if (!buildUnlocked(buildStage, "pond")) return false;
+    const nowMs = now.getTime();
+    const soakedNow = (id: string) => {
+      const s = misc.soakedUntil[id];
+      return !!s && nowMs < s.untilMs;
+    };
+    let players = awake
+      .filter((r) => r.temp >= TEMP_HOT && (forced || !soakedNow(r.id)))
+      .sort((x, y) => y.temp - x.temp)
+      .slice(0, 3);
+    if (players.length === 0) {
+      if (!forced || awake.length === 0) return false;
+      // A debug-forced dip with nobody actually hot: the hottest
+      // awake resident goes in anyway, so the moment can be seen.
+      players = [[...awake].sort((x, y) => y.temp - x.temp)[0] as ResidentRow];
+    }
+    const lead = players[0] as ResidentRow;
+    const water = frontier ? (sea ? "海" : desert ? "オアシスの泉" : "川") : "池";
+    const shore = frontier ? (sea ? "浜辺" : desert ? "泉のほとり" : "川のほとり") : "池のほとり";
+    const names = players.map((r) => NAMES[r.id as ResidentId]).join("と");
+    for (const r of players) {
+      r.temp = clampTemp(r.temp - WATERPLAY_TEMP_DROP);
+      r.mood = clamp(r.mood + 5);
+      r.energy = clamp(r.energy - 2);
+      await saveResident(db, r);
+      misc.soakedUntil[r.id] = { atMs: nowMs, untilMs: nowMs + SOAKED_WINDOW_MS };
+      await remember(db, r.id, {
+        actor: "",
+        text: `あつくてたまらず、${water}で水遊びをして涼んだ`,
+        feeling: "たのしい",
+        strength: 1,
+      });
+    }
+    miscDirty = true;
+    const out = await genEventDialogue(ctx, {
+      participants: players,
+      situation:
+        players.length > 1
+          ? `暑さでぐったりしていた${names}が、${shore}で水遊びを始めた場面。水をかけ合ったり浅瀬でぱしゃぱしゃしたり、ほてりが引いていく気持ちよさと笑い声の短い会話を2〜3行。`
+          : `暑さでぐったりしていた${NAMES[lead.id as ResidentId]}が、${shore}で水遊びを始めた場面。浅瀬でぱしゃぱしゃ水を浴びて、ほてりが引いていく気持ちよさを短く1〜2行。`,
+      phase,
+      weather,
+      fallback: {
+        narration:
+          players.length > 1
+            ? `あつくてたまらなくなった${names}は、${shore}へ駆けて行って水遊びを始めた。水しぶきと笑い声。上がるころには、ほてりもすっかり引いていた。`
+            : `あつくてたまらなくなった${NAMES[lead.id as ResidentId]}は、${shore}で水遊びを始めた。冷たい水に、ほてった体がすーっと冷めていく。`,
+        lines: players.map((r) => ({ speaker: r.id, text: pickLine(WATERPLAY_FALLBACKS[r.id as ResidentId]) })),
+      },
+    });
+    newEvents.push(
+      await addLog(db, "waterplay", `${NAMES[lead.id as ResidentId]}、${water}で水遊び`, out.narration, out.lines, players.map((r) => r.id)),
+    );
     didEvent = true;
     return true;
   };
@@ -10320,7 +15753,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     const giver = pick(group.members.filter((m) => m.id !== recipient.id));
     if (!giver) return false;
     const rid = recipient.id as ResidentId;
-    const favStock = stock.filter((r) => FAVORITE_KEYWORDS[rid].some((k) => r.itemName.includes(k)));
+    const favStock = stock.filter((r) => isAlcoholItem(r.itemName) || FAVORITE_KEYWORDS[rid].some((k) => r.itemName.includes(k)));
     const missStock = stock.filter((r) => dislikeFloorOf(r.itemName, rid) !== null);
     let chosen: ItemBoxRow;
     if (missStock.length > 0 && Math.random() < 0.15) {
@@ -10339,13 +15772,31 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     misc.peerGiftCount += 1;
     miscDirty = true;
     const dislikedPeer = dislikeFloorOf(chosen.itemName, rid) !== null;
-    const favPeer = FAVORITE_KEYWORDS[rid].some((k) => chosen.itemName.includes(k));
+    // Beer is everyone's favourite, peer gifts included.
+    const favPeer = isAlcoholItem(chosen.itemName) || FAVORITE_KEYWORDS[rid].some((k) => chosen.itemName.includes(k));
     recipient.mood = clamp(recipient.mood + (dislikedPeer ? -8 : favPeer ? 12 : 6));
     giver.mood = clamp(giver.mood + (dislikedPeer ? -2 : 3));
+    // A gifted tonic is drunk on the spot too: a solid energy
+    // recovery (capped at 90 like every gift — sleep stays the
+    // main way back to full).
+    if (isTonicItem(chosen.itemName) && !dislikedPeer) {
+      recipient.energy = clamp(Math.min(recipient.energy + 20, 90));
+    }
     await saveResident(db, recipient);
     await saveResident(db, giver);
     await bumpAffinity(db, giver.id, recipient.id, dislikedPeer ? -3 : favPeer ? 6 : 3);
     if (dislikedPeer) grantStatusFx(misc, recipient.id, "sulky", 3, chosen.itemName);
+    // A gifted beer gets drunk on the spot: ほろ酔い for the recipient.
+    if (isAlcoholItem(chosen.itemName)) grantTipsy(misc, recipient.id, chosen.itemName);
+    // A gifted tonic warms the recipient （🧣あったか, 3h) and
+    // steers them out of tonight's owl roll — never into it.
+    if (isTonicItem(chosen.itemName) && !dislikedPeer) {
+      grantStatusFx(misc, recipient.id, "warm", 3, chosen.itemName);
+      const nkPeer = tonightKeyFor(opts.localDate, opts.localHour);
+      if (misc.fxTonight.night !== nkPeer) misc.fxTonight = { night: nkPeer, owlIds: [], sleepIds: [] };
+      misc.fxTonight.owlIds = misc.fxTonight.owlIds.filter((id) => id !== recipient.id);
+      if (!misc.fxTonight.sleepIds.includes(recipient.id)) misc.fxTonight.sleepIds.push(recipient.id);
+    }
     const provenance = taken.foundBy
       ? `${NAMES[taken.foundBy as ResidentId] ?? taken.foundBy}が拾ってきたもの`
       : "持ち物箱にあったもの";
@@ -10580,7 +16031,8 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         );
         title = out.title || title;
         body = out.body || body;
-      } catch {
+      } catch (e) {
+        noteSilentFailure("dailyDigest", e);
         // The headline-join fallback above stands.
       }
       const y = new Date(`${opts.localDate}T00:00:00`);
@@ -10683,7 +16135,10 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         kt.fireWarmDay = opts.localDate;
         ktDirty = true;
         for (const r of cast) {
-          grantStatusFx(misc, r.id, "warm", 3, "焚き火");
+          // あったか never lands on a frozen body (≤ TEMP_COLD —
+          // see the cold-body sweep in the tick): the fire is
+          // warming them, and the status follows the body.
+          if (r.temp > TEMP_COLD) grantStatusFx(misc, r.id, "warm", 3, "焚き火");
           if (coldToday.includes(r.id) && health.coldIds.includes(r.id)) {
             health.care[r.id] = (health.care[r.id] ?? 0) + 1;
             healthDirty = true;
@@ -10727,6 +16182,12 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     ) {
       await doPuddle();
     }
+    // 💦 A body in the あつい zone seeks the water on its own:
+    // water play is the hot side's answer to the bonfire, so it
+    // rolls in this same small-moments slot, ahead of the general
+    // event chain — a hot resident does not wait their turn behind
+    // a conversation roll to cool off.
+    if (!didEvent && Math.random() < 0.5) await doWaterPlay();
   }
 
   // Dispatch straight to one event kind. The event functions still
@@ -10759,7 +16220,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       case "tag": await doTag(); break;
       case "snowman": await doSnowman(true); break;
       case "farm": await doFarmCare(); break;
-      case "building": await doBuilding(); break;
+      case "building": await doBuilding(); if (!didEvent) await doLifeBuilding(); break;
       case "companion": await doCompanionVisit(); break;
       case "pickup": await doPickup(); break;
       case "peergift": await doPeerGift(); break;
@@ -10777,11 +16238,17 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       case "craft": await doCraft(); break;
       case "weave": await doWeave(); break;
       case "spin": await doSpin(); break;
+      case "brew": await doBrew(); break;
+      case "brew:barrel": await doBrew(null, true); break;
+      case "brew:beer": await doBrew("beer"); break;
+      case "brew:tonic": await doBrew("tonic"); break;
+      case "cheers": await doCheers(); break;
       case "fiber": await doFiber(); break;
       case "explore": await doExplore(true); break;
       case "fortune": await doFortune(true); break;
       case "nap": await doNap(true); break;
       case "puddle": await doPuddle(true); break;
+      case "waterplay": await doWaterPlay(true); break;
       case "shootingstar": {
         // Same rule as the natural event: only owls who are outside
         // can see the star. With no owls at all, みとら wakes and
@@ -10807,6 +16274,11 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
   // is given up with a diary note instead of blocking the garden
   // forever. When the job's event fires, it is this tick's event.
   let jobDone = false;
+  // The "作業は中断" entry carries the job's kind (for its icon) and
+  // its crew as participants, but nobody went out for it: the outing
+  // step below must not read it as an outing (that ended live rests
+  // and stripped the roof's warmth for work that never happened).
+  let abandonedJobEntryId: number | null = null;
   if (!opts.forceKind && !didEvent && misc.workJob && now.getTime() >= misc.workJob.dueAt) {
     const job = misc.workJob;
     // The crew finishing the job is recruited like any prompted
@@ -10828,16 +16300,16 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     } else if (now.getTime() > job.dueAt + 24 * 3_600_000) {
       misc.workJob = null;
       miscDirty = true;
-      newEvents.push(
-        await addLog(
-          db,
-          job.kind,
-          `「${job.label}」の作業は中断`,
-          `${job.label}の作業は、丸一日たっても終わらせることができず、いったん中断になった。成果は届かなかった。`,
-          [],
-          job.crew,
-        ),
+      const abandoned = await addLog(
+        db,
+        job.kind,
+        `「${job.label}」の作業は中断`,
+        `${job.label}の作業は、丸一日たっても終わらせることができず、いったん中断になった。成果は届かなかった。`,
+        [],
+        job.crew,
       );
+      abandonedJobEntryId = abandoned.id;
+      newEvents.push(abandoned);
     }
   }
 
@@ -10870,7 +16342,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         0,
       );
       const starving = awake.some((r) => r.hunger < 30);
-      const short = materialShortfall(kt, buildStage);
+      const short = [...materialShortfall(kt, buildStage), ...lifeShortfall(kt)];
       const k = Math.random();
       // Hunger first: a very hungry resident eats what is in store,
       // and an empty (or nearly empty) store sends someone foraging or
@@ -10897,10 +16369,18 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
         else if (k < 0.36) await doPreserve();
         else if (k < 0.42) await doExplore();
         else if (k < 0.48) await doWeave();
-        else if (k < 0.51) await doCraft();
+        else if (k < 0.50) await doBrew();
+        else if (k < 0.53) await doCraft();
+        // 暮らしの工事: while an adopted life work is current, it is
+        // the day's main work; when its materials run short, the
+        // gathering chain above already steers residents to them.
+        if (!didEvent && kt.lifeCurrent && k < 0.5) await doLifeBuilding();
       }
     }
-    if (!didEvent && phase !== "night" && roll >= 0.3 && roll < 0.56) await doBuilding();
+    if (!didEvent && phase !== "night" && roll >= 0.3 && roll < 0.56) {
+      await doBuilding();
+      if (!didEvent) await doLifeBuilding();
+    }
     if (!didEvent && phase !== "night" && roll < 0.3) await doFarmCare();
     if (!didEvent && phase !== "night" && roll >= 0.56 && roll < 0.66) await doFishing();
     if (!didEvent && phase !== "night" && roll >= 0.66 && roll < 0.77 && awake.length >= 3) {
@@ -10913,9 +16393,12 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     // traveler, a market stall, and the day's birthday.
     if (!didEvent && phase !== "night" && Math.random() < 0.1) await doPickup();
     if (!didEvent && phase !== "night" && Math.random() < 0.06) await doPeerGift();
-    if (!didEvent && phase !== "night" && Math.random() < 0.03) await doTraveler();
+    if (!didEvent && phase !== "night" && Math.random() < (lifeHas(kt, "gate") ? 0.06 : 0.03)) await doTraveler();
     if (!didEvent && phase !== "night" && Math.random() < 0.05) await doShop();
+    if (!didEvent && phase === "evening" && Math.random() < 0.3) await doBath();
     if (!didEvent && phase !== "night") await doBirthday();
+    if (!didEvent && phase !== "night" && Math.random() < 0.25) await doTipsyMutter();
+    if (!didEvent && phase === "evening" && Math.random() < 0.3) await doCheers();
     if (!didEvent && awake.length >= 2 && roll < (phase === "evening" ? 0.2 : 0.1)) await doParty();
     if (!didEvent && awake.length >= 2 && roll >= 0.9) await doFight();
     if (!didEvent && (opts.forceEvent || roll < 0.5)) await doConversation();
@@ -10932,10 +16415,25 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     misc.outings = kept;
     for (const e of newEvents) {
       if (!OUTING_EVENT_KINDS.has(e.kind)) continue;
+      if (e.id === abandonedJobEntryId) continue;
       for (const id of e.participants) {
         const ex = misc.outings.find((o) => o.id === id);
         if (ex) ex.untilMs = Math.max(ex.untilMs, until);
         else misc.outings.push({ id, untilMs: until });
+        // Out in the garden now: a live home rest ends here (with
+        // its grace) and the roof's あったか comes off with it. An
+        // ordinary outing of someone who was not resting keeps the
+        // warmth they woke up with (the morning cold exemption).
+        if (misc.rests.some((s) => s.id === id && s.fromMs <= now.getTime() && now.getTime() < s.untilMs)) {
+          leaveRoofForGarden(misc, id, now.getTime());
+          interruptRest(id); // also drops them from restingNow
+        }
+        // Out in the garden now also ends an indoors stay: they
+        // were told to stay in, but the activity really took them
+        // out — the outing wins from here.
+        if (misc.indoors.some((s) => s.id === id)) {
+          misc.indoors = misc.indoors.filter((s) => s.id !== id);
+        }
         outingDirty = true;
       }
     }
@@ -10950,31 +16448,38 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       miscDirty = true;
     }
   }
+  // Expired indoors stays lapse the same way: the resident drifts
+  // back to wherever the ordinary placement rules put them.
+  {
+    const keptI = misc.indoors.filter((s) => s.untilMs > now.getTime());
+    if (keptI.length !== misc.indoors.length) {
+      misc.indoors = keptI;
+      miscDirty = true;
+    }
+  }
 
-  await db.update(schema.worldState)
-    .set({
-      lastTickAt: now,
-      lastEventAt: didEvent ? now : state.lastEventAt,
-      buildStage,
-      buildProgress,
-      buildInitialized: buildInit,
-      nightKey: nightKey || state.nightKey,
-      // Keep last night's owl roll stored through the day: the decay
-      // apportionment looks owls up by night key, and wiping the roll
-      // on the first non-night tick would silently reclassify any
-      // still-unbilled part of the night (e.g. after a caller-less
-      // cron tick) as full sleep for the owls too.
-      nightOwls: JSON.stringify(phase === "night" ? owls : parseJson<string[]>(state.nightOwls, [])),
-      weather: naturalWeather,
-      weatherKey: opts.localDate,
-      ...(snowmanBuilt && state.snowmanDate !== opts.localDate ? { snowmanDate: opts.localDate } : {}),
-      ...(reconciled ? { pendingReconcile: null } : {}),
-      ...(rolledSleepSpots ? { sleepSpots: JSON.stringify(rolledSleepSpots) } : {}),
-      ...(healthDirty ? { healthState: JSON.stringify(health) } : {}),
-      ...(miscDirty ? { miscState: JSON.stringify(misc) } : {}),
-      ...(ktDirty ? { kaitakuState: JSON.stringify(kt) } : {}),
-    })
-    .where(eq(schema.worldState.id, 1));
+  await patchWorld(db, {
+    lastTickAt: now,
+    lastEventAt: didEvent ? now : state.lastEventAt,
+    buildStage,
+    buildProgress,
+    buildInitialized: buildInit,
+    nightKey: nightKey || state.nightKey,
+    // Keep last night's owl roll stored through the day: the decay
+    // apportionment looks owls up by night key, and wiping the roll
+    // on the first non-night tick would silently reclassify any
+    // still-unbilled part of the night (e.g. after a caller-less
+    // cron tick) as full sleep for the owls too.
+    nightOwls: JSON.stringify(phase === "night" ? owls : parseJson<string[]>(state.nightOwls, [])),
+    weather: naturalWeather,
+    weatherKey: opts.localDate,
+    ...(snowmanBuilt && state.snowmanDate !== opts.localDate ? { snowmanDate: opts.localDate } : {}),
+    ...(reconciled ? { pendingReconcile: null } : {}),
+    ...(rolledSleepSpots ? { sleepSpots: JSON.stringify(rolledSleepSpots) } : {}),
+    ...(healthDirty ? { healthState: JSON.stringify(health) } : {}),
+    ...(miscDirty ? { misc } : {}),
+    ...(ktDirty ? { kaitakuState: JSON.stringify(kt) } : {}),
+  });
 
   const fresh = await loadResidents(db);
   return {
@@ -11007,12 +16512,20 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       ? { kind: visitorActive, ownerId: COMPANIONS[visitorActive].owner }
       : null,
     napping: nappingNow,
+    resting: restingNow,
+    indoors: misc.indoors.filter((s) => s.untilMs > now.getTime()).map((s) => s.id),
     napSheltered: misc.napShelter.filter((s) => s.untilMs > now.getTime()).map((s) => s.id),
     puddle: misc.puddleUntil > now.getTime() && phase !== "night",
     dreaming:
       phase === "night"
         ? misc.dreams.flatMap((d) => d.ids).filter((id) => isAsleep(id))
         : [],
+    pillowGifts: Object.fromEntries(
+      RESIDENT_IDS.filter((id) => (misc.pillowGifts[id]?.length ?? 0) > 0).map((id) => [
+        id,
+        pillowPileOf(misc.pillowGifts[id] ?? []).map((e) => ({ itemName: e.itemName, count: e.count })),
+      ]),
+    ),
     dreams: misc.dreams.map((d) => ({
       ids: d.ids,
       title: d.title,
@@ -11024,7 +16537,7 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
     lostItem: misc.lostItem,
     creature:
       misc.creatureKind !== "" && misc.creatureUntil > now.getTime()
-        ? { kind: misc.creatureKind as "butterfly" | "bird" | "frog" }
+        ? { kind: misc.creatureKind as CreatureKind }
         : null,
     promises: misc.promises,
     giftFx: {
@@ -11089,36 +16602,71 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
   };
 }
 
-async function buildWorld(db: Db, tick: TickResult, localDate: string, ctx?: Ctx): Promise<z.infer<typeof worldResponse>> {
-  const logRows = await db.select().from(schema.worldLog).orderBy(desc(schema.worldLog.id)).limit(40);
-  const affRows = await db.select().from(schema.affinities).orderBy(asc(schema.affinities.id));
-  const giftRows = await db.select().from(schema.gifts).orderBy(desc(schema.gifts.id)).limit(30);
-  const pantryRows = await db.select().from(schema.pantry).orderBy(asc(schema.pantry.id));
-  const farmRows = await db.select().from(schema.farmPlots).orderBy(asc(schema.farmPlots.id));
-  const countRows = await db.select().from(schema.touchCounts);
-  const memoryRows = await db.select().from(schema.memories).orderBy(desc(schema.memories.id)).limit(200);
+// The album （思い出アルバム）: the newest ALBUM_MAX cards that pass the
+// retention rule, in display order (newest first). getWorld sends every
+// card id but resolves only the first page (ALBUM_HEAD) into full cards;
+// the rest are resolved on demand through getAlbumCards when the album
+// is paged open. Both paths share this one function, so a card reads the
+// same whichever way it arrives.
+const ALBUM_MAX = 60;
+// Kinds that never leave the album (see loadAlbum's retention rule).
+const ALBUM_KEEP_KINDS = ["photo", "illustration", "kaitaku", "prevgarden"] as const;
+// The diary's reach on the page (newest LOG_MAX entries) and the part
+// of it getWorld sends in full (= the client's first page, LOG_PAGE).
+const LOG_MAX = 40;
+const LOG_HEAD = 12;
+const ALBUM_HEAD = 6; // = the client's first album page (ALBUM_PAGE)
+
+async function loadAlbum(
+  db: Db,
+  opts: {
+    bg: BuildBgState;
+    ibg: InteriorBgState;
+    furnish: { tent: number; house: number };
+    blobs: boolean; // false: no ctx, so bgUrl stays unresolved (as before)
+    blobUrl: (key: string) => Promise<string>;
+    // Which of the album's ids (display order) to resolve into cards.
+    pick: (ids: number[]) => number[];
+  },
+): Promise<{ ids: number[]; cards: z.infer<typeof memorySchema>[] }> {
   // Album retention: scene memories (every kind except せんせい's
-  // photos) leave the album 7 days after they were filed; photos
-  // (kind "photo") stay forever. This only governs the album — the
+  // photos and illustrations) leave the album 7 days after they were
+  // filed; photos (kind "photo") and illustrations (kind
+  // "illustration") stay forever. This only governs the album — the
   // diary (world_log) is a separate record and is never pruned, and
   // no stored title/caption is rewritten. Filtering happens at read
   // time, so it applies to memories filed before the rule existed.
-  const albumCutoff = Date.now() - 7 * 24 * 3_600_000;
   // 開拓編: the arrival / 開拓完了 moments (kind "kaitaku") and the
   // 「前の庭」 farewell card (kind "prevgarden") stay in the album
   // for good, like photos — they are how a past land is looked back on.
-  const albumRows = memoryRows.filter(
-    (m) => m.kind === "photo" || m.kind === "prevgarden" || m.kind === "kaitaku" || m.createdAt.getTime() > albumCutoff,
-  );
-  // Each album card's backdrop is the garden as it was when the
-  // memory was filed: the snapshot carries the build stage (and the
-  // scene it happened in); the adopted generated painting for that
-  // stage — or the newest adopted one at or below it, while that
-  // stage's own painting is still pending — is resolved now.
-  // Memories filed before stage recording existed keep the
-  // bare-ground backdrop.
-  const [albumState] = await db.select().from(schema.worldState).limit(1);
-  const albumBg = parseBgState(albumState?.buildBg);
+  //
+  // The two retention classes are read separately. The keepsake kinds
+  // are read in full, with no row cap: they never leave the album, so
+  // a cap on "the newest N rows of every kind" silently dropped the
+  // older ones as scene memories piled up (rows are never deleted,
+  // only hidden). The 7-day scene memories are read newest first and
+  // only ALBUM_MAX of them — the album shows at most ALBUM_MAX cards
+  // in total, so no older scene memory could reach the page anyway.
+  const albumCutoff = Date.now() - 7 * 24 * 3_600_000;
+  const keepRows = await db
+    .select()
+    .from(schema.memories)
+    .where(inArray(schema.memories.kind, [...ALBUM_KEEP_KINDS]))
+    .orderBy(desc(schema.memories.id));
+  const sceneRows = await db
+    .select()
+    .from(schema.memories)
+    .where(
+      and(
+        notInArray(schema.memories.kind, [...ALBUM_KEEP_KINDS]),
+        gt(schema.memories.createdAt, new Date(albumCutoff)),
+      ),
+    )
+    .orderBy(desc(schema.memories.id))
+    .limit(ALBUM_MAX);
+  // Display order is newest first across both classes (ids ascend
+  // with filing time).
+  const albumRows = [...keepRows, ...sceneRows].sort((a, b) => b.id - a.id);
   // Repair for memories filed before the stage-recording fix: several
   // event paths stored the LAND-LOCAL build stage (0, 1, …) instead of
   // the global id (land * 100 + stage), so a frontier moment reads as
@@ -11129,7 +16677,10 @@ async function buildWorld(db: Db, tick: TickResult, localDate: string, ctx?: Ctx
   // land-local belongs to that marker's land. Stored rows are never
   // rewritten — the reinterpretation happens here, per read.
   const arrivalMarkers: { id: number; cycle: number }[] = [];
-  for (const r of memoryRows) {
+  // Every arrival marker is in keepRows (kind "kaitaku" is read in
+  // full), so an old land's cards are re-based however long ago it was
+  // reached.
+  for (const r of keepRows) {
     if (r.kind !== "kaitaku") continue;
     const st = parseJson<{ stage?: number }>(r.snapshot, {}).stage;
     if (st != null && st >= GID_STRIDE && st % GID_STRIDE === 0) {
@@ -11137,18 +16688,11 @@ async function buildWorld(db: Db, tick: TickResult, localDate: string, ctx?: Ctx
     }
   }
   arrivalMarkers.sort((a, b) => a.id - b.id);
-  // Blob URLs are resolved once per key per request (many album cards
-  // share a stage painting) and in parallel rather than one by one.
-  const blobUrlCache = new Map<string, Promise<string>>();
-  const blobUrl = (key: string): Promise<string> => {
-    let p = blobUrlCache.get(key);
-    if (!p) {
-      p = (ctx as Ctx).blobs.getUrl(key);
-      blobUrlCache.set(key, p);
-    }
-    return p;
-  };
-  const albumMemories: z.infer<typeof memorySchema>[] = await Promise.all(albumRows.slice(0, 60).map(async (m) => {
+  const albumList = albumRows.slice(0, ALBUM_MAX);
+  const ids = albumList.map((m) => m.id);
+  const want = new Set(opts.pick(ids));
+  const picked = albumList.filter((m) => want.has(m.id));
+  const cards: z.infer<typeof memorySchema>[] = await Promise.all(picked.map(async (m) => {
     const snap = parseJson<z.infer<typeof memorySchema>["snapshot"]>(m.snapshot, {
       scene: [],
       weather: "sunny",
@@ -11171,7 +16715,7 @@ async function buildWorld(db: Db, tick: TickResult, localDate: string, ctx?: Ctx
       if (cycle > 0) stage = cycle * GID_STRIDE + stage;
     }
     let bgUrl: string | undefined;
-    if (ctx && (snap.location === "indoor" || snap.location === "tent")) {
+    if (opts.blobs && (snap.location === "indoor" || snap.location === "tent")) {
       // An indoor moment shows the room as it was: the adopted
       // generated painting of the furnishing slot the snapshot names
       // — or, for memories filed before slots were recorded, of the
@@ -11181,9 +16725,9 @@ async function buildWorld(db: Db, tick: TickResult, localDate: string, ctx?: Ctx
       // newest adopted painting at or below it is what the room
       // actually looked like. No adopted painting at all leaves
       // bgUrl unset and the client keeps its built-in interior.
-      const ibg = parseInteriorBg(albumState?.interiorBg);
+      const ibg = opts.ibg;
       const which = snap.location === "tent" ? "tent" : "house";
-      let startLevel = which === "tent" ? tick.furnish.tent : tick.furnish.house;
+      let startLevel = which === "tent" ? opts.furnish.tent : opts.furnish.house;
       if (snap.slot && snap.slot.startsWith(`${which}-`)) {
         const lv = Number(snap.slot.slice(which.length + 1));
         if (Number.isInteger(lv) && lv >= 0) startLevel = lv;
@@ -11192,14 +16736,14 @@ async function buildWorld(db: Db, tick: TickResult, localDate: string, ctx?: Ctx
       for (let lv = startLevel; lv >= 0 && !key; lv--) key = ibg.keys[`${which}-${lv}`];
       if (key) {
         try {
-          bgUrl = await blobUrl(key);
+          bgUrl = await opts.blobUrl(key);
         } catch {
           // A missing blob simply falls back to the built-in painting.
         }
       }
     }
     if (
-      ctx && stage != null && stage > 0 &&
+      opts.blobs && stage != null && stage > 0 &&
       snap.location !== "indoor" && snap.location !== "tent"
     ) {
       // The newest adopted painting at or below the snapshot's stage:
@@ -11212,13 +16756,24 @@ async function buildWorld(db: Db, tick: TickResult, localDate: string, ctx?: Ctx
       // previous land's), and vice versa.
       let key: string | undefined;
       const landBase = Math.floor(stage / GID_STRIDE) * GID_STRIDE;
-      for (let s = stage; s >= Math.max(1, landBase) && !key; s--) key = albumBg.keys[String(s)];
+      for (let s = stage; s >= Math.max(1, landBase) && !key; s--) key = opts.bg.keys[String(s)];
       if (key) {
         try {
-          bgUrl = await blobUrl(key);
+          bgUrl = await opts.blobUrl(key);
         } catch {
           // A missing blob simply falls back to the built-in painting.
         }
+      }
+    }
+    // A せんせい illustration carries its own picture: resolve its
+    // blob URL per read, like bgUrl. A missing blob simply leaves the
+    // card on its pixel-scene fallback.
+    let imageUrl: string | undefined;
+    if (opts.blobs && snap.imageKey) {
+      try {
+        imageUrl = await opts.blobUrl(snap.imageKey);
+      } catch {
+        // fall back to the pixel scene
       }
     }
     return {
@@ -11230,16 +16785,66 @@ async function buildWorld(db: Db, tick: TickResult, localDate: string, ctx?: Ctx
         ...snap,
         ...(stage !== snap.stage ? { stage } : {}),
         ...(bgUrl ? { bgUrl } : {}),
+        ...(imageUrl ? { imageUrl } : {}),
       },
       created_at: m.createdAt.toISOString(),
     };
   }));
+  return { ids, cards };
+}
+
+async function buildWorld(db: Db, tick: TickResult, localDate: string, ctx?: Ctx): Promise<z.infer<typeof worldResponse>> {
+  const logRows = await db.select().from(schema.worldLog).orderBy(desc(schema.worldLog.id)).limit(LOG_MAX);
+  const affRows = await db.select().from(schema.affinities).orderBy(asc(schema.affinities.id));
+  const giftRows = await db.select().from(schema.gifts).orderBy(desc(schema.gifts.id)).limit(30);
+  const pantryRows = await db.select().from(schema.pantry).orderBy(asc(schema.pantry.id));
+  const farmRows = await db.select().from(schema.farmPlots).orderBy(asc(schema.farmPlots.id));
+  const countRows = await db.select().from(schema.touchCounts);
+  // Each album card's backdrop is the garden as it was when the
+  // memory was filed: the snapshot carries the build stage (and the
+  // scene it happened in); the adopted generated painting for that
+  // stage — or the newest adopted one at or below it, while that
+  // stage's own painting is still pending — is resolved now.
+  // Memories filed before stage recording existed keep the
+  // bare-ground backdrop.
+  // world_state is read once per response and its painting JSON parsed
+  // once: the album cards, the interior block and the build block below
+  // all read the same (unchanged within this request) row.
+  const albumState = await loadWorld(db);
+  const albumBg = parseBgState(albumState?.buildBg);
+  const albumIbg = parseInteriorBg(albumState?.interiorBg);
+  // The item box, read once for both its own list and the drink count.
+  const itemBoxRows = await db.select().from(schema.itemBox).orderBy(asc(schema.itemBox.id));
+  // Blob URLs are resolved once per key per request (many album cards
+  // share a stage painting) and in parallel rather than one by one.
+  const blobUrlCache = new Map<string, Promise<string>>();
+  const blobUrl = (key: string): Promise<string> => {
+    let p = blobUrlCache.get(key);
+    if (!p) {
+      p = (ctx as Ctx).blobs.getUrl(key);
+      blobUrlCache.set(key, p);
+    }
+    return p;
+  };
+  const album = await loadAlbum(db, {
+    bg: albumBg,
+    ibg: albumIbg,
+    furnish: tick.furnish,
+    blobs: !!ctx,
+    blobUrl,
+    pick: (ids) => ids.slice(0, ALBUM_HEAD),
+  });
   // Episodic memories for the detail panel （覚えていること）:
   // loaded per resident (faded ones pruned by loadMemories),
   // newest first, with display names resolved here.
   const memByResident = new Map<string, { text: string; feeling: string; actorName: string; when: string }[]>();
+  // One query for every resident instead of one per resident (same
+  // pruning, see loadMemoriesFor).
+  const memsAll = await loadMemoriesFor(db, tick.residents.map((r) => r.id)).catch(
+    () => new Map<string, MemoryRow[]>(),
+  );
   for (const r of tick.residents) {
-    const mems = await loadMemories(db, r.id).catch(() => [] as MemoryRow[]);
+    const mems = memsAll.get(r.id) ?? [];
     memByResident.set(
       r.id,
       mems.map((m) => ({
@@ -11262,16 +16867,27 @@ async function buildWorld(db: Db, tick: TickResult, localDate: string, ctx?: Ctx
     // world itself will use tomorrow (a debug weather override changes
     // today's sky only, never the forecast).
     forecast: rollWeather(tomorrow),
+    garden: (() => {
+      const g = gardenDateOf(localDate);
+      return { month: g.month, day: g.day, season: g.season, seasonLabel: GARDEN_SEASON_JA[g.season] };
+    })(),
     rainbow: tick.rainbowToday,
     snowman: tick.snowman,
     visitor: tick.visitor,
     napping: tick.napping,
+    // Read-side guard: a resident thrown out into the garden is not
+    // lying down at home, whatever a leftover rest span says.
+    resting: tick.resting.filter((id) => !tick.thrownOut.includes(id)),
     collapsed: tick.collapsed,
     crying: tick.crying,
     puddle: tick.puddle,
     dreaming: tick.dreaming,
     dreams: tick.dreams,
-    letters: [...tick.letters].reverse().map((l) => ({
+    pillowGifts: tick.pillowGifts,
+    // Only the newest LETTERS_SHOWN letters are ever shown (and can be
+    // replied to) on the page; the unreplied count covers them all.
+    lettersUnreplied: tick.letters.filter((l) => l.reply === "").length,
+    letters: [...tick.letters].reverse().slice(0, LETTERS_SHOWN).map((l) => ({
       id: l.id,
       from: l.from,
       title: l.title,
@@ -11291,7 +16907,7 @@ async function buildWorld(db: Db, tick: TickResult, localDate: string, ctx?: Ctx
     })),
     giftFx: tick.giftFx,
     itemBox: await (async () => {
-      const rows = await db.select().from(schema.itemBox).orderBy(asc(schema.itemBox.id));
+      const rows = itemBoxRows;
       return rows
         .filter((r) => r.qty > 0)
         .map((r) => ({
@@ -11310,7 +16926,7 @@ async function buildWorld(db: Db, tick: TickResult, localDate: string, ctx?: Ctx
     constellations: tick.constellations,
     furnish: tick.furnish,
     interiors: await (async () => {
-      const ibg = parseInteriorBg(albumState?.interiorBg);
+      const ibg = albumIbg;
       const resolve = async (which: "tent" | "house", level: number): Promise<string | null> => {
         const key = ibg.keys[`${which}-${level}`];
         if (!key || !ctx) return null;
@@ -11361,18 +16977,32 @@ async function buildWorld(db: Db, tick: TickResult, localDate: string, ctx?: Ctx
           : tick.morningSleepers.includes(r.id)
             ? "asleep"
             : "awake") as "awake" | "asleep" | "nightowl" | "startled";
+      // The one place-of-record for a finished tick: the same
+      // tickLocOf every post-tick cast uses (collapsed → where they
+      // fell / were carried; a startled resident sat up where they
+      // were sleeping, so their place is the sleeper's place), so the
+      // scene and the casts can never drift apart.
+      const location: "indoor" | "tent" | "outdoor" = tickLocOf(tick, localDate, r.id);
+      // The 🏠 badge needs the real place to agree: a live rest span
+      // alone is not enough when the resident is actually outdoors
+      // (e.g. thrown out into the garden).
+      const restingHere = tick.resting.includes(r.id) && location !== "outdoor";
       return {
         id: r.id,
         hunger: r.hunger,
         energy: r.energy,
         mood: r.mood,
         bond: r.bond,
+        temperature: Math.round(r.temp / 10) / 10, // hundredths → ℃ at 0.1 precision
         state,
         cold: tick.coldIds.includes(r.id),
         statusFx: [
           ...(tick.statusFx[r.id] ?? []),
           ...(collapsedEntry
             ? [{ key: "collapse", label: "気絶して眠っている", tone: "debuff", emoji: "💤", source: "元気切れ" }]
+            : []),
+          ...(restingHere
+            ? [{ key: "rest", label: "おうちで休憩中", tone: "neutral", emoji: "🏠", source: "疲れ" }]
             : []),
         ],
         skills: {
@@ -11384,27 +17014,19 @@ async function buildWorld(db: Db, tick: TickResult, localDate: string, ctx?: Ctx
         birthday: BIRTHDAYS[r.id as ResidentId],
         isBirthdayToday: birthdayOf(localDate) === r.id,
         memories: memByResident.get(r.id) ?? [],
-        location: collapsedEntry
-          ? (collapsedEntry.spot as "indoor" | "tent" | "outdoor")
-          : locateResident(r.id, {
-              // A startled resident sat up where they were sleeping:
-              // their place is the sleeper's place, awake pose and all.
-              state: state === "startled" ? "asleep" : state,
-              phase: tick.phase,
-              weather: tick.weather,
-              hour: tick.hour,
-              localDate,
-              sleepSpots: tick.sleepSpots,
-              buildStage: tick.buildStage,
-              napping: tick.napping.includes(r.id),
-              shelteredNap: tick.napSheltered.includes(r.id),
-              outing: tick.outings.includes(r.id),
-              thrownOut: tick.thrownOut.includes(r.id),
-            }),
+        location,
       };
     }),
     affinities: affRows.map((a) => ({ a: a.a, b: a.b, value: a.value })),
-    log: logRows.map(toLogOut),
+    log: logRows.slice(0, LOG_HEAD).map(toLogOut),
+    logIndex: logRows.map((r) => ({ id: r.id, kind: r.kind })),
+    latestSpeech: (() => {
+      for (const r of logRows) {
+        const out = toLogOut(r);
+        if (out.lines.some((l) => l.speaker !== "sensei")) return out;
+      }
+      return null;
+    })(),
     gifts: giftRows.map((g) => ({
       id: g.id,
       characterId: g.characterId,
@@ -11422,20 +17044,29 @@ async function buildWorld(db: Db, tick: TickResult, localDate: string, ctx?: Ctx
       wateredToday: p.wateredKey === localDate,
     })),
     counts: countRows.map((c) => ({ characterId: c.characterId, kind: c.kind, count: c.count })),
-    memories: albumMemories,
+    // First album page only; albumIds lists every card in order, and
+    // the client fetches the rest with getAlbumCards when paged open.
+    memories: album.cards,
+    albumIds: album.ids,
     overrides: { weather: tick.weatherOverride, phase: tick.phaseOverride, promptWeather: tick.promptWeather },
-    kaitaku: (() => {
+    kaitaku: await (async () => {
       const kt = tick.kaitaku;
+      const boxRows = itemBoxRows;
+      const drinkCount = boxRows
+        .filter((r) => r.itemName === "ビール" || r.itemName === "栄養ドリンク")
+        .reduce((s, r) => s + Math.max(0, r.qty), 0);
       const projects = activeProjects();
-      const cur = kt.cycle > 0 && tick.buildStage < KAITAKU_PROJECTS.length
-        ? (KAITAKU_PROJECTS[tick.buildStage] as KaitakuProjectDef)
+      const cur = kt.cycle > 0 && tick.buildStage < projects.length
+        ? (projects[tick.buildStage] as KaitakuProjectDef)
         : null;
       return {
         cycle: kt.cycle,
+        theme: kt.theme,
         active: kt.cycle > 0,
         unlocked: kaitakuUnlocked(kt, tick.buildStage),
         naturalUnlocked: tick.buildStage >= projects.length,
         unlockForce: kt.unlockForce,
+        departure: kt.departure ? { theme: kt.departure.theme } : null,
         day: kaitakuDayOf(kt, localDate),
         arrivedDay: kt.arrivedDay,
         variant: kt.variant,
@@ -11448,7 +17079,53 @@ async function buildWorld(db: Db, tick: TickResult, localDate: string, ctx?: Ctx
             ? { act: kt.fortune.act, label: kt.fortune.label, by: kt.fortune.by }
             : null,
         cloth: { fiber: kt.fiber, thread: kt.thread, cloth: kt.cloth, blankets: kt.blankets },
+        brew: {
+          barrels: kt.cycle > 0 ? kt.brewBarrels : 0,
+          maxBarrels: kt.cycle > 0 ? brewMaxBarrels(kt) : BREW_MAX_BARRELS,
+          fermenting:
+            kt.cycle > 0 ? kt.brews.map((b) => ({ drink: b.drink, readyDay: b.readyDay })) : [],
+          drinks: drinkCount,
+        },
+        life: (() => {
+          const needsOf = (def: LifeProjectDef) =>
+            MATERIAL_KEYS.filter((m) => (def.need[m] ?? 0) > 0).map((m) => ({ key: m, need: def.need[m] ?? 0, have: kt.materials[m] }));
+          const shape = (def: LifeProjectDef) => ({
+            key: def.key, name: def.name, emoji: def.emoji, desc: def.desc, proposer: def.proposer, needs: needsOf(def),
+          });
+          const curDef = kt.lifeCurrent ? lifeDef(kt.lifeCurrent.key) : undefined;
+          return {
+            proposals:
+              kt.cycle > 0
+                ? kt.lifeProposals.flatMap((k) => {
+                    const d = lifeDef(k);
+                    return d ? [shape(d)] : [];
+                  })
+                : [],
+            current:
+              kt.cycle > 0 && kt.lifeCurrent && curDef
+                ? { ...shape(curDef), progress: kt.lifeCurrent.progress }
+                : null,
+            done:
+              kt.cycle > 0
+                ? kt.lifeDone.flatMap((k) => {
+                    const d = lifeDef(k);
+                    return d ? [{ key: d.key, name: d.name, emoji: d.emoji }] : [];
+                  })
+                : [],
+          };
+        })(),
         tentTier: tentTierOf(kt), // 0 = branch-and-leaf lean-to, 1 = canvas tent
+        // おうちの段階開発: on a staged land (cycle 3+), how far the
+        // house's staged development has come (stage = finished
+        // stages of 3; the panel names the one under construction).
+        house:
+          kt.cycle > 0 && houseStagedLand(kt)
+            ? {
+                stage: houseStageOf(kt, tick.buildStage),
+                total: HOUSE_STAGE_TOTAL,
+                stages: HOUSE_STAGES.map((s) => ({ name: s.name, emoji: s.emoji })),
+              }
+            : null,
         gadgets: kt.gadgets,
         explored: kt.explored,
         cleared: Math.round(kt.cleared),
@@ -11459,19 +17136,31 @@ async function buildWorld(db: Db, tick: TickResult, localDate: string, ctx?: Ctx
         fireKeeper: kt.fireKeeper ? { id: kt.fireKeeper.id, rain: kt.fireKeeper.rain, night: kt.fireKeeper.night } : null,
         flood: tick.riverFlood,
         needs: cur
-          ? MATERIAL_KEYS.filter((m) => (cur.need[m] ?? 0) > 0).map((m) => ({ key: m, need: cur.need[m] ?? 0, have: kt.materials[m] }))
+          ? MATERIAL_KEYS.filter(
+              (m) =>
+                ((cur.key === "cabin" && houseStagedLand(kt) && houseStageOf(kt, tick.buildStage) < HOUSE_STAGE_TOTAL
+                  ? (houseStageNeed(kt, houseStageOf(kt, tick.buildStage))[m] ?? 0)
+                  : (cur.need[m] ?? 0)) > 0),
+            ).map((m) => ({
+              key: m,
+              need:
+                cur.key === "cabin" && houseStagedLand(kt) && houseStageOf(kt, tick.buildStage) < HOUSE_STAGE_TOTAL
+                  ? (houseStageNeed(kt, houseStageOf(kt, tick.buildStage))[m] ?? 0)
+                  : (cur.need[m] ?? 0),
+              have: kt.materials[m],
+            }))
           : [],
-        completed: kt.cycle > 0 && tick.buildStage >= KAITAKU_PROJECTS.length,
+        completed: kt.cycle > 0 && tick.buildStage >= projects.length,
         completedDay: kt.completedDay,
         history: kt.history,
         workJob: tick.workJob,
       };
     })(),
     build: await (async () => {
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      const st = albumState;
       const design = parseDesignState(st?.buildDesign);
       const designs = parseDesigns(st?.buildDesigns);
-      const bg = parseBgState(st?.buildBg);
+      const bg = albumBg;
       // The client reads paintings, anchors and designs by the CURRENT
       // land's local stage number (0-10); the stored keys are global
       // stage ids, so only this land's entries are passed on, re-keyed.
@@ -11489,10 +17178,21 @@ async function buildWorld(db: Db, tick: TickResult, localDate: string, ctx?: Ctx
       // own stage-based resolution: a memory shows the painting as
       // adopted, which is how the land looked when it was filed.)
       const tierNow = tentTierOf(tick.kaitaku);
+      // おうちの段階開発: the same withholding for the house's form —
+      // a painting of the cabin slot's stage verified at a different
+      // house stage (no house yet, the bare frame, the walled house)
+      // than the land's current one is not served to the live garden
+      // either; the tick re-queues its repaint and the fallback
+      // backdrop bridges the gap.
+      const houseNow = houseStageOf(tick.kaitaku, tick.buildStage);
+      const cabinLocal = cabinIndexOf(tick.kaitaku.theme);
       const tierOk = (globalKey: string, localStage: number): boolean =>
         tick.kaitaku.cycle === 0 ||
         localStage < 1 ||
-        (bg.tentTiers[globalKey] ?? 1) === tierNow;
+        ((bg.tentTiers[globalKey] ?? 1) === tierNow &&
+          (localStage !== cabinLocal ||
+            !houseStagedLand(tick.kaitaku) ||
+            (bg.houseStages[globalKey] ?? 0) === houseNow));
       const landKeys = Object.entries(bg.keys)
         .map(([k, v]) => {
           const lk = localKey(k);
@@ -11513,6 +17213,63 @@ async function buildWorld(db: Db, tick: TickResult, localDate: string, ctx?: Ctx
         );
         for (const r of resolved) {
           if (r) bgUrls[r[0]] = r[1];
+        }
+      }
+      // Paintings to (re)measure, by global stage id: this land's
+      // bgMeasure stages, plus any painting a transition gate is
+      // waiting on (a building gate's next stage, a prepared
+      // departure's bare stage) — a gate opens only once the target
+      // painting's anchors are measured, and those paintings are
+      // not part of this land's bgUrls.
+      const measureLocal = landKeys
+        .filter(([lk]) => anchorsNeedMeasure(bg, String(base + Number(lk)), Number(lk)))
+        .map(([lk]) => lk);
+      const bgMeasureGids: { gid: number; url: string; recovery: boolean; recoveryTry: number }[] = [];
+      if (ctx) {
+        const nowMs = Date.now();
+        for (const lk of measureLocal) {
+          const url = bgUrls[lk];
+          if (url) bgMeasureGids.push({ gid: base + Number(lk), url, recovery: false, recoveryTry: 0 });
+        }
+        // Slow automatic recovery: a painting of this land whose
+        // re-measure budget is spent but whose anchors are still
+        // unbound is listed again once its recovery cooldown has
+        // passed, flagged so the driver fires it as a recovery
+        // attempt (the action re-checks due-ness before measuring).
+        for (const [lk, blobKey] of landKeys) {
+          const gid = base + Number(lk);
+          if (bgMeasureGids.some((m) => m.gid === gid)) continue;
+          const url = bgUrls[lk];
+          if (!url) continue;
+          if (!anchorRecoveryDue(bg, String(gid), localDate, nowMs)) continue;
+          bgMeasureGids.push({
+            gid,
+            url,
+            recovery: true,
+            recoveryTry: anchorRecoveryDiag(bg, String(gid), blobKey, localDate).count,
+          });
+        }
+        const gateGids = [
+          ...(bg.gate ? [bg.gate.toGid] : []),
+          ...(tick.kaitaku.departure ? [(tick.kaitaku.cycle + 1) * GID_STRIDE] : []),
+        ];
+        for (const gid of gateGids) {
+          if (bgMeasureGids.some((m) => m.gid === gid)) continue;
+          const key = bg.keys[String(gid)];
+          if (!key) continue;
+          const normal = anchorsNeedMeasure(bg, String(gid), landOfGid(gid).stage);
+          const recovery = !normal && anchorRecoveryDue(bg, String(gid), localDate, nowMs);
+          if (!normal && !recovery) continue;
+          try {
+            bgMeasureGids.push({
+              gid,
+              url: await blobUrl(key),
+              recovery,
+              recoveryTry: recovery ? anchorRecoveryDiag(bg, String(gid), key, localDate).count : 0,
+            });
+          } catch {
+            // A missing blob simply isn't measured this read.
+          }
         }
       }
       return {
@@ -11536,15 +17293,51 @@ async function buildWorld(db: Db, tick: TickResult, localDate: string, ctx?: Ctx
             .filter((e) => e[0] != null),
         ),
         bgUrls,
+        // Anchors are served only for the painting they were measured
+        // on: a record bound to a different (replaced) painting is
+        // withheld, so the client never lays the old picture's farm
+        // beds over the new one. Legacy unbound records are served
+        // until the remeasure below replaces them.
         bgAnchors: Object.fromEntries(
           Object.entries(bg.anchors)
             .map(([k, v]) => {
               const lk = localKey(k);
-              return lk != null && tierOk(k, Number(lk)) ? ([lk, v] as const) : null;
+              if (lk == null || !tierOk(k, Number(lk))) return null;
+              const bound = bg.anchorKeys[k];
+              if (bound != null && bound !== bg.keys[k]) return null;
+              return [lk, v] as const;
             })
             .filter((e): e is readonly [string, BgAnchors] => e != null),
         ),
+        bgMeasure: measureLocal,
+        bgMeasureGids,
+        bgAnchorDiag: Object.fromEntries(
+          landKeys.map(([lk, blobKey]) => {
+            const sk = String(base + Number(lk));
+            const tries = bg.anchorTries[sk];
+            const fail = bg.anchorFailures[sk];
+            const forKey = (t: { key: string } | undefined) => !!t && t.key === blobKey;
+            const recovery = anchorRecoveryDiag(bg, sk, blobKey, localDate);
+            return [
+              lk,
+              {
+                bound: anchorsBound(bg, sk),
+                tries: forKey(tries) ? (tries as { n: number }).n : 0,
+                capReached: forKey(tries) && (tries as { n: number }).n >= ANCHOR_REMEASURE_MAX,
+                failReason: forKey(fail) ? (fail as { reason: "inference" | "unusable" }).reason : null,
+                failDetail: forKey(fail) ? ((fail as { detail?: string }).detail ?? null) : null,
+                failAt: forKey(fail) ? (fail as { at: number }).at : null,
+                recoveryCount: recovery.count,
+                recoveryNextAt: recovery.nextAt,
+                recoveryCapped: recovery.capped,
+              },
+            ] as const;
+          }),
+        ),
         bgPending: bg.pending,
+        bgRedrawing: !!(bg.redraw && bg.pending === bg.redraw.gid),
+        bgRedrawNote: bg.redraw && bg.pending === bg.redraw.gid ? bg.redraw.note || null : null,
+        bgRedrawFailed: bg.redrawFailed === gidOf(tick.buildStage) && !(bg.redraw && bg.pending === bg.redraw.gid),
         gid: gidOf(tick.buildStage),
         unlocked: unlockedFacilities(tick.buildStage),
       };
@@ -11583,11 +17376,44 @@ type MemoryRow = typeof schema.residentMemories.$inferSelect;
 // first (past the strength's fade window) and then by overflow:
 // weakest first, oldest first within a strength.
 async function loadMemories(db: Db, residentId: string): Promise<MemoryRow[]> {
-  const now = Date.now();
   const rows = await db
     .select()
     .from(schema.residentMemories)
     .where(eq(schema.residentMemories.residentId, residentId));
+  const { alive, dead } = pruneMemoryRows(rows, Date.now());
+  for (const id of dead) {
+    await db.delete(schema.residentMemories).where(eq(schema.residentMemories.id, id));
+  }
+  return alive;
+}
+
+// The same load-and-prune for several residents at once (getWorld's
+// detail panel): one SELECT for all of them, the identical per-resident
+// pruning, and the faded / overflowed rows removed in one DELETE.
+// The DELETE only runs when something actually faded or overflowed.
+async function loadMemoriesFor(db: Db, residentIds: string[]): Promise<Map<string, MemoryRow[]>> {
+  const out = new Map<string, MemoryRow[]>();
+  if (residentIds.length === 0) return out;
+  const rows = await db
+    .select()
+    .from(schema.residentMemories)
+    .where(inArray(schema.residentMemories.residentId, residentIds));
+  const now = Date.now();
+  const dead: number[] = [];
+  for (const id of residentIds) {
+    const pruned = pruneMemoryRows(rows.filter((r) => r.residentId === id), now);
+    out.set(id, pruned.alive);
+    dead.push(...pruned.dead);
+  }
+  if (dead.length > 0) {
+    await db.delete(schema.residentMemories).where(inArray(schema.residentMemories.id, dead));
+  }
+  return out;
+}
+
+// Pure pruning of one resident's memory rows: which survive (newest
+// first) and which have faded or overflowed MEMORY_MAX.
+function pruneMemoryRows(rows: MemoryRow[], now: number): { alive: MemoryRow[]; dead: number[] } {
   const alive: MemoryRow[] = [];
   const dead: number[] = [];
   for (const r of rows) {
@@ -11603,10 +17429,7 @@ async function loadMemories(db: Db, residentId: string): Promise<MemoryRow[]> {
     const keepIds = new Set(ranked.slice(0, MEMORY_MAX).map((r) => r.id));
     alive.splice(0, alive.length, ...alive.filter((r) => keepIds.has(r.id)));
   }
-  for (const id of dead) {
-    await db.delete(schema.residentMemories).where(eq(schema.residentMemories.id, id));
-  }
-  return alive.sort((x, y) => y.createdAt.getTime() - x.createdAt.getTime());
+  return { alive: alive.sort((x, y) => y.createdAt.getTime() - x.createdAt.getTime()), dead };
 }
 
 // Record one memorable event for a resident. The same event from the
@@ -11648,7 +17471,8 @@ async function remember(
       strength: m.strength,
     });
     await loadMemories(db, residentId); // prune to the cap / fade
-  } catch {
+  } catch (e) {
+    noteSilentFailure("remember", e);
     // A memory that fails to save is simply forgotten.
   }
 }
@@ -11724,7 +17548,32 @@ function statLine(r: ResidentRow): string {
   const h = r.hunger < 35 ? "お腹ペコペコ" : r.hunger < 60 ? "少しお腹が空いた" : "お腹いっぱい";
   const e = r.energy < 30 ? "とても眠い" : r.energy < 55 ? "少し眠い" : "元気";
   const m = r.mood < 35 ? "ご機嫌ななめ" : r.mood < 60 ? "ふつう" : "ごきげん";
-  return `${NAMES[r.id as ResidentId]}: ${h}・${e}・${m}`;
+  // 🌡️ 体温: only an out-of-comfort temperature is spelled out, so
+  // generated scenes feel the cold / heat on the body without the
+  // number itself becoming a topic. The cold wording matches the
+  // existing 🥶さむい presentation; the hot wording stays a light
+  // "flushed and spaced out" — no new illness is implied.
+  const t =
+    r.temp <= TEMP_DRAIN_COLD_SEVERE
+      ? "・体が冷えきって寒さでふらふらしている（危険な冷え：寒さで元気が早く減っている）"
+      : r.temp <= TEMP_COLD
+        ? "・体が冷えてさむい"
+        : r.temp >= TEMP_DRAIN_HOT_SEVERE
+          ? "・暑さでぐったりしてふらふらしている（危険な暑さ：暑さで元気が早く減っている）"
+          : r.temp >= TEMP_HOT
+            ? "・熱っぽくぼーっとしている"
+            : "";
+  // 🔥 焚き火: held over the fire itself, the あちあち is the
+  // story (it replaces the plain temperature wording — the heat IS
+  // the fire); warming beside the fire is spelled out alongside, so
+  // generated scenes know the resident is thawing at the bonfire
+  // rather than just standing around outdoors.
+  const f = r.overFire
+    ? "・せんせいに焚き火の上に持ち続けられて、あちあちと熱がっている"
+    : r.fireWarming
+      ? "・焚き火のそばでぽかぽか温まっている"
+      : "";
+  return `${NAMES[r.id as ResidentId]}: ${h}・${e}・${m}${r.overFire ? "" : t}${f}`;
 }
 
 async function genDialogue(
@@ -11819,6 +17668,9 @@ const OUTING_FORCE_KINDS = new Set([
 const OUTING_EVENT_KINDS = new Set([
   "logging", "forage", "cave", "explore", "fishing", "building",
   "farm", "hideandseek", "tag", "snowman", "hut", "pickup", "fiber",
+  // Water play happens at the pond / shore: its players are out
+  // in the garden at the water for a while afterwards too.
+  "waterplay",
   // A cooked meal and a seasonal rite gather everyone awake at the
   // fire / rite spot outdoors, so their participants are out there
   // in the scene afterwards as well.
@@ -11886,6 +17738,13 @@ interface WorldIntent {
   // あったか status on the cold and the sleeping, さむい lifted, the
   // thing itself left in the item box) before any scene is written.
   warmItem?: string;
+  // A go-inside instruction （みんなおうちに入って）: not an
+  // activity either — everyone genuinely awake goes under the
+  // roof and stays there (an indoors span each; a resident named
+  // in the prompt narrows it to them). postWorldPrompt applies it
+  // as real state before the scene is written, and a sleep
+  // instruction in the same prompt outranks it.
+  enterHome?: boolean;
 }
 
 // The sky in force for a date, judged from a world-state row before
@@ -11998,6 +17857,23 @@ function detectWorldIntent(prompt: string, frontier: boolean): WorldIntent {
     intent.activityLabel = "糸紡ぎ";
     intent.gate = "workbench";
     intent.gateName = "作業台";
+  } else if (/醸造樽/.test(prompt) && frontier) {
+    // 醸造樽を作って: the barrel itself. doBrew (buildBarrel)
+    // builds another barrel at the workbench — up to three stand
+    // on a land; at the cap nothing changes and the reaction says
+    // there are already three.
+    intent.activity = "brew:barrel";
+    intent.activityLabel = "醸造樽づくり";
+    intent.gate = "workbench";
+    intent.gateName = "作業台";
+  } else if (/(ビール|栄養ドリンク|エナジードリンク|醸造)/.test(prompt) && /(作|仕込|醸|たて|立て)/.test(prompt) && frontier) {
+    // ビール作って / 栄養ドリンク作って: a brewing ask names its
+    // drink, and the force kind carries it (brew:beer / brew:tonic)
+    // so the batch that goes in is the one that was asked for.
+    intent.activity = /ビール/.test(prompt) ? "brew:beer" : /栄養ドリンク|エナジードリンク/.test(prompt) ? "brew:tonic" : "brew";
+    intent.activityLabel = "醸造";
+    intent.gate = "workbench";
+    intent.gateName = "作業台";
   } else if (/繊維/.test(prompt)) {
     // Fiber for the cloth chain: its own gathering trip (a work
     // job), never the generic 集めて → pickup round below — the
@@ -12054,6 +17930,11 @@ function detectWorldIntent(prompt: string, frontier: boolean): WorldIntent {
   // 寝なさい」 delivers the bottle AND puts them to bed.
   const warmItem = detectWarmItem(prompt);
   if (warmItem) intent.warmItem = warmItem;
+  // Going inside is independent too: the same decisive form as
+  // the talk directive (a roof word + an enter / return verb).
+  if (/(おうち|家|うち|テント|仮小屋|中)(に|へ)(入って|入ろう|入りなさい|入る|入れ|はいって|はいろう|はいりなさい|はいる|はいれ|戻って|戻ろう|戻りなさい|戻る|もどって|もどろう|帰って|帰ろう|帰りなさい|帰る|かえって|かえろう)/.test(prompt)) {
+    intent.enterHome = true;
+  }
   return intent;
 }
 
@@ -12094,12 +17975,13 @@ const worldIntentJudgeSchema = z.object({
   activity: z.enum([
     "none", "fishing", "farm", "cooking", "building", "hideandseek", "tag",
     "cave", "explore", "forage", "logging", "stone", "pickup", "fiber",
-    "snowman", "nap", "craft", "weave", "spin", "fortune",
+    "snowman", "nap", "craft", "weave", "spin", "fortune", "brew",
   ]),
   weather: z.enum(["none", "sunny", "rain", "snow"]),
   rainbow: z.boolean(),
   star: z.boolean(),
   warm: z.boolean(),
+  enterHome: z.boolean(),
   actionRequest: z.boolean(),
   requestLabel: z.string(),
   confidence: z.enum(["high", "low"]),
@@ -12132,8 +18014,9 @@ async function judgeWorldIntent(
         "- snowman: 雪だるまを作る / nap: お昼寝・休んで寝る",
         "- craft: 工作・道具作り（斧や道具など小物を作る）/ weave: 布を織る・布作り / fortune: ノクスに占ってもらう",
         "- spin: 糸を紡ぐ・糸を作る（布の材料になる糸そのものを作ること。布や毛布を織るのは weave、繊維を採ってくるだけなら fiber）",
+        "- brew: 醸造（醸造樽を作る、または醸造樽でビール・栄養ドリンクなどの飲み物を仕込む・醸すこと。飲み物を作る依頼は食事の cooking ではなくこちら）",
         "判定の優先順位と注意:",
-        "- 対象物が決め手: 「作って」でも対象が食事なら cooking、建物・施設なら building、道具・小物なら craft、雪だるまなら snowman。対象が木・枝なら logging、石なら stone、食べられる自然のものなら forage",
+        "- 対象物が決め手: 「作って」でも対象が食事なら cooking、飲み物（ビール・栄養ドリンク・お酒）や醸造樽なら brew、建物・施設なら building、道具・小物なら craft、雪だるまなら snowman。対象が木・枝なら logging、石なら stone、食べられる自然のものなら forage",
         "- 木の実・きのみは forage であって logging ではない",
         "- 「集めて」だけでは決めない: 対象が木なら logging、石なら stone、食べ物なら forage、繊維なら fiber、それ以外・対象不明の収集なら pickup",
         "- 単なる情景・感想・挨拶だけで、住人に行動を求めていない場合は activity=none かつ actionRequest=false",
@@ -12141,6 +18024,7 @@ async function judgeWorldIntent(
         "- どちらにも取れて確信が持てない場合は confidence=low にすること",
         "weather は空への願いがあれば sunny / rain / snow（「雨をやませて」「晴れてほしい」は sunny、「雨を降らせて」は rain、「雪を降らせて」は snow）、なければ none。rainbow は虹を願う場合、star は流れ星を願う場合に true。天気と行動は両立するので、両方ある場合は両方を答えること。",
         "warm は、湯たんぽ・毛布・カイロ・温かい飲み物など体を温めるものを届ける／用意する願い、または住人を温めてほしいという願いがある場合に true（activity とは独立に判定すること。温めるもの自体を「作る」願い——毛布を織る等——は warm ではなく activity 側で答えること）。warm=true の願いはこの庭で実際に叶えられるので、actionRequest の判定では「仕組みのない行動」として扱わないこと。",
+        "enterHome は、住人におうち／家／テントの中へ入る・戻るよう促す指示がある場合に true（activity・warm とは独立に判定すること。庭へ出る・外へ行く指示は false。寝る指示とも別で、起きたまま屋根の下へ入ること）。enterHome=true の指示はこの庭で実際に叶えられるので、actionRequest の判定では「仕組みのない行動」として扱わないこと。",
         "requestLabel: activity がある場合はその行動の短い日本語名（例: ごはん作り）。activity=none の場合は空文字でよい（actionRequest=true の場合を除く）。",
       ].join("\n"),
       { schema: worldIntentJudgeSchema },
@@ -12190,6 +18074,10 @@ function intentFromSemantic(
       return frontier
         ? mk("spin", "糸紡ぎ", "workbench", "作業台")
         : { intent: {}, unfulfilledLabel: "糸紡ぎ" };
+    case "brew":
+      return frontier
+        ? mk("brew", "醸造", "workbench", "作業台")
+        : { intent: {}, unfulfilledLabel: "醸造" };
     case "fortune":
       return frontier ? mk("fortune", "ノクスの占い") : { intent: {}, unfulfilledLabel: "占い" };
     default: return { intent: {} };
@@ -12213,18 +18101,25 @@ async function resolveWorldIntent(
   // Warmth joins the same union: either pass may name the delivery,
   // and the keyword pass's item name wins when it has one.
   if (judged.warm && !intent.warmItem) intent.warmItem = "温かいもの";
+  // Going inside joins the same union: either pass may name it.
+  if (judged.enterHome) intent.enterHome = true;
 
   // Canon hard guards (rule 1).
   let guard: SemanticActivity | null = null;
   if (/木の実|きのみ|キノミ/.test(prompt)) guard = "forage";
   else if (/石拾い|石集め|石を拾|石を集め/.test(prompt)) guard = "stone";
   else if (/糸を紡|糸紡ぎ|糸作り|糸を作|糸つく/.test(prompt)) guard = "spin";
+  else if (/醸造樽/.test(prompt) || (/(ビール|栄養ドリンク)/.test(prompt) && /(作|つく|仕込|醸)/.test(prompt))) guard = "brew";
   else if (/繊維/.test(prompt)) guard = "fiber";
 
   let unfulfilledLabel: string | null = null;
   if (guard) {
     const mapped = intentFromSemantic(guard, frontier);
-    intent.activity = mapped.intent.activity;
+    // A brewing guard keeps the keyword pass's drink choice
+    // (brew:beer / brew:tonic) — the semantic map only knows the
+    // plain "brew" kind.
+    intent.activity =
+      guard === "brew" && keyword.activity?.startsWith("brew") ? keyword.activity : mapped.intent.activity;
     intent.activityLabel = mapped.intent.activityLabel;
     intent.gate = mapped.intent.gate;
     intent.gateName = mapped.intent.gateName;
@@ -12243,8 +18138,8 @@ async function resolveWorldIntent(
   }
   // A concrete request no event can honour (rule 5). A warmth
   // delivery IS honourable (it lands as real state below), so it
-  // never reads as unfulfilled.
-  if (!intent.activity && !intent.warmItem && !unfulfilledLabel && judged.actionRequest && judged.activity === "none") {
+  // never reads as unfulfilled — and so is a go-inside instruction.
+  if (!intent.activity && !intent.warmItem && !intent.enterHome && !unfulfilledLabel && judged.actionRequest && judged.activity === "none") {
     unfulfilledLabel = judged.requestLabel.trim() || "その行動";
   }
   return { intent, unfulfilledLabel };
@@ -12337,7 +18232,7 @@ async function debugLog(db: Db, text: string, throttleKey?: string) {
 // warm food gift). Two care actions cure the cold early; returns true
 // when this action was the cure, so the caller can log the recovery.
 async function careForCold(db: Db, localDate: string, id: string): Promise<boolean> {
-  const [st] = await db.select().from(schema.worldState).limit(1);
+  const st = await loadWorld(db);
   if (!st) return false;
   const health = parseHealth(st.healthState);
   if (health.coldDay !== localDate || !health.coldIds.includes(id)) return false;
@@ -12348,9 +18243,7 @@ async function careForCold(db: Db, localDate: string, id: string): Promise<boole
     delete health.care[id];
     cured = true;
   }
-  await db.update(schema.worldState)
-    .set({ healthState: JSON.stringify(health) })
-    .where(eq(schema.worldState.id, 1));
+  await patchWorld(db, { healthState: JSON.stringify(health) });
   return cured;
 }
 
@@ -12358,7 +18251,7 @@ async function logColdCure(db: Db, id: string) {
   await addLog(
     db, "cold", "風邪、治ってきた",
     `${NAMES[id as ResidentId]}は温かくしてもらって、風邪が治ってきたみたい。`,
-    [{ speaker: id, text: CURE_FALLBACKS[id as ResidentId] }],
+    [{ speaker: id, text: pickLine(CURE_FALLBACKS[id as ResidentId]) }],
     [id],
   );
 }
@@ -12391,7 +18284,7 @@ async function applyTonight(
   localHour: number,
   opts: { addOwls?: string[]; addSleeps?: string[]; buildStage: number },
 ) {
-  const [st] = await db.select().from(schema.worldState).limit(1);
+  const st = await loadWorld(db);
   if (!st) return;
   const nk = tonightKeyFor(localDate, localHour);
   const misc = parseMisc(st.miscState);
@@ -12402,9 +18295,7 @@ async function applyTonight(
   for (const id of opts.addSleeps ?? []) {
     if (!misc.fxTonight.sleepIds.includes(id)) misc.fxTonight.sleepIds.push(id);
   }
-  const patch: { miscState: string; nightOwls?: string; sleepSpots?: string } = {
-    miscState: JSON.stringify(misc),
-  };
+  const patch: WorldPatch = { misc };
   if (st.nightKey === nk) {
     let owls = parseJson<string[]>(st.nightOwls, []);
     let owlsChanged = false;
@@ -12433,7 +18324,7 @@ async function applyTonight(
     if (owlsChanged) patch.nightOwls = JSON.stringify(owls);
     if (spotsChanged) patch.sleepSpots = JSON.stringify(spots);
   }
-  await db.update(schema.worldState).set(patch).where(eq(schema.worldState.id, 1));
+  await patchWorld(db, patch);
 }
 
 // The judged gift path: the review's verdict, clamped by the server's
@@ -12476,7 +18367,15 @@ async function applyJudgedGift(
 
   // Likes & dislikes: the deterministic floors cannot be argued with.
   const floorReason = dislikeFloorOf(itemName, characterId);
-  const disliked = floorReason !== null || review.verdict === "disliked";
+  // Beer (alcohol) carries the mirror-image LIKE floor: it is every
+  // resident's favourite （労働をいたわる神の水）, so no review may
+  // call it disliked, however bitter it argues the taste is.
+  const alcohol = isAlcoholItem(itemName);
+  // 栄養ドリンク: never a night owl, a solid energy floor, and a
+  // 🧣あったか — guaranteed deterministically, whatever the review
+  // says (see isTonicItem). Beer keeps its own floor above.
+  const tonic = isTonicItem(itemName);
+  const disliked = !alcohol && (floorReason !== null || review.verdict === "disliked");
   const reason = floorReason ?? review.reason;
 
   // Effects, clamped per tier; a disliked gift mostly lands on mood.
@@ -12510,6 +18409,18 @@ async function applyJudgedGift(
     if (favorite && kind === "thing" && review.verdict === "liked") {
       planned.mood = Math.max(planned.mood, 14);
     }
+    if (alcohol) {
+      // 神の水: a proper mood lift and a friend's bond, whatever
+      // numbers the review came back with.
+      planned.mood = Math.max(planned.mood, 14);
+      planned.bond = Math.max(planned.bond, 4);
+    }
+  }
+  // The tonic's energy floor: a recovery you can feel, floored by
+  // the server (the review may only add). A disliked tonic is
+  // barely drunk, so the floor does not apply there.
+  if (!disliked && tonic) {
+    planned.energy = Math.max(planned.energy, TONIC_ENERGY_FLOOR[strength]);
   }
   // The energy cap lifts only with strength (90 / 95 / 100).
   if (planned.energy > 0) {
@@ -12527,11 +18438,15 @@ async function applyJudgedGift(
   if (itemName.includes("おみくじ") || itemName.includes("フォーチュンクッキー")) specials.add("fortune");
   if (["鈴", "ハーモニカ", "楽器", "オルゴール", "笛", "太鼓", "ラッパ", "ギター", "バイオリン"].some((k) => itemName.includes(k))) specials.add("concert");
   if ((itemName.includes("ホールケーキ") || itemName.includes("鍋")) && (kind === "meal" || kind === "sweet")) specials.add("feast");
-  if (tierIdx >= 2 && pre.energizing) specials.add("nightowl");
+  if (tierIdx >= 2 && pre.energizing && !tonic) specials.add("nightowl");
   // 規格外の元気ドリンクは一人で飲みきるものではなく、その場の
   // みんなで分け合う（せんせいの指定例：100倍濃縮コーヒーで
   // みんな夜ふかし）。波及は同じ所在の子だけ（groupで絞る）。
   if (strength === "extreme" && pre.energizing && kind === "drink") specials.add("share");
+  // The tonic NEVER carries the night-owl special, even if the
+  // review attached one: it restores energy without keeping the
+  // drinker up (the owl steering below is inverted for it).
+  if (tonic) specials.delete("nightowl");
   if (disliked) {
     // A gift they hate is not shared, feasted on or celebrated.
     specials.delete("share");
@@ -12597,7 +18512,7 @@ async function applyJudgedGift(
       feeling: "うれしい",
       strength: 3,
     });
-  } else if (review.verdict === "liked") {
+  } else if (review.verdict === "liked" || alcohol) {
     await remember(db, characterId, {
       actor: "sensei",
       text: `せんせいに「${itemName}」をもらって嬉しかった`,
@@ -12631,12 +18546,23 @@ async function applyJudgedGift(
     owlIds.push(characterId, ...spreadTo);
     await applyTonight(db, args.localDate, args.localHour, { addOwls: owlIds, buildStage: tick.buildStage });
   }
+  if (tonic && !disliked) {
+    // The tonic's steering is the mirror image: its drinkers are
+    // steered OUT of tonight's owl roll — the same addSleeps
+    // exclusion an evening 寝なさい / a sleepy drink uses — so the
+    // recovered energy never turns into staying up past bedtime.
+    // Sleep itself proceeds exactly as usual.
+    await applyTonight(db, args.localDate, args.localHour, {
+      addSleeps: [characterId, ...spreadTo],
+      buildStage: tick.buildStage,
+    });
+  }
   if (specials.has("sleepy")) {
     await applyTonight(db, args.localDate, args.localHour, { addSleeps: [characterId], buildStage: tick.buildStage });
   }
   let seedNote = "";
   {
-    const [st] = await db.select().from(schema.worldState).limit(1);
+    const st = await loadWorld(db);
     const misc = parseMisc(st?.miscState);
     if (misc.fxDay !== args.localDate) {
       misc.fxDay = args.localDate;
@@ -12658,13 +18584,23 @@ async function applyJudgedGift(
       fx.readingDone = false;
     }
     // An extreme energizer's rebound is booked for the evening.
-    if (strength === "extreme" && pre.energizing && !fx.crashDone) {
+    // (Not the tonic's: it has no caffeine crash to rebound from.)
+    if (strength === "extreme" && pre.energizing && !tonic && !fx.crashDone) {
       const hoursToEvening = args.localHour < 17 ? Math.max(1, 17 - args.localHour) : 2;
       fx.crashAt = Date.now() + hoursToEvening * 3_600_000;
     }
     misc.fx[characterId] = fx;
     // Buffs / debuffs ride the shared status base.
     if (!disliked && kind === "drink" && pre.energizing) grantStatusFx(misc, characterId, "focus", 3, itemName);
+    // The tonic warms its drinker through — 🧣あったか on the
+    // gift path's usual 14h (through the night), unconditional on
+    // weather or season, for everyone who shared it too. As with
+    // every あったか, it also lifts さむい wherever the status is
+    // next checked.
+    if (!disliked && tonic) {
+      grantStatusFx(misc, characterId, "warm", 14, itemName);
+      for (const id of spreadTo) grantStatusFx(misc, id, "warm", 14, itemName);
+    }
     if (!disliked && (kind === "pretty" || kind === "sweet")) grantStatusFx(misc, characterId, "fragrant", 3, itemName);
     if (itemName.includes("星のかけら")) grantStatusFx(misc, characterId, "inspiration", 3, itemName);
     if (
@@ -12674,6 +18610,9 @@ async function applyJudgedGift(
       grantStatusFx(misc, characterId, "warm", 14, itemName);
     }
     if (disliked) grantStatusFx(misc, characterId, "sulky", 3, itemName);
+    // Beer is drunk, not just received: the ほろ酔い status lands
+    // (alcohol only — an energizing drink gives focus instead).
+    if (alcohol) grantTipsy(misc, characterId, itemName);
     const tomorrow = nextDateStr(args.localDate);
     if (specials.has("sleepy") || specials.has("spicy")) {
       if (misc.fxMorning.day !== tomorrow) {
@@ -12703,9 +18642,7 @@ async function applyJudgedGift(
         specials.delete("seed");
       }
     }
-    await db.update(schema.worldState)
-      .set({ miscState: JSON.stringify(misc) })
-      .where(eq(schema.worldState.id, 1));
+    await patchWorld(db, { misc });
   }
 
   // Warm food/drink still cares for a cold — unless they hated it.
@@ -12741,6 +18678,7 @@ async function applyJudgedGift(
   const luckWord = review.luck >= 2 ? "大吉" : review.luck === 1 ? "吉" : review.luck === 0 ? "中吉" : review.luck === -1 ? "小凶" : "凶";
   const specialNotes: string[] = [];
   if (specials.has("nightowl")) specialNotes.push("目が冴えてしまって、今夜は眠れそうにない（夜更かし確定）。");
+  if (tonic && !disliked) specialNotes.push("栄養ドリンクで元気が戻って、体がぽかぽか温まった（🧣あったか）。夜ふかしにはならず、今夜はふだん通りに眠れそう。");
   if (spreadTo.length > 0) specialNotes.push(`同じ場所にいた${spreadTo.map((id) => NAMES[id as ResidentId]).join("、")}にもおすそ分けした。`);
   if (specials.has("sleepy")) specialNotes.push("なんだか眠くなってきたみたい。今夜はぐっすり眠れそう。");
   if (specials.has("size-big")) specialNotes.push("食べたら体が大きくなった！（今日だけ）");
@@ -12754,6 +18692,7 @@ async function applyJudgedGift(
   if (args.questDone) specialNotes.push("おねだりしていたものだった！特別に喜んでいる。");
   if (args.furnishNote) specialNotes.push(args.furnishNote);
   if (disliked) specialNotes.push("ちょっとしょんぼりしてしまった。");
+  if (alcohol) specialNotes.push("ほろ酔いになってきたみたい。ビールは『労働をいたわる神の水』だね。");
 
   let entry: LogEntryOut;
   if (feastMode) {
@@ -12875,6 +18814,7 @@ async function applyJudgedGift(
     s === "fortune" ? `🔮 今日の運勢: ${luckWord}` : SPECIAL_LABEL[s],
   );
   if (disliked) specialLabels.unshift("😞 しょんぼり");
+  if (alcohol) specialLabels.push("🍺 ほろ酔い");
 
   ctx.invalidateQueries();
   return {
@@ -12898,7 +18838,7 @@ async function applyJudgedGift(
 
 // ------------------------------------------------- talk directives
 // A clear action instruction inside a one-to-one talk （寝なさい・
-// 起きて・食べて・こっち来て・糸作って) must change the world, not
+// 起きて・食べて・こっち来て・おうちに入って・糸作って・○○を運んで) must change the world, not
 // only the reply. The reply-only pattern is the failure this guards against:
 // 「寝なさい」 answered with おやすみ lines while the resident
 // stayed awake — and could be picked up a minute later, wide awake
@@ -12907,17 +18847,49 @@ async function applyJudgedGift(
 // it on their own, everything else goes to the model judge, and a
 // failed judgment means no directive (plain chat — a state change
 // is never guessed).
-type TalkDirective = "sleep" | "wake" | "eat" | "come" | "spin";
+type TalkDirective = "sleep" | "wake" | "eat" | "come" | "enter" | "spin" | "brew" | "carry";
 
 const talkDirectiveSchema = z.object({
-  directive: z.enum(["sleep", "wake", "eat", "come", "spin", "none"]),
+  directive: z.enum(["sleep", "wake", "eat", "come", "enter", "spin", "brew", "carry", "none"]),
 });
+
+// Who a carry ask （○○を運んで) names: the resident used as the
+// grammatical object (〜を) wins; otherwise the earliest resident
+// name mentioned. Null when no resident is named at all — the
+// carry then honestly cannot happen (nobody to carry).
+function parseCarryTarget(message: string): ResidentId | null {
+  let objectTarget: { id: ResidentId; idx: number } | null = null;
+  let earliest: { id: ResidentId; idx: number } | null = null;
+  for (const id of RESIDENT_IDS) {
+    const idx = message.indexOf(NAMES[id]);
+    if (idx < 0) continue;
+    if (!earliest || idx < earliest.idx) earliest = { id, idx };
+    const rest = message.slice(idx + NAMES[id].length);
+    if (/^(ちゃん|さん)?を/.test(rest) && (!objectTarget || idx < objectTarget.idx)) {
+      objectTarget = { id, idx };
+    }
+  }
+  return (objectTarget ?? earliest)?.id ?? null;
+}
 
 async function judgeTalkDirective(ctx: Ctx, message: string): Promise<TalkDirective | null> {
   if (/寝なさい|寝て|眠って|眠りなさい|寝る時間|もう寝/.test(message)) return "sleep";
   if (/起きて|起きなさい|目を覚ま|目覚め/.test(message)) return "wake";
   if (/こっち(に)?来て|こっち来|おいで|近くに来て/.test(message)) return "come";
+  // 入って: decisive only with a roof word in front of the verb —
+  // a bare 入って (a bath, a game) is not settled here and falls
+  // to the model judge below. Checked after sleep / wake / come,
+  // so their priority is untouched （家に帰って寝なさい still
+  // sleeps: the sleep pass above wins); its roof-word + verb
+  // shape cannot match the spin / brew / carry forms below,
+  // which key on their own objects （糸・醸造樽・運んで+名前）.
+  if (/(おうち|家|うち|テント|仮小屋|中)(に|へ)(入って|入ろう|入りなさい|入る|入れ|はいって|はいろう|はいりなさい|はいる|はいれ|戻って|戻ろう|戻りなさい|戻る|もどって|もどろう|帰って|帰ろう|帰りなさい|帰る|かえって|かえろう)/.test(message)) return "enter";
   if (/糸を紡|糸紡ぎ|糸作って|糸を作って|糸作り|糸を作る|糸つくって|糸にして/.test(message)) return "spin";
+  if (/醸造樽(を)?(作|つく)|ビール(を)?(作|つく|仕込)|栄養ドリンク(を)?(作|つく)|醸造(して|しよう|する)/.test(message)) return "brew";
+  // 運んで: decisive only when a resident is named as the one to
+  // carry — 「材料を運んで」 (a thing, no resident name) is not
+  // settled here and falls to the model judge below.
+  if (/(運んで|運んであげ|運んでくれ|運んでほしい|運んで欲しい)/.test(message) && parseCarryTarget(message) !== null) return "carry";
   try {
     const out = await ctx.inference.complete(
       [
@@ -12927,7 +18899,10 @@ async function judgeTalkDirective(ctx: Ctx, message: string): Promise<TalkDirect
         "- wake: 起きる・目覚めるよう促す指示",
         "- eat: 今ある食べ物を、今その場で食べるよう促す指示（料理を作る依頼、食べ物の感想・質問は none）",
         "- come: 自分のいる場所（庭）へ来る・出てくるよう促す指示",
+        "- enter: おうち／家／テントの中へ入る・戻るよう促す指示（庭へ出てくる come とは逆向き。寝る指示ではなく、起きたまま屋根の下へ入ること）",
         "- spin: 糸を紡ぐ・糸を作るよう頼む指示（糸そのものを作る依頼。布や毛布を織る依頼、糸についての質問・感想は none）",
+        "- brew: 醸造樽を作る／ビールや栄養ドリンクを仕込むよう頼む指示（飲みたい・飲ませてほしいというだけの願い、醸造についての質問・感想は none）",
+        "- carry: 住民の名前で指名された誰か（話しかけている相手ではない子）を、おうち／ベッド／テントなどの寝床まで運ぶよう頼む指示（物や材料を運ぶ依頼、運ぶことについての質問・感想は none）",
         "- none: 雑談・質問・感想・挨拶・願望など、上記以外すべて",
         "迷ったら none を選んでください。",
       ].join("\n"),
@@ -12942,33 +18917,40 @@ async function judgeTalkDirective(ctx: Ctx, message: string): Promise<TalkDirect
 // Fixed fallback lines for directive outcomes, used when generation
 // fails: by the time one of these is spoken, the state has actually
 // changed (or honestly not), so the line agrees with the world.
-const EAT_FALLBACKS: Record<ResidentId, string> = {
+const EAT_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "もぐもぐ…うまいじゃん！ぼく、お腹いっぱいになってきたよ！",
   mozuku: "もぐもぐ…！おいしーい！もづく、元気でてきたー！",
   rakasha: "もぐもぐ…ふふ、温かくておいしいです。ありがとうございます。",
   mitora: "もぐもぐ！おいしいおいしい！キラキラな味がする！",
   nox: "もぐもぐ…うん、悪くない。体が温まってきた。",
 };
-const FULL_FALLBACKS: Record<ResidentId, string> = {
+const FULL_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "ぼく、もうお腹いっぱいだよ！これ以上は入らないじゃん！",
   mozuku: "もづく、もうお腹ぱんぱんー！食べられないよー！",
   rakasha: "ふふ、もうお腹いっぱいです。気持ちだけ、いただきますね。",
   mitora: "もうお腹いっぱい！ぱんぱんだよ！",
   nox: "もう満ちている。これ以上は、入らない。",
 };
-const NOFOOD_FALLBACKS: Record<ResidentId, string> = {
+const NOFOOD_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "食べたいけど…台所に何もないじゃん！何か採ってこようか？",
   mozuku: "食べたいー！でも台所、からっぽみたい…何か作らなきゃだねー！",
   rakasha: "食べたいのですが、台所に今すぐ食べられるものがありませんね…。",
   mitora: "食べたい！でも何もないみたい…探しに行こうかな！",
   nox: "食べ物が、ない。今は、待つしかないようだ。",
 };
-const COME_FALLBACKS: Record<ResidentId, string> = {
+const COME_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "はーい！ぼく、来たよ！すぐ行くじゃん！",
   mozuku: "はーい！もづく、来たよー！なになにー？",
   rakasha: "はい、参りますね。そちらへ行きます。",
   mitora: "はーい！行く行く！何か見つけたの？",
   nox: "来た。…呼んだ？",
+};
+const ENTER_FALLBACKS: Record<ResidentId, LinePool> = {
+  mekabu: "はーい！ぼく、おうちに入るー！中でぬくぬくするじゃん！",
+  mozuku: "はーい！もづく、おうちにはいるー！あったかーい！",
+  rakasha: "はい、中に入りますね。おうちの中で、ゆっくり過ごしましょう。",
+  mitora: "はーい！おうちに入るー！中で星の本を読むんだー！",
+  nox: "うん、入る。…中は静かで、温かい。",
 };
 
 // Worn out (元気ほぼ0): the resident does not collapse on the spot,
@@ -12978,7 +18960,7 @@ const COME_FALLBACKS: Record<ResidentId, string> = {
 // had joined in. Used by postWorldPrompt's reaction scene, both as
 // the generation instruction and as these fixed fallback lines.
 const EXHAUSTED_ENERGY = 10;
-const EXHAUSTED_FALLBACKS: Record<ResidentId, string> = {
+const EXHAUSTED_FALLBACKS: Record<ResidentId, LinePool> = {
   mekabu: "ぼくも行きたいけど…もう体が動かないや。ここで応援してる！",
   mozuku: "行きたーい…けど、もづく、もうへとへとで体がついてこないの…。ここで見送るね…",
   rakasha: "私もお手伝いしたいのですが…もう疲れて、体が言うことをきいてくれなくて。ここで見送りますね。",
@@ -12986,8 +18968,1496 @@ const EXHAUSTED_FALLBACKS: Record<ResidentId, string> = {
   nox: "行きたい気持ちはある。だが、体がもう限界だ。ここで休んで見送る。",
 };
 
+// ------------------------------------------------- 固定文レパートリー
+// Extra variants for the fixed lines above （せんせいの「固定文
+// レパートリー増やしたいね」, 2026-12-11). Every pool keeps its
+// original line first; these are merged in behind it at module load,
+// and pickLine draws one at random (never twice in a row), so the
+// same moment — a poke, a big cry, a chilly morning — does not
+// always say the same words. Each variant stays in the resident's
+// own voice （めかぶは「ぼく」、もづくはハイテンション、らかしゃは
+// 丁寧に、みとらは星と探検、ノクスは静かに均衡). Generated
+// dialogue is still primary wherever it exists; this only widens
+// the fixed lines themselves. To add more later, append strings to
+// the matching pool below — nothing else needs to change.
+// Merging is append-capable: a pool that already carries variants
+// (an array) grows by the new lines instead of being skipped, so a
+// later 増量 round can call these again for the same pool. Lines
+// already present are never duplicated. All merging happens at
+// module load, before the first pickLine draw, so the shuffle bags
+// key on the final merged arrays.
+function addLineVariants(
+  pool: Record<ResidentId, LinePool>,
+  extra: Partial<Record<ResidentId, readonly string[]>>,
+) {
+  for (const id of RESIDENT_IDS) {
+    const base = pool[id];
+    const lines = typeof base === "string" ? [base] : [...base];
+    for (const line of extra[id] ?? []) {
+      if (!lines.includes(line)) lines.push(line);
+    }
+    pool[id] = lines;
+  }
+}
+function addTouchVariants(kind: TouchKind, extra: Partial<Record<ResidentId, readonly string[]>>) {
+  for (const id of RESIDENT_IDS) {
+    const base = TOUCH_FALLBACKS[id][kind];
+    const lines = typeof base === "string" ? [base] : [...base];
+    for (const line of extra[id] ?? []) {
+      if (!lines.includes(line)) lines.push(line);
+    }
+    TOUCH_FALLBACKS[id][kind] = lines;
+  }
+}
+function addPropVariants(
+  prop: "balloon" | "magnet" | "bucket",
+  extra: Partial<Record<ResidentId, readonly string[]>>,
+) {
+  addLineVariants(PROP_FX_FALLBACKS[prop], extra);
+}
 
-export const Actions = {
+// --- ふれあい (touch gestures)
+addTouchVariants("poke", {
+  mekabu: ["わっ！？びっくりしたじゃん！リング、パチッて光っちゃった！", "ちょんってした？ぼく、くすぐったいとこ当たったかも！"],
+  mozuku: ["ひゃっ！？今の、せんせいの指ー？もづく、跳ねちゃったよー！", "つんつんされたー！もづくもつんつん返ししちゃうよー？"],
+  rakasha: ["わっ…！あの、今つつかれました…？びっくりしました…。", "きゃっ…！ふふ、くすぐったいところでした…。"],
+  mitora: ["ひゃっ！？今つついたでしょ！みとら、星みたいに跳ねたよ！", "わっ！？びっくりしたー！心臓がキラキラしてる！"],
+  nox: ["…つん、と来たね。驚きも、静けさも、どちらも一瞬。", "…今、触れたね。指先の温度が、少し残っている。"],
+});
+addTouchVariants("angry", {
+  mekabu: ["もー！つつくの禁止ー！ぼく、工具箱に隠れちゃうよ！？", "もう知らない！ぼくのほっぺ、つつきすぎで赤くなっちゃうじゃん！"],
+  mozuku: ["もーもー！つつきすぎー！もづく、ぷんぷんになっちゃうよー！", "やめてよー！もづくのほっぺ、へこんじゃうー！"],
+  rakasha: ["あの…ほんとうに、もう少しだけ休ませてください…。すねてしまいますよ…？", "も、もう…！何度もは困ります…。お茶で、仲直りしましょう…？"],
+  mitora: ["もー！何回つつくの！みとら、星の向こうまで逃げちゃうよ！", "つつきすぎー！みとらのほっぺ、もう限界だよ！"],
+  nox: ["…しつこいのは、均衡を乱す。…少し、離れて。", "…もう、やめて。静かな方へ、戻らせて。"],
+});
+addTouchVariants("lift", {
+  mekabu: ["うわわ、ぼく飛んでる！？足がぶらぶらするー！落とさないでね！", "つままれたー！ぼくの工具箱、置いてきちゃったじゃん！"],
+  mozuku: ["ふわーーっ！？せんせい、もづく浮いてるー！ぎゅーってつかまってるからねーー！", "わーわー！高い高いー！もづく、鳥さんみたいー！"],
+  rakasha: ["きゃっ…！た、高いです…！落とさないでくださいね…！", "わ、わぁ…浮いています…！足が、ぶらぶらします…。"],
+  mitora: ["うわー！浮いてる浮いてる！みとら、星に近づいた気がするー！", "わわっ、つままれたー！下が遠いよー！ぎゅってしてるからね！"],
+  nox: ["…高いね。空に近いのも、地面が遠いのも、どちらも本当。", "…つままれた。…落とすなら、そっとね。"],
+});
+addTouchVariants("landGentle", {
+  mekabu: ["ふわっと着地！せんせい、運び方が上手いじゃん！", "ありがと！ぼく、無事に帰還したよ！"],
+  mozuku: ["そーっと置いてくれたー！もづく、ほっとしたー！ありがとー！", "着地成功ー！せんせいの手、やさしいねー！"],
+  rakasha: ["ふぅ…無事に着地できました。ありがとうございます…。", "そっと下ろしてくださって…ほっとしました…。"],
+  mitora: ["ふわっ、帰還！みとら、無事に地面に戻ったよ！ありがと！", "そっと置いてくれたー！星の旅から帰ってきた気分！"],
+  nox: ["…静かな着地。ありがとう、均衡が戻った。", "…そっと、だね。…そういうのが、いい。"],
+});
+addTouchVariants("landHard", {
+  mekabu: ["どすん！いったーい！ぼくのおしり、ぺったんこじゃん…！", "うわっ、落とされたー！次はもっと低くからにしてよー！"],
+  mozuku: ["どてーん！いったいよー！もづく、星が見えたー…！", "うわーん、落っこちたー！せんせい、もっと優しくしてー！"],
+  rakasha: ["きゃっ…！どすんと…。大丈夫ですけど、驚きました…。", "いたっ…！あの、次はもう少し低くからお願いします…。"],
+  mitora: ["どすん！いったぁ…みとら、地面に星型の跡ついちゃうよ…！", "うわっ、落ちたー！次はふわっとお願いね！"],
+  nox: ["…どすん。…痛い。落とす高さにも、均衡があるはずだよ。", "…着地が、乱暴だった。…次は、そっと。"],
+});
+addTouchVariants("pet", {
+  mekabu: ["えへへ…なでなでされると、ぼく眠くなっちゃうかも…。", "わー、気持ちいい…！もう少しだけ、お願い…！"],
+  mozuku: ["えへへへー！もづく、なでなで大好きー！もっともっとー！", "ふにゃ〜…なでられると、とろけちゃうー…。"],
+  rakasha: ["ふふ…なでなで、ありがとうございます。心がほぐれますね…。", "えへ…もう少しだけ、お願いしてもいいですか…？"],
+  mitora: ["えへへ、なでなでー！みとら、星みたいにぽかぽかしてきた！", "わーい、なでなで！もっと撫でてほしいなー！"],
+  nox: ["…撫でる手は、温かい。…もう少しだけ、ここにいて。", "…悪くない。静かで、ちょうどいい圧だね。"],
+});
+addTouchVariants("dizzyPet", {
+  mekabu: ["うー…ありがと、ぼく少し楽になった…。", "なでなで…目まいが、ゆっくり止まってきたかも…。"],
+  mozuku: ["うぅ…なでてくれてありがとー…ぐるぐるが、ほどけてきた…。", "ふぅ…もづく、ちょっと落ち着いた…ありがとねー。"],
+  rakasha: ["ありがとうございます…撫でてもらうと、世界が静かになります…。", "ふぅ…少し、楽になりました…。そばにいてくださって、ありがとうございます。"],
+  mitora: ["うー…ありがと。回る星が、ゆっくりになってきた…。", "なでなで…みとら、ちょっと復活してきたかも…。"],
+  nox: ["…ありがとう。回転が、静まりつつある。", "…撫でる手で、均衡が戻ってくる。…不思議だね。"],
+});
+addTouchVariants("tickle", {
+  mekabu: ["あはははは！だめだめ、ぼく笑いすぎてお腹痛いー！", "きゃはは！やめてー！ぼくの弱点、そこなんだってー！"],
+  mozuku: ["あっははは！もづく、笑い転げちゃうー！やめてー！", "きゃー！くすぐったいー！もづく、涙出てきたー！"],
+  rakasha: ["ふふ、あはは…！だ、だめです、笑いが止まりません…！", "きゃっ、ふふふ…！くすぐったいですよぅ…もう…！"],
+  mitora: ["あははは！やだー、くすぐったい！みとら笑いすぎて星が見えるー！", "きゃははは！そこ弱いんだってー！やめてー！"],
+  nox: ["…ふっ、ははは…や、やめ…均衡が、崩れる…はは。", "…くすぐるのは、反則だと思う…ふふ、はは…。"],
+});
+addTouchVariants("hug", {
+  mekabu: ["わー、ぎゅーってされた！ぼく、あったかいじゃん…！", "抱っこだー！せんせいの手、大きくて安心するね！"],
+  mozuku: ["ぎゅーー！もづく、抱っこ大好きー！あったかいよー！", "わーい抱っこー！もづく、とろけちゃうー！"],
+  rakasha: ["抱っこ…ふふ、温かいですね。少しだけ、甘えてもいいですか…。", "ぎゅっと…ありがとうございます。心が、ほっとします…。"],
+  mitora: ["ぎゅーってされたー！みとら、ぽかぽかしてきた！", "抱っこだー！せんせい、ありがと！もうちょっとこのままで！"],
+  nox: ["…抱っこ。温かさも、静けさも、どちらもここにある。", "…ぎゅっと、だね。…悪くない。もう少しだけ。"],
+});
+addTouchVariants("jump", {
+  mekabu: ["とーん！ぼく、今すっごい高く跳んだじゃん！見てた！？", "ぴょんぴょん！ぼく、ばねみたいに跳べるんだよ！"],
+  mozuku: ["ぴょーーん！もづく、空に手が届きそうだったー！", "とーんとーん！ジャンプ楽しいー！もう一回ー！"],
+  rakasha: ["わっ…跳ねました…！ふふ、なんだか体が軽いです…。", "ぴょん…！あの、今の見えましたか…？少し、嬉しいです…。"],
+  mitora: ["ぴょーん！みとら、星にタッチしそうだったでしょ！？", "とーん！今のジャンプ、自己ベストかも！"],
+  nox: ["…跳んだ。上がるのも、下りるのも、どちらも一瞬だね。", "…ぴょん。…体が軽い日は、均衡も軽い。"],
+});
+addTouchVariants("dizzy", {
+  mekabu: ["うぅ…ぼくの目、ぐるぐる…工具箱が二つに見える…。", "ふらふら…世界、止まってー…ぼく座る…。"],
+  mozuku: ["ぐるぐるー…もづく、まっすぐ歩けないよー…。", "うぅ…目が回るー…地面が、ゆらゆらしてる…。"],
+  rakasha: ["うぅ…目まいが…少し、座らせてください…。", "ふらふらします…世界が、ゆっくり回っています…。"],
+  mitora: ["ぐるぐる…星が全部、回って見える…本物じゃないやつ…。", "うぅ…みとら、まっすぐ立てないよー…。"],
+  nox: ["…回る。均衡が、どこかへ行ってしまった…。", "…ふらつく。…少し、静かにさせて。"],
+});
+addTouchVariants("sleepyTouch", {
+  mekabu: ["んん…ぼく、ねむい…工具の夢、見てる途中…すー…。", "むにゃ…あした、あそぼ…すー…。"],
+  mozuku: ["ん…もづく、夢の中でものづくりしてるの…すー…。", "むにゃむにゃ…おやすみ…また明日ね…すー…。"],
+  rakasha: ["んん…お茶の夢を…見ていました…すー…。", "むにゃ…明日、記録しますね…すー…。"],
+  mitora: ["ん…星が…あと一個…数えたら寝る…すー…。", "むにゃ…星座の夢…見てる途中…すー…。"],
+  nox: ["…ん。夜は、静かな方に任せて…すー…。", "…むにゃ。昼と夜の、境目で寝てる…すー…。"],
+});
+addTouchVariants("found", {
+  mekabu: ["わっ、見つかったー！ぼくの隠れ場所、完璧だったはずじゃん！", "えー！もう見つけたの！？ぼく、次はもっと上手に隠れる！"],
+  mozuku: ["きゃー！見つかっちゃったー！もづくの隠れ場所、バレバレだったー？", "えへへ、見つかったー！次はもっとすごいとこに隠れるよー！"],
+  rakasha: ["きゃっ…見つかってしまいました…。ふふ、参りました…。", "わっ…！あの、よく分かりましたね…。さすがです…。"],
+  mitora: ["あー！見つかったー！みとら、あと少しで勝てたのにー！", "えー！もう見つけたの！？次は星の影に隠れるんだから！"],
+  nox: ["…見つかった。隠れる側も、探す側も、どちらも楽しそうだね。", "…ここだよ、と見つけられた。…次は、もっと静かに隠れる。"],
+});
+addTouchVariants("splash", {
+  mekabu: ["ぼしゃーん！？ぼく、水の中じゃん！…びしょびしょだよー…。", "うわっ、つめたっ！ぼく、池に落とされたー！…泳いで上がる…。"],
+  mozuku: ["ぼしゃーん！つめたーい！もづく、びしょ濡れだよー…！", "きゃー！水の中ー！もづく、ぱしゃぱしゃ上がるからねー！"],
+  rakasha: ["ぼしゃっ…！？つ、冷たいです…！びしょ濡れになってしまいました…。", "きゃっ…水の中…！は、恥ずかしいです…早く上がります…。"],
+  mitora: ["ぼしゃーん！つめたーい！みとら、水の星になっちゃった…！", "うわっ、池に落ちたー！…びしょびしょで、情けないよー…。"],
+  nox: ["…ぼしゃん。水は冷たい。岸は遠くない。…上がろう。", "…濡れた。…乾くまで、静かにしていよう。"],
+});
+addTouchVariants("splashWake", {
+  mekabu: ["すやぁ…ぼしゃっ！？つめたっ！？ぼく、水の中で起きたじゃん！", "むにゃ…うわっ！？水！？ぼく寝てたのに、びしょびしょだよー…。"],
+  mozuku: ["むにゃ…ぼしゃーん！？つめたーい！もづく、水の中で目覚めたー！", "すー…きゃー！？水の中ー！もづく、びっくりして起きたよー！"],
+  rakasha: ["んん…ぼしゃっ！？冷たっ…！はっ、起きました…水の中でした…。", "すや…きゃっ！？水…！寝ていたのに、びしょ濡れです…。"],
+  mitora: ["すや…ぼしゃーん！？わーっ冷たい！みとら、水の中で起きたー！", "むにゃ…うわっ！？水！？星の夢が、水の夢に変わっちゃった…！"],
+  nox: ["…眠りから、水の冷たさへ。…目覚めとしては、乱暴だね。", "…ぼしゃん。…起きた。びしょ濡れで、均衡も濡れた。"],
+});
+
+
+// --- 大泣き・すね・大暴れ (cry / sulk / tantrum)
+addLineVariants(CRY_FALLBACKS, {
+  mekabu: ["うわーーん！ぼく、もう限界だよー！涙が止まらないじゃん…！", "ひっく…うわぁん！ぼく、こんな気持ち、どうしたらいいか分かんないよー！"],
+  mozuku: ["うわぁーーん！もづく、悲しくて涙がぽろぽろ出ちゃうよぉ…！", "ひっくひっく…もうやだぁ…もづく、泣き止めないの…！"],
+  rakasha: ["うぅ…ごめんなさい、涙が…止まらなくて…うわぁん…。", "ひっく…あの、少しだけ…泣かせてください…うぅ…。"],
+  mitora: ["うわーーん！みとら、もうやだー！涙で星が見えないよぉ…！", "ひっく…やだやだー！みとら、泣き止めないの…！"],
+  nox: ["…うぅ…あぁ…涙が、止まらない…均衡が、崩れたまま…。", "…ひっく…こんなの、静かじゃない…うぅ…。"],
+});
+addLineVariants(CRY_COMFORT_FALLBACKS, {
+  mekabu: ["よしよし…ぼくがそばにいるよ。泣きたいだけ、泣いていいんだよ。", "だいじょうぶだよ。ぼくの工具箱、貸してあげるから…ね？"],
+  mozuku: ["よしよし〜、もづくがぎゅーってしてあげる。泣いてもいいんだよ〜。", "だいじょうぶだよー。もづくがそばにいるから、ゆっくり泣いてね。"],
+  rakasha: ["大丈夫ですよ…温かいお茶を淹れますね。ゆっくり、呼吸しましょう…。", "そばにいますからね…。涙が止まるまで、ここにいますよ。"],
+  mitora: ["よしよし…みとらがついてるよ。泣き止んだら、一緒に星を見ようね。", "だいじょうぶだよ。みとらの星、貸してあげる。ぎゅっと握っててね。"],
+  nox: ["…よしよし。泣く側も、寄り添う側も、どちらもここにいるよ。", "…大丈夫。涙が止まるまで、静かにそばにいる。"],
+});
+addLineVariants(GRUMPY_FALLBACKS, {
+  mekabu: ["もうー！ぼく、ぷんぷんだよ！しばらく工具箱の後ろに隠れてるからね！", "ひどいじゃん！ぼくのこと、大事にしてくれないと、もう遊んであげないよ！"],
+  mozuku: ["もー！！もづく、すねちゃったんだから！ぷんぷんのぷんだよー！", "ひどーい！もづく、しばらく知らないふりしちゃうんだからねー！"],
+  rakasha: ["あの…もう、すねてしまいます…。優しくしてくださいね…？", "もう…悲しいです…。しばらく、ノートの後ろに隠れています…。"],
+  mitora: ["もー！みとら、ぷんぷん！星の向こうまで、すねに行っちゃうよ！", "ひどいよー！みとら、もう知らない！…ほんとは知ってるけど！"],
+  nox: ["…すねた。均衡は、とうに崩れた。…しばらく、静かにさせて。", "…何度もは、よくない。…今は、そっとしておいて。"],
+});
+addLineVariants(STOMP_FALLBACKS, {
+  mekabu: ["やだやだー！ぼく、足をばたばたしちゃうからね！もうー！", "ジタバタジタバタ！ぼくの怒り、止まらないじゃん！"],
+  mozuku: ["やーだー！もづく、ジタバタの舞を踊っちゃうもん！", "ばたばたばた！もづくの怒り、爆発しちゃうよー！"],
+  rakasha: ["も、もう…！わたし、足をばたばたしてしまいます…！やめてください…！", "ジタバタ…！あの、怒っているんです、私…！"],
+  mitora: ["やだー！みとら、ジタバタしちゃうー！もう、ほんとにやだー！", "ばたばた！みとらの怒り、星まで届いちゃうよ！"],
+  nox: ["…やめろ。…足が、勝手にばたつく…均衡の、反乱だ…！", "…ジタバタ…！こんなの、静かじゃない…！"],
+});
+addLineVariants(TANTRUM_FALLBACKS, {
+  mekabu: ["うわーーん！もう知らない！ぼく、庭じゅう走り回っちゃうからねーー！", "知らない知らないー！ぼくの大暴れ、止められるもんなら止めてみてー！"],
+  mozuku: ["もう知らないーー！もづく、庭じゅう駆け回っちゃうんだからーー！", "うわーん！もづくの大暴れ、はじまるよーー！止まらないよー！"],
+  rakasha: ["も、もう限界です…！わたし、走り出してしまいます…！わーん！", "ごめんなさい…！止まれません…！庭を、駆け回ってしまいます…！"],
+  mitora: ["知らない知らないー！みとら、星の速さで走っちゃうもんねー！", "うわーん！みとらの大暴れ、はじまるよーー！"],
+  nox: ["…もう、知らない。均衡など、捨てた。…走る、走ってやる…！", "…限界だ。静けさは、置いていく。…走る…！"],
+});
+
+// --- 寒さ・風邪・朝 (cold / sickness / morning)
+addLineVariants(CHILLY_FALLBACKS, {
+  mekabu: ["ぶるぶる…ぼく、歯がカチカチ鳴っちゃうじゃん…。", "さむーい…！ぼくのサングラス、曇ってきたかも…。"],
+  mozuku: ["ちべたいよ〜…もづく、ぶるぶる震えちゃうー…。", "さむさむー…！もづく、あったかいものがほしいよー…。"],
+  rakasha: ["寒いですね…。温かいお茶が、恋しくなります…。", "ぶるっ…指先が冷えて、ペンが持てません…。"],
+  mitora: ["さむーい…！みとら、星の光であったまりたいよぉ…。", "ぶるぶる…手が凍って、星が数えられない…。"],
+  nox: ["…寒い。太陽の方も、月の方も、どちらも冷えた…。", "…ぶるっ。…温かい場所へ、移ろう。"],
+});
+addLineVariants(FIRE_WARM_FALLBACKS, {
+  mekabu: ["はぁ〜、あったかーい！ぼく、生き返ったじゃん！", "火のそば、最高ー！ぼくの手、ぽかぽかしてきた！"],
+  mozuku: ["はぁ〜…火ってあったかいねー！もづく、とろけちゃうー！", "ぽかぽかー！もづくの指先、生き返ったよー！"],
+  rakasha: ["ああ、温かい…。火のそばは、心までほぐれますね…。", "ふぅ…指先が、ぽかぽかしてきました…。"],
+  mitora: ["あったかーい！みとら、星見の準備完了だよ！", "はぁ〜、火のそば最高ー！ぽかぽかしてきた！"],
+  nox: ["…火はいい。冷えた側と、温かい側の、境目に座ろう。", "…ぽかぽかする。…静かな、温かさだね。"],
+});
+addLineVariants(WAKE_FALLBACKS, {
+  mekabu: ["ふぁー…ぼく起きた！今日は何を作ろうかなー！", "んーっ！よく寝たじゃん！ぼく、今日も元気だよ！"],
+  mozuku: ["ふぁ〜〜…もづく起きたー！今日もものづくり、がんばるよー！", "んんー…おはよー！もづく、今日も元気いっぱいだよー！"],
+  rakasha: ["ふぁ…おはようございます。今日の記録も、大切に書きますね。", "ん…よく眠れました。おはようございます。お茶を淹れましょうか。"],
+  mitora: ["ふぁー…おはよー！今日はどんな星が見えるかな！", "んーっ！みとら起きた！今日も探検日和だよ！"],
+  nox: ["…ふぁ。朝が来たね。昼の静けさも、悪くない。おはよう。", "…ん。起きた。…今日も、均衡でいこう。"],
+});
+addLineVariants(RAINBOW_FALLBACKS, {
+  mekabu: ["虹だ虹だー！ぼく、あの橋を渡ってみたいじゃん！", "見てー！虹！ぼくのリングも、虹色に光ってる気がする！"],
+  mozuku: ["わぁー…虹だー！空に大きなリボンがかかってるみたいー！", "虹ー！雨のあとのご褒美だねー！もづく、嬉しいー！"],
+  rakasha: ["まあ…虹ですね。今日の記録に、色鉛筆で描いておきましょう。", "雨上がりの虹…。静かで、きれいな景色ですね。"],
+  mitora: ["虹だー！あの先には、星の国があるのかな！？", "わーい虹！みとら、あの橋を渡って探検したいー！"],
+  nox: ["虹。雨と晴れ、どちらもあってこその色だね。", "…きれいだ。空の均衡が、色になったみたい。"],
+});
+addLineVariants(SNEEZE_FALLBACKS, {
+  mekabu: ["へっくしゅん！…ぼく、鼻がむずむずするじゃん…。", "くしゅんくしゅん！…あれ、ぼく風邪ひいたかも…。"],
+  mozuku: ["はっくしゅん！…もづく、鼻がチカチカするー…。", "くしゅん！…あれ、もづく風邪ひいちゃったかもー…。"],
+  rakasha: ["くしゅん…くしゅん…。あら、風邪みたいです…。", "へっくしゅん…。ごめんなさい、鼻がむずむずして…。"],
+  mitora: ["くしゅん！…星じゃなくて、鼻が光ってる気がする…。", "はっくしゅん！…みとら、風邪ひいちゃったかも…。"],
+  nox: ["…くしゅん。…体が、冷えた方に偏っている…。", "…へっくしゅん。…温かい方へ、戻らなきゃ。"],
+});
+addLineVariants(WORRY_FALLBACKS, {
+  mekabu: ["だいじょうぶ！？ぼくが毛布、持ってくるよ！すぐ戻るからね！", "心配だよ…。ぼくがそばにいるから、ゆっくり休んでね。"],
+  mozuku: ["だいじょうぶー？もづくが温かいもの、作ってくるねー！", "心配だよー…。もづくがそばにいるから、あったかくしてね。"],
+  rakasha: ["まあ、大変…。温かいお茶と、毛布を持ってきますね。", "心配です…。今日は無理せず、ゆっくり休んでくださいね。"],
+  mitora: ["だいじょうぶ？みとらが星の毛布、かけてあげる！", "心配だよ…。あったかくして、ゆっくり休んでね。"],
+  nox: ["…無理はしないで。温めるのも、休むのも、どちらも大事。", "…心配だ。…そばにいるから、静かに休んで。"],
+});
+addLineVariants(CURE_FALLBACKS, {
+  mekabu: ["鼻がすっきりした！ぼく、もう元気いっぱいだよ！ありがと！", "へへ、治ったじゃん！ぼく、工具いじり再開するよ！"],
+  mozuku: ["もづく、治ったー！鼻がすーすーするー！ありがとねー！", "へへへ、元気復活ー！もづく、ものづくり再開だよー！"],
+  rakasha: ["おかげさまで、すっかり楽になりました。ありがとうございます。", "ふふ、治りました。温かいお茶と、心配のおかげですね。"],
+  mitora: ["鼻が通ったー！星もよく見える！ありがとう！", "治った治ったー！みとら、探検再開だよ！"],
+  nox: ["…治った。温かさと、休むこと、どちらも効いた。", "…鼻が、すっきりした。…ありがとう。"],
+});
+
+
+// --- 休憩・気絶・運搬・昼寝 (rest / collapse / carry / nap)
+addLineVariants(REST_FALLBACKS, {
+  mekabu: ["ぼく、ちょっと疲れちゃった…おうちでごろんしてくるー…。", "ふぁ…目がしょぼしょぼする…ぼく、少し休んでくるね…。"],
+  mozuku: ["もづく、電池切れ寸前…おうちでひと休みしてくるー…。", "ふぁ〜…もづく、ちょっと横になってくるねー…。"],
+  rakasha: ["少し、疲れてしまいました…。おうちでお茶を飲んで、休んできますね…。", "ふぁ…目が重いです…。少しだけ、横になってきます…。"],
+  mitora: ["みとら、ちょっと疲れちゃった…おうちで充電してくる…。", "ふぁ…星見の前に、ひと休み…おうちでごろんしてくる…。"],
+  nox: ["…消耗が過ぎた。家で、静かに休む…。", "…少し、偏りすぎた。…横になって、均そう。"],
+});
+addLineVariants(COLLAPSE_FALLBACKS, {
+  mekabu: ["…ぼく、もう…目が開かない…すー…。", "…工具…あとで…すー…。"],
+  mozuku: ["…もづく、もう限界…ぱた…すー…。", "…ものづくり…あとで…すー…。"],
+  rakasha: ["…ごめんなさい、少しだけ…横に…すー…。", "…記録は…あとで…すー…。"],
+  mitora: ["…星が…遠くなってく…すー…。", "…探検は…あとで…すー…。"],
+  nox: ["…限界、か。少しだけ、静かに…すー…。", "…均衡が…眠りに…すー…。"],
+});
+addLineVariants(CARRY_FALLBACKS, {
+  mekabu: ["わっ、倒れちゃった！？ぼくが寝るところまで運ぶよ！よいしょ！", "だいじょうぶ！？ぼくの背中、貸してあげる！布団まで運ぶね！"],
+  mozuku: ["大変だー！もづくの背中、空いてるよー！布団まで直行だねー！", "倒れちゃったー！もづくの背中に乗ってー！布団まで運ぶよー！"],
+  rakasha: ["大変です…！私の背中、空いていますよ。布団まで直行しましょうね…。", "大変…！そっと背負いますね。ゆっくり休んでください。"],
+  mitora: ["わわっ、大変！みとらが運ぶ！あったかい布団が先だよ！", "倒れちゃった！？みとらの背中、貸してあげる！よいしょ！"],
+  nox: ["…倒れたね。ほら、運ぶから。休むのも、均衡のうち。", "…背負うよ。…静かに、布団まで運ぼう。"],
+});
+addLineVariants(NAP_FALLBACKS, {
+  mekabu: ["ふぁ…ぼく、木の下でちょっとだけごろん…すー…。", "ん…お昼寝の時間…ぼく、少しだけ寝るね…すー…。"],
+  mozuku: ["ふぁ〜…もづく、ちょっとだけお昼寝するー…すー…。", "んん…眠くなってきた…もづく、ごろんするね…すー…。"],
+  rakasha: ["少しだけ、目を閉じますね…。お茶のあとは、眠くなります…。", "ふぁ…お昼寝の時間ですね…少しだけ、休みます…。"],
+  mitora: ["ふぁ…星は夜までお休み…みとらも、ちょっとだけ…すー…。", "ん…眠くなってきた…木の下でごろん…すー…。"],
+  nox: ["…充電タイム。…木陰で、ごろんしよう…すー…。", "…ふぁ。昼寝も、均衡のうちだね…すー…。"],
+});
+addLineVariants(RELOCATE_FALLBACKS, {
+  mekabu: ["…ぽつぽつ…雨だ…ぼく、中へ避難…すー…。", "…ぬれちゃう…屋根の下へ…すー…。"],
+  mozuku: ["…雨だ…もづく、おうちに避難するー…すー…。", "…ぬれちゃうよ…屋根の下、屋根の下…すー…。"],
+  rakasha: ["…雨…このままでは風邪をひいてしまいます…お布団へ…。", "…雨の音…屋根の下で、眠りましょう…。"],
+  mitora: ["…雨で星が見えない…おうちで寝る…すー…。", "…ぬれちゃう…屋根の下へ行こう…すー…。"],
+  nox: ["…ぽつぽつ。…雨だね。中へ、避難しよう…。", "…雨の夜は、屋根の下が均衡だね…。"],
+});
+addLineVariants(SNOW_RELOCATE_FALLBACKS, {
+  mekabu: ["…はらはら…雪だ…ぼく、中へ避難…すー…。", "…つめたい…屋根の下へ…すー…。"],
+  mozuku: ["…雪だ…もづく、おうちに避難するー…すー…。", "…つめたいよ…屋根の下、屋根の下…すー…。"],
+  rakasha: ["…はらはら…雪です…中へ避難しましょう…すー…。", "…雪の夜は、屋根の下で眠りましょう…。"],
+  mitora: ["…はらはら…雪だ…みとら、中へ避難…すー…。", "…つめたい…屋根の下へ行こう…すー…。"],
+  nox: ["…はらはら。…雪だね。中へ、避難しよう…。", "…雪の夜は、屋根の下が均衡だね…。"],
+});
+
+// --- ごはん・呼びかけ・おうち (food / come / enter / exhausted)
+addLineVariants(EAT_FALLBACKS, {
+  mekabu: ["もぐもぐ…うまいじゃん！ぼく、元気でてきたよ！", "はふはふ…おいしいー！ぼく、おかわりほしいかも！"],
+  mozuku: ["もぐもぐ…！おいしーい！もづく、ほっぺが落ちちゃうー！", "はふはふ…あったかくておいしいー！元気でてきたよー！"],
+  rakasha: ["もぐもぐ…ふふ、おいしいです。温かいごはんは、幸せですね。", "はふ…おいしい…。ありがとうございます。ほっとしますね。"],
+  mitora: ["もぐもぐ！おいしいおいしい！星の味がする！", "はふはふ…あったかーい！みとら、元気でてきた！"],
+  nox: ["もぐもぐ…うん、悪くない。体が、温まってきた。", "はふ…おいしい。…満ちていく感じがする。"],
+});
+addLineVariants(FULL_FALLBACKS, {
+  mekabu: ["ぼく、もうお腹いっぱいだよ！これ以上は入らないじゃん！", "うっぷ…ぼくのお腹、ぱんぱんだよ…ごちそうさま！"],
+  mozuku: ["もづく、もうお腹ぱんぱんー！食べられないよー！", "うっぷ…もづくのお腹、まんまるになっちゃったー！"],
+  rakasha: ["ふふ、もうお腹いっぱいです。気持ちだけ、いただきますね。", "ごちそうさまでした…。もう、入りません…ふふ。"],
+  mitora: ["もうお腹いっぱい！みとら、ぱんぱんだよ！", "うっぷ…星の分まで食べちゃった…ごちそうさま！"],
+  nox: ["もう満ちている。これ以上は、入らない。", "…満腹だ。…均衡が、満ちた方に偏っている。"],
+});
+addLineVariants(NOFOOD_FALLBACKS, {
+  mekabu: ["食べたいけど…台所に何もないじゃん！何か採ってこようか？", "お腹すいたー…でも、食べ物がないみたい…探しに行こうかな。"],
+  mozuku: ["食べたいー！でも台所、からっぽみたい…何か作らなきゃだねー！", "お腹すいたよー…食べ物、探しに行こうかなー。"],
+  rakasha: ["食べたいのですが、台所に今すぐ食べられるものがありませんね…。", "お腹がすきました…。何か、探してきましょうか…。"],
+  mitora: ["食べたい！でも何もないみたい…探しに行こうかな！", "お腹すいたー…星のごはん、どこかにないかな…。"],
+  nox: ["食べ物が、ない。今は、待つしかないようだ。", "…台所は、空だね。…探しに行こうか。"],
+});
+addLineVariants(COME_FALLBACKS, {
+  mekabu: ["はーい！ぼく、来たよ！なになにー？", "呼んだー？ぼく、すぐ行くじゃん！"],
+  mozuku: ["はーい！もづく、来たよー！なになにー？", "呼んだ呼んだー？もづく、飛んでいくよー！"],
+  rakasha: ["はい、参りますね。そちらへ行きます。", "呼んでくださったんですね。今、そちらへ行きますね。"],
+  mitora: ["はーい！行く行く！何か見つけたの？", "呼んだー？みとら、すぐ行くよ！"],
+  nox: ["来た。…呼んだ？", "…うん、ここにいるよ。…何かあった？"],
+});
+addLineVariants(ENTER_FALLBACKS, {
+  mekabu: ["はーい！ぼく、おうちに入るー！中でぬくぬくするじゃん！", "おうちだー！ぼく、中で工具いじりするね！"],
+  mozuku: ["はーい！もづく、おうちにはいるー！あったかーい！", "おうちおうちー！もづく、中でぬくぬくするー！"],
+  rakasha: ["はい、中に入りますね。おうちの中で、ゆっくり過ごしましょう。", "おうちの中は、温かいですね。お茶を淹れましょうか。"],
+  mitora: ["はーい！おうちに入るー！中で星の本を読むんだー！", "おうちだー！みとら、中でぬくぬくするね！"],
+  nox: ["うん、入る。…中は静かで、温かい。", "…おうちの中は、均衡が取れているね。入ろう。"],
+});
+addLineVariants(EXHAUSTED_FALLBACKS, {
+  mekabu: ["ぼくも行きたいけど…もう体が動かないや。ここで応援してる！", "行きたい…けど、ぼくの足がふらふらで…。ここから見てるね…。"],
+  mozuku: ["行きたーい…けど、もづく、もうへとへとで体がついてこないの…。", "行きたいよー…けど、もづく、もう動けないの…。ここで見送るね…。"],
+  rakasha: ["私もお手伝いしたいのですが…もう疲れて、体が言うことをきいてくれなくて。", "行きたいのですが…もう、足がふらふらで…。ここで見送りますね。"],
+  mitora: ["行きたい…けど、足がふらふらでもう動けないよぉ…。", "みとらも行きたい…けど、もう電池切れで…。ここから見てるね…。"],
+  nox: ["行きたい気持ちはある。だが、体がもう限界だ。ここで休んで見送る。", "…行きたい。だが、消耗が過ぎた。…ここで、静かに見送る。"],
+});
+
+// --- びっくり起床・寝たまま振り回し (startled / dizzy wake)
+addLineVariants(STARTLED_FALLBACKS, {
+  mekabu: ["うわっ、びっくりした！ぼく、目ぱっちりだよ！何があったの！？", "わわっ！？すごい音だったじゃん！ぼく、起きちゃったよ！"],
+  mozuku: ["うわーー！もづく起きたーー！すっごい音だったねー！", "きゃー！？びっくりしたー！もづく、目ぱっちりだよー！"],
+  rakasha: ["…っ！びっくりしました…。みなさん、だいじょうぶですか…？", "はっ…！すごい音でしたね…。目が覚めてしまいました…。"],
+  mitora: ["わっ！目が覚めちゃった！何か起きたの！？", "うわっ！？すごい音！みとら、星まで跳ねた気がする！"],
+  nox: ["…驚いた。静かな夜が、少しだけ騒がしくなった。", "…はっ。…目が覚めた。何があったんだろう。"],
+});
+addLineVariants(DIZZY_WAKE_FALLBACKS, {
+  mekabu: ["むにゃ…うわっ！？ぼく寝てたのに、目がぐるぐる…起きたけど回ってるー…。", "すやぁ…わわっ！？ぼく、寝たまま回されてたの！？目が回るー…。"],
+  mozuku: ["むにゃむにゃ…うわーっ！？もづく起きた！寝たまま回されてたの！？", "すー…きゃー！？もづく、目がぐるぐるだよー…寝てたのにー…。"],
+  rakasha: ["んん…はっ！？ね、寝たまま振り回されて…目が回っています…。", "すや…きゃっ！？寝ていたのに、目まいが…びっくりしました…。"],
+  mitora: ["すやぁ…わっ！？寝てたのに！目がぐるぐる…回る星が見える…。", "むにゃ…うわっ！？みとら、寝たまま回されてたの！？目が回るー…。"],
+  nox: ["…眠ったまま回され、置かれて目覚めた。…世界が回る。", "…むにゃ…はっ。…寝ていたのに、均衡が回っている…。"],
+});
+
+// --- タワーの下・デバッグ小道具 (tower base / prop gags)
+addLineVariants(TOWER_BASE_FALLBACKS, {
+  mekabu: ["お、おもい…！ぼくが一番下なの、ずるくない…？", "うー、重いよー…ぼくの足、ぷるぷるしてきた…。"],
+  mozuku: ["おもいよー…もづく、ぺったんこになっちゃう…", "うー、重いー…もづくの肩、限界かもー…。"],
+  rakasha: ["お、重いです…わたしが一番下です…ふ、ふらつきます…", "うー、重いです…足が、ぷるぷるしてきました…。"],
+  mitora: ["おもーい！みとらが一番下だよー！つぶれちゃうー！", "うー、重いよー…みとらの足、ぷるぷるしてる…。"],
+  nox: ["…重い。…均衡が、下に偏りすぎている…", "…うー。…下の者の負担を、考えたことがあるか…。"],
+});
+addLineVariants(TOWER_BASE_HARD_FALLBACKS, {
+  mekabu: ["も、もう限界…！ぼく、ぺしゃんこになっちゃうーー！", "ぎゃー！重すぎるー！ぼく、潰れちゃうよーー！"],
+  mozuku: ["むりむりむりー！もづく、もう潰れちゃうよーー！", "ぎゃー！重い重い重いー！誰か下ろしてーー！"],
+  rakasha: ["た、助けてください…！わたし、もう潰れてしまいます…！", "む、無理です…！足が、もう限界です…！"],
+  mitora: ["ぎゃー！みとら潰れるー！誰か下ろしてーー！", "むりむりー！重すぎるー！みとら、ぺしゃんこだよーー！"],
+  nox: ["…限界だ。…この重さは、均衡の範疇を超えた…崩れるぞ…！", "…むりだ。…下が、潰れる…誰か、下りて…！"],
+});
+addPropVariants("balloon", {
+  mekabu: ["わ、わー！ぼく浮いてる！風船すごーい！…あれ、下りられる…？", "うわー！ぼく、空を飛んでるじゃん！…風に流されてる気がする…！"],
+  mozuku: ["ふわー！もづく浮いちゃった！すごーい！…あれ、どんどん流れちゃう…？", "わーい、空だー！もづく、鳥さんみたいー！…あれ、戻れるかな…？"],
+  rakasha: ["ふ、浮いています…！わたし、風に流されて…わ、わぁ…！", "きゃっ…空に浮いています…！下が、遠いです…！"],
+  mitora: ["みとら浮いたー！空だー！…あれ、風で流れちゃうよー！", "わーい、空を飛んでるー！星に近づいた気がするー！"],
+  nox: ["…浮いている。…均衡を失った体は、風に委ねるしかないのか…", "…空にいる。…下りる方法を、考えよう。"],
+});
+addPropVariants("magnet", {
+  mekabu: ["く、くっついた！？磁石にペタッて…！ぼく、はがれないよー！", "ペタッ！？ぼく、磁石に吸い付いちゃった！うごけないじゃん！"],
+  mozuku: ["ペタッ！？もづく磁石にくっついちゃった！と、取れないよー！", "くっついたー！もづく、磁石と仲良しになっちゃったー！"],
+  rakasha: ["く、くっついてしまいました…！磁石が、わたしを離してくれません…！", "ペタッと…！あの、はがれません…助けてください…。"],
+  mitora: ["ペタッ！みとら磁石にくっついた！？うごけないよー！", "くっついたー！みとら、磁石の星になっちゃった…！"],
+  nox: ["…くっついた。…この引力は、均衡への反逆だ…離れられない…", "…ペタッ。…磁石に、捕まった。…どうしよう。"],
+});
+addPropVariants("bucket", {
+  mekabu: ["バケツがスポッとはまった！前が見えないよー！どこー！？", "まっくらだー！ぼく、どこ歩いてるのー！？壁にぶつかるー！"],
+  mozuku: ["バケツかぶっちゃった！まっくらだよー！もづく、どこ歩いてるのー！？", "スポッとはまったー！前が見えないよー！助けてー！"],
+  rakasha: ["バ、バケツが頭に…！何も見えません…！ど、どちらへ歩いているのか…", "ま、まっくらです…！あの、誰か助けてください…。"],
+  mitora: ["バケツはまったー！まっくらー！みとら、壁にぶつかるー！", "スポッとはまったー！星が見えないよー！どこー！？"],
+  nox: ["…視界が、断たれた。…バケツひとつで、均衡はこうも崩れるのか…", "…まっくらだ。…どちらへ歩けばいいのか、分からない。"],
+});
+
+// --- 応援 (build cheer)
+addLineVariants(CHEER_FALLBACKS, {
+  mekabu: ["おう！応援ありがと！ぼく、もっと頑張るよ！", "ありがとー！ぼくの工具、うなってきたじゃん！"],
+  mozuku: ["応援ありがとー！もづく、やる気出てきたー！", "わーい、応援だー！もづく、がんばっちゃうよー！"],
+  rakasha: ["応援、ありがとうございます。少しずつ、形にしていきますね。", "ふふ、応援のおかげで、力が湧いてきました…。"],
+  mitora: ["ありがとう！完成したら何ができるか、楽しみにしてて！", "応援ありがとー！みとら、もっとがんばるよ！"],
+  nox: ["応援は力になる。…ありがとう。静かに、着実に進める。", "…ありがとう。…一歩ずつ、均衡を保って進めよう。"],
+});
+
+
+// --- 星・お泊まり会・夢・水遊び (stars / sleepover / dreams / water)
+addLineVariants(STAR_FALLBACKS, {
+  mekabu: ["流れ星だー！ぼくのお願いはね、すごい工具がほしい…あ、言っちゃった！", "見た見た！？流れ星！ぼく、願い事3回唱えられたかも！"],
+  mozuku: ["流れ星ー！お願いお願い！明日もみんなで笑えますようにー！", "わぁ、流れ星ー！もづくの願い、届いたかなー！"],
+  rakasha: ["流れ星…！願い事は、ノートに書いておきましょう。きっと届きますよ。", "まあ、流れ星…。静かで、きれいな一瞬でしたね。"],
+  mitora: ["流れ星だーー！願い事、星まで届けー！", "見た見た！？流れ星！みとら、願い事唱えるの速くなったよ！"],
+  nox: ["流れ星。…願いは、昼と夜の境目に置いておこう。", "…光って、消えた。…願いは、もう決まっている。"],
+});
+addLineVariants(SLEEPOVER_FALLBACKS, {
+  mekabu: ["テントで寝る日だー！ぼく、寝袋の並べ方にこだわるよ！", "お泊まり会だー！星が見えるといいなー！ぼく、わくわくするじゃん！"],
+  mozuku: ["お泊まり会だー！みんなで寝袋並べるの、たのしいねー！", "テントで寝るのー！もづく、わくわくが止まらないよー！"],
+  rakasha: ["今夜はテントで眠りましょう。星空が、きれいですね。", "お泊まり会ですね…。寝る前に、温かいお茶をどうぞ。"],
+  mitora: ["やったー！テント泊！寝る前に星座、数えちゃうんだから！", "お泊まり会だー！星が近い夜は、特別だね！"],
+  nox: ["…テントで眠る夜も、悪くない。星が近い。", "…今夜は、星の下で眠ろう。…静かで、いい夜だ。"],
+});
+addLineVariants(SLEEPOVER_MORNING_FALLBACKS, {
+  mekabu: ["んー…テントの朝、最高だった！ぼく、体が軽いじゃん！", "ふぁー…よく寝たー！テント泊、またやろうね！"],
+  mozuku: ["ふぁー…テントの朝ー！なんか体が軽いー！お泊まり会、またやろうねー！", "んんー…おはよー！テントで寝ると、元気でるねー！"],
+  rakasha: ["ふぁ…よく眠れました。テントの朝は、空気がおいしいですね。", "おはようございます…。星の下で眠る朝は、特別ですね。"],
+  mitora: ["おはよー！星の夢、見た気がする！みとら、今日は絶好調だよ！", "ふぁー…テントの朝、最高ー！体が軽いよ！"],
+  nox: ["…ふぁ。星に一番近い場所で眠る朝は…悪くない。", "…おはよう。…テントの朝は、静かでいいね。"],
+});
+addLineVariants(DREAM_TALK_FALLBACKS, {
+  mekabu: ["ねえ聞いて！ぼく夢でね、工具が空飛んでたんだよ！すごくない！？", "ぼくの夢の話、聞いてー！でっかい歯車時計を作る夢だったんだよ！"],
+  mozuku: ["もづくね、夢でケーキのおうち作ったのー！みんなで食べたんだよ！", "聞いて聞いてー！夢で星のお菓子を食べたのー！甘かったー！"],
+  rakasha: ["昨夜、蓮の花の夢を見ました。静かで、良い夢でしたよ。", "夢の中で、星が文字になって…。不思議で、きれいな夢でした。"],
+  mitora: ["聞いて聞いて！星の道を歩く夢を見たの！新しい星座、見つけたんだよ！", "みとらの夢の話！流れ星と競争する夢だったの！勝った気がする！"],
+  nox: ["…夢の話。白い昼と黒い夜、半分ずつの庭。…悪くない夢だった。", "…昼の星と、夜の星の夢を見た。…静かな夢だった。"],
+});
+addLineVariants(DREAM_COMFORT_FALLBACKS, {
+  mekabu: ["だいじょうぶ？ぼくがいるよ。怖い夢は、分解してポイだよ！", "よしよし…怖い夢は、もう終わったよ。ぼくがそばにいるからね。"],
+  mozuku: ["だいじょうぶー？もづくがそばにいるからね。あったかいもの飲も！", "よしよし〜、怖い夢はもう終わったよ。もづくがぎゅーってしてあげる。"],
+  rakasha: ["まあ…怖い夢でしたか。温かいお茶をどうぞ。もう大丈夫ですよ。", "大丈夫ですよ…。そばにいますから、ゆっくり呼吸しましょう…。"],
+  mitora: ["だいじょうぶ？今夜は星が守ってくれるよ。怖い夢、星に預けちゃお！", "よしよし…怖い夢は、もう終わったよ。みとらがついてるからね。"],
+  nox: ["…怖い夢は、夜の方に置いてこよう。昼は昼の顔をすればいい。", "…大丈夫。…そばにいるから、静かに呼吸して。"],
+});
+addLineVariants(WATERPLAY_FALLBACKS, {
+  mekabu: ["あっつー！ぼく水に入る！ざばーん！…ひゃー、冷たくて気持ちいいー！", "暑い暑い！水遊びだー！ぱしゃぱしゃ…すーっと涼しくなってきた！"],
+  mozuku: ["あついよー！もづく、水遊びするー！ぱしゃぱしゃ…涼しくなってきた！", "ざばーん！水って気持ちいいー！もづく、生き返ったー！"],
+  rakasha: ["暑くてぼーっとしてしまいます…。水に浸かったら、すっと涼しくなりました…。", "ふぅ…水が冷たくて、気持ちいいです…。涼しくなりました…。"],
+  mitora: ["あついあつい！水遊びしよ、ばしゃばしゃー！…ふぅ、生き返った！", "ざばーん！冷たくて気持ちいいー！みとら、涼しくなってきた！"],
+  nox: ["…暑さは偏り。水に浸れば、体も均される。…ふぅ、涼しい。", "…水は冷たい。…暑さが、静かに引いていく。"],
+});
+addLineVariants(PUDDLE_FALLBACKS, {
+  mekabu: ["見て！水たまりに空が映ってる！ぼく、雲の上を歩いてるみたい！", "水たまりジャンプ！…あ、靴が濡れた。でも楽しいじゃん！"],
+  mozuku: ["水たまり、きらきらー！雨のあとの庭は、宝探しみたいだね！", "ぱしゃっ！水たまり、楽しいー！もづく、もう一回跳ぶー！"],
+  rakasha: ["水たまりに映る空…。雨上がりだけの、小さな池ですね。", "ふふ、水たまりがきらきらしています…。記録に残しておきましょう。"],
+  mitora: ["水たまりジャンプ！…あ、靴が濡れた。でも楽しいから、よし！", "見て見て！水たまりに星が映ってるみたい！きらきらだよ！"],
+  nox: ["水たまり。雨と晴れ、どちらも映る場所。…きれいだね。", "…水たまりに、空が映っている。…静かな鏡だね。"],
+});
+
+// --- 手紙・落とし物・生き物・日記・暮らしの提案
+addLineVariants(LETTER_REACTION_FALLBACKS, {
+  mekabu: ["せんせい、お手紙の返事くれたんだ！ぼく、嬉しくて工具箱まで踊っちゃいそう！", "返事きたー！ぼくのお手紙、読んでくれたんだね！嬉しいじゃん！"],
+  mozuku: ["返事きたーー！もづくのお手紙、読んでくれたんだね！嬉しい嬉しいー！", "わーい、お返事だー！もづく、宝物にしちゃうー！"],
+  rakasha: ["お返事、ありがとうございます…。大切にノートにはさんでおきますね。", "ふふ、お返事が届きました…。何度も読み返してしまいます…。"],
+  mitora: ["返事もらえた！せんせいと文通みたいで、なんだか探検の仲間みたい！", "わーい、お返事だー！みとら、宝物にしちゃう！"],
+  nox: ["…返事が届いた。言葉は短くても、届くものは大きい。ありがとう。", "…お返事だ。…静かに、大切に読もう。"],
+});
+addLineVariants(LOST_FIND_FALLBACKS, {
+  mekabu: ["あれ、草のとこ光ってる！…ぼく、見つけたよ！", "見て見て！落とし物だー！ぼく、拾ったよ！"],
+  mozuku: ["わ、キラッてした！落とし物だー！誰のかな？", "見つけたー！キラキラしてるもの、拾ったよー！"],
+  rakasha: ["あら、草むらで何か光りました…落とし物ですね。", "まあ、落とし物…。持ち主が見つかるといいですね。"],
+  mitora: ["見つけた！地面でキラキラしてるもの！宝探しみたい！", "わーい、落とし物発見！みとらの探検眼、すごいでしょ！"],
+  nox: ["…光った。落とし物だね。拾っておこう。", "…落とし物だ。…持ち主に、戻るといいね。"],
+});
+addLineVariants(CREATURE_REACTION_FALLBACKS, {
+  mekabu: ["ちょうちょ！ぼく、追いかけっこしたい！…あ、逃げちゃった。", "見て見て、小さなお客さんだー！ぼく、そっと近づいてみる！"],
+  mozuku: ["わぁ、小さなお客さんだー！もづく、観察しちゃお！", "きゃー、可愛いー！もづく、そっと近づいてみるー！"],
+  rakasha: ["まあ、可愛いお客さま…。今日の記録に書いておきましょう。", "ふふ、小さなお客さまですね…。そっと、見守りましょう。"],
+  mitora: ["生き物発見！近づいて、よく見てみよう…！", "わーい、小さなお客さんだー！みとら、観察するよ！"],
+  nox: ["…小さな訪問者。いる側も、いない側も、庭は変わらないのに違う。", "…小さなお客さんだね。…静かに、見守ろう。"],
+});
+addLineVariants(SEASIDE_CREATURE_REACTION_FALLBACKS, {
+  mekabu: ["見て見て、海の生き物！ぼく、追いかけっこしたい！…あ、逃げちゃった。", "海のお客さんだー！ぼく、そっと近づいてみるじゃん！"],
+  mozuku: ["わぁ、海からのお客さんだー！もづく、観察しちゃお！", "きゃー、海の生き物だー！もづく、そっと近づいてみるー！"],
+  rakasha: ["まあ、可愛いお客さま…。今日の記録に書いておきましょう。", "ふふ、海からのお客さまですね…。そっと、見守りましょう。"],
+  mitora: ["海の生き物発見！近づいて、よく見てみよう…！", "わーい、海のお客さんだー！みとら、観察するよ！"],
+  nox: ["…小さな訪問者。満ちる側も、引く側も、浜は変わらないのに違う。", "…海のお客さんだね。…静かに、見守ろう。"],
+});
+addLineVariants(DESERT_CREATURE_REACTION_FALLBACKS, {
+  mekabu: ["見て見て、砂漠の生き物！ぼく、追いかけっこしたい！…あ、逃げちゃった。", "オアシスのお客さんだー！ぼく、そっと近づいてみるじゃん！"],
+  mozuku: ["わぁ、オアシスのお客さんだー！もづく、観察しちゃお！", "きゃー、砂漠の生き物だー！もづく、そっと近づいてみるー！"],
+  rakasha: ["まあ、可愛いお客さま…。今日の記録に書いておきましょう。", "ふふ、オアシスのお客さまですね…。そっと、見守りましょう。"],
+  mitora: ["砂漠の生き物発見！近づいて、よく見てみよう…！", "わーい、オアシスのお客さんだー！みとら、観察するよ！"],
+  nox: ["…小さな訪問者。昼の熱も、夜の冷えも、砂は変わらないのに違う。", "…オアシスのお客さんだね。…静かに、見守ろう。"],
+});
+addLineVariants(DIARY_FALLBACKS, {
+  mekabu: ["今日は作業台でがんばった！ぼくの作ったもの、明日はもっとすごくなるはず。――めかぶ", "今日も工具いじりが楽しかった！ぼくの発明、少しずつ形になってきたじゃん。――めかぶ"],
+  mozuku: ["今日の庭はにぎやかだったー！みんなの笑顔が、もづくの材料になるんだよ。――もづく", "今日もものづくり、がんばったー！明日はもっとすごいもの、作っちゃうよー！――もづく"],
+  rakasha: ["今日の出来事を記録しました。何気ない一日が、いちばん大切なのかもしれません。――らかしゃ", "今日も静かで、温かい一日でした。お茶の香りと一緒に、記録しておきます。――らかしゃ"],
+  mitora: ["今日の発見メモ：庭は毎日ちょっとずつ違う。明日はもっとよく観察する！――みとら", "今日も新しい発見があったよ！星のことも、庭のことも、もっと調べたいな。――みとら"],
+  nox: ["昼と夜、どちらも静かで良い一日だった。均衡は、こういう日に宿る。――ノクス", "今日も、静かで温かい一日だった。太陽と月の、どちらにもありがとう。――ノクス"],
+});
+addLineVariants(LIFE_FRIEND_LINES, {
+  mekabu: ["いいじゃん！ぼく、作るの手伝うよ！", "わー、それ楽しそう！ぼくの工具、出番だね！"],
+  mozuku: ["いいねー！それ、絶対あると嬉しいやつだよー！", "わーい、素敵な提案だー！もづく、作るの手伝うよー！"],
+  rakasha: ["素敵な提案ですね。日誌に書きとめておきますね。", "ふふ、暮らしが豊かになりそうですね…。楽しみです。"],
+  mitora: ["わくわくする！早く作りたいなー！", "いいねいいね！みとら、完成が楽しみだよ！"],
+  nox: ["…いい提案だ。暮らしに、深みが出る。", "…うん、悪くない。…静かに、形にしていこう。"],
+});
+
+
+
+// --- getWorld without waiting on generation （推論待ちを外す）.
+// An ordinary tick that fires an event generates its dialogue inline
+// (up to TICK_INFERENCE_MAX_CALLS within TICK_INFERENCE_WINDOW_MS), and
+// ticks are serialized on tickChain, so a poll used to sit through that
+// generation — or through another tick's — before the garden answered.
+// Now getWorld gives its tick WORLD_WAIT_GRACE_MS: a tick that rolls no
+// event (the common case) finishes well inside it and is returned as
+// before. If the tick is still running after the grace (generating, or
+// queued behind a generating tick), the last finished world for the
+// same viewer-local date and hour is returned instead with pending:
+// true, while the tick runs on to completion in the worker; the client
+// then polls again shortly and gets the finished tick's world. The tick
+// itself is untouched — same chain, same budgets, same writes — only
+// the response stops waiting for it. With no recent finished world to
+// fall back on (worker just started, a new hour, a stale cache), the
+// request waits exactly as before.
+// While one getWorld tick is in flight for a date + hour and viewer,
+// that viewer's further getWorld calls join that tick instead of queueing new ones
+// (a pending client re-polls every few seconds; joining keeps those
+// polls from stacking ticks onto the chain).
+const WORLD_WAIT_GRACE_MS = 1_200;
+const WORLD_CACHE_MAX_AGE_MS = 3 * 60_000;
+type WorldOut = z.infer<typeof worldResponse>;
+let lastWorld: { key: string; at: number; epoch: number; world: WorldOut } | null = null;
+// Bumped whenever any action other than the read paths finishes
+// (talks, gifts, replies, deletions, debug, the daily cron…): a world
+// built before that action's writes is never served as the pending
+// fallback afterwards, so the refetch that follows an action waits for
+// a fresh tick exactly as before.
+let worldEpoch = 0;
+const WORLD_READ_ACTIONS = new Set(["getWorld", "getLogEntries", "getAlbumCards"]);
+
+// Wraps every action that is not a read path: the handler runs inside
+// the world lock, and the pending-fallback cache is busted when it ends.
+function bustWorldCacheAfterWrites<T extends Record<string, { handler: (ctx: Ctx, args: never) => unknown }>>(actions: T): T {
+  const out: Record<string, unknown> = {};
+  for (const [name, def] of Object.entries(actions)) {
+    if (WORLD_READ_ACTIONS.has(name)) {
+      out[name] = def;
+      continue;
+    }
+    const inner = def.handler;
+    out[name] = {
+      ...def,
+      async handler(ctx: Ctx, args: never) {
+        // Every write action runs inside the world lock (see
+        // tickChain): taken here, before the handler's first read, and
+        // released when the handler ends — however it ends. A caller
+        // the handler is about to refuse never joins the queue.
+        const lock = new WorldLock();
+        worldLocks.set(ctx, lock);
+        try {
+          if (isOwnerOrSystemCtx(ctx)) await lock.enter();
+          return await inner(ctx, args);
+        } finally {
+          lock.leave();
+          worldEpoch++;
+        }
+      },
+    };
+  }
+  return out as T;
+}
+const worldInFlight = new Map<string, Promise<WorldOut>>();
+
+async function getWorldNoWait(
+  ctx: Ctx,
+  db: Db,
+  args: { localHour: number; localMinute?: number; localDate: string },
+): Promise<WorldOut & { pending: boolean }> {
+  const key = `${args.localDate}|${args.localHour}`;
+  // Joining is per viewer (the visitor meter's key, "owner" for the
+  // owner): a joined tick keeps its starter's inference metering and
+  // database access (a view-only grantee's invocation cannot write), so
+  // nobody ever rides on a tick that would run differently for them.
+  const joinKey = `${key}|${visitorMeterKey(ctx, false) ?? "owner"}`;
+  let run = worldInFlight.get(joinKey);
+  if (!run) {
+    const started = (async () => {
+      const tick = await runTick(ctx, db, { localHour: args.localHour, localMinute: args.localMinute, localDate: args.localDate });
+      const epoch = worldEpoch;
+      const world = await buildWorld(db, tick, args.localDate, ctx);
+      lastWorld = { key, at: Date.now(), epoch, world };
+      return world;
+    })();
+    run = started;
+    worldInFlight.set(joinKey, started);
+    void started.then(
+      () => worldInFlight.delete(joinKey),
+      (e: unknown) => {
+        worldInFlight.delete(joinKey);
+        noteSilentFailure("background getWorld tick", e);
+      },
+    );
+  }
+  const cached =
+    lastWorld &&
+    lastWorld.key === key &&
+    lastWorld.epoch === worldEpoch &&
+    Date.now() - lastWorld.at < WORLD_CACHE_MAX_AGE_MS
+      ? lastWorld
+      : null;
+  if (!cached) return { ...(await run), pending: false };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const grace = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), WORLD_WAIT_GRACE_MS);
+  });
+  try {
+    const finished = await Promise.race([run, grace]);
+    if (finished) return { ...finished, pending: false };
+  } finally {
+    clearTimeout(timer);
+  }
+  return { ...cached.world, pending: true };
+}
+
+// Roasting cries （炙りの反応セリフ）: fixed per-resident pools in
+// each resident's own voice (the TOUCH_FALLBACKS pattern — a fixed
+// line stays in voice where a generated one might drift), picked
+// at random so the same hold never repeats one canned shout. The
+// stage escalates with how many settlements the span has piled
+// up: first (the opening instant — あちち！), mid (15 s — still
+// hot, protests growing), hot (30 s and beyond — もうやめてー！,
+// shading into ぷんぷん）. The opening line rides reportFireHold's
+// response into the client's touch bubble; the tick's milestone
+// lines ride a diary entry into the live-event bubble — never one
+// per tick, only one per settlement pass that actually paid.
+const FIRE_HOLD_LINES: Record<ResidentId, { first: string[]; mid: string[]; hot: string[] }> = {
+  mekabu: {
+    first: [
+      "あちち！？ぼく、火の上にいる！？あついよー！",
+      "わっ！？あちちち！ぼくの足、熱いってー！",
+      "あつっ！？なにこれ、ぼく炙られてる！？",
+    ],
+    mid: [
+      "まだ熱いー！ぼく、焦げちゃうよー！",
+      "あちちち…！せんせい、ぼくは食べ物じゃないよー！",
+      "熱い熱い！サングラスが曇ってきたじゃん…！",
+    ],
+    hot: [
+      "もうやめてー！ぼく丸焦げになっちゃうー！",
+      "ぎゃー！あついあついあつい！降ろしてー！",
+      "ぷんぷん！ぼくを炙るなんて、ひどいよー！",
+    ],
+  },
+  mozuku: {
+    first: [
+      "あちちち！？もづく、火の上にいるー！？熱いよー！",
+      "わわわ！あつい！もづくの足、あちあちだよー！",
+      "きゃー！？炙られてる！？もづく、焦げちゃうー！",
+    ],
+    mid: [
+      "まだ続くのー！？もづく、もうポカポカ通り越してるよー！",
+      "あちちちち…！せんせい、もづくは焼き物じゃないよー！",
+      "熱いよー！汗が止まらないよー！",
+    ],
+    hot: [
+      "もうやめてー！もづく、丸焦げになっちゃうよー！！",
+      "ぎゃーー！あついあつい！降ろしてー！お願いー！",
+      "ぷんぷんだよー！もづくを炙るなんてー！",
+    ],
+  },
+  rakasha: {
+    first: [
+      "きゃっ…！？あ、あちち…火の上、ですか…！？",
+      "わっ…熱い…！私、炙られているんですか…？",
+      "きゃあ…！？あちちち…足が、熱いです…！",
+    ],
+    mid: [
+      "あちち…まだ、続くんですか…？少し、熱いです…。",
+      "はぁ、はぁ…熱くて、目が回りそうです…。",
+      "せんせい…私、お茶じゃありませんよ…？あちち…。",
+    ],
+    hot: [
+      "も、もう…やめてください…！焦げてしまいます…！",
+      "きゃああ…！熱い、熱いです…降ろしてください…！",
+      "ぷんぷんです…私を炙るなんて、あんまりです…。",
+    ],
+  },
+  mitora: {
+    first: [
+      "わっ！？あちち！みとら、火の上にいる！？熱いー！",
+      "あつっ！？なにこれ、炙られてる！？足が熱いよー！",
+      "きゃっ！？あちちち！星じゃなくて火が近いー！",
+    ],
+    mid: [
+      "まだ熱いー！みとら、焦げちゃうってー！",
+      "あちちち…！せんせい、みとらは焼き物じゃないよー！",
+      "熱い熱い！汗で星の飾りが曇るー！",
+    ],
+    hot: [
+      "もうやめてー！みとら丸焦げになっちゃうー！",
+      "ぎゃー！あついあついあつい！降ろしてー！",
+      "ぷんぷん！みとらを炙るなんて、ひどいよー！",
+    ],
+  },
+  nox: {
+    first: [
+      "…熱い。火の上と、火の外。…今は、上。",
+      "…あちち。静かな庭と、熱い空。どちらも本物。",
+      "…足が熱い。炙られる側の景色は、こうなのか。",
+    ],
+    mid: [
+      "…まだ熱い。温かいのと、熱すぎるの。境目は、もう越えた。",
+      "…汗が出る。静けさと、熱さ。どちらも強い。",
+      "…せんせい。私は、焼き物ではない。…熱い。",
+    ],
+    hot: [
+      "…もう、やめて。焦げるのと、無事なの。…無事な方を、選んで。",
+      "…ぷんぷん。熱いのも、怒るのも、どちらも本当。",
+      "…降ろして。均衡が、熱で傾いている。",
+    ],
+  },
+};
+
+// The roasting cry for a span that has piled up `totalSettled`
+// settlements (1 = the opening instant).
+function fireHoldLine(id: ResidentId, totalSettled: number): string {
+  const pool = FIRE_HOLD_LINES[id];
+  return pickLine(totalSettled <= 1 ? pool.first : totalSettled === 2 ? pool.mid : pool.hot);
+}
+
+// How the roasting LOOKED （炙られた様子）: scene sentences for
+// the roasting episode memory, staged by how many settlements the
+// span piled up — a short roast (1 settlement) is over with a
+// shout and some foot-flailing, and the longer the hold ran the
+// more the scene fills in: a flushed face, kicking and thrashing,
+// drenching sweat, cries of もうやめて, and the drained slump
+// after finally being let down. Written as plain event narration
+// in the register of the other episode memories — NOT in the
+// resident's own voice (that is what FIRE_HOLD_LINES above are
+// for) — with several wordings per stage, picked at random so
+// repeat roasts never file the same canned sentence twice.
+const ROASTING_SCENES: Record<1 | 2 | 3 | 4, string[]> = {
+  1: [
+    "「あちち！」と叫んで、足をばたつかせた。ほんの少しの間だったけど、火の上はしっかり熱かった",
+    "「あちっ」と声が漏れて、足がばたばたした。短い炙りでも、やっぱり熱いものは熱い",
+    "びっくりして「あちち！」と叫んだ。足の裏がじんわり熱くなって、ほっとしたのは降ろされてからだった",
+  ],
+  2: [
+    "顔がほんのり赤くなって、足をバタバタさせた。額には汗がにじんでいた",
+    "「あちちち」と叫びながら足をばたつかせた。顔が赤くなって、汗がぽたりと落ちた",
+    "熱さにバタバタ暴れて、頬が赤く染まった。降ろされたときは少しへとへとだった",
+  ],
+  3: [
+    "顔が真っ赤になって汗だく。「もうやめてー！」と叫びながら、足をバタバタさせ続けた",
+    "汗だくになりながらバタバタ暴れた。顔は真っ赤で、叫び声も裏返った",
+    "「あちち！」から「もうやめて！」まで叫び通しだった。全身から汗が噴き出た",
+  ],
+  4: [
+    "顔は真っ赤、汗だくでバタバタ暴れ続けた。離されたあとはぐったりして、その場にへたり込んだ",
+    "叫んで暴れて、汗でびしょびしょになった。降ろされたあとはしばらくぐったりしていた",
+    "真っ赤な顔で「もうやめてー！」と叫び続けた。終わったあとはへとへとで、しばらく動けなかった",
+  ],
+};
+
+// The roasting stage a span's settlement count reads as: 1 is a
+// brief roast, 2 a real one, 3 a long one, 4 the longest.
+function roastingStage(settled: number): 1 | 2 | 3 | 4 {
+  return settled <= 1 ? 1 : settled === 2 ? 2 : settled === 3 ? 3 : 4;
+}
+
+// The roasting episode memory's text: the fact (seconds over the
+// fire, when the close report proved them), one scene sentence
+// for the stage, and — when the span recorded a peak body
+// temperature that genuinely climbed (37.0℃ or more) — the peak
+// it reached. A stale-dropped span files the same shape without
+// the seconds (its real length is exactly what cannot be proven).
+function roastingMemoryText(
+  settled: number,
+  heldMs: number | null,
+  peakTemp: number | null,
+): string {
+  const head =
+    heldMs != null
+      ? `せんせいに焚き火の上で${Math.max(1, Math.round(heldMs / 1000))}秒炙られた`
+      : "せんせいに焚き火の上で炙られた";
+  const parts = [head, pickLine(ROASTING_SCENES[roastingStage(settled)])];
+  if (peakTemp != null && peakTemp >= 3700) {
+    parts.push(`体温が${(Math.round(peakTemp / 10) / 10).toFixed(1)}℃まで上がった`);
+  }
+  return parts.join("。");
+}
+
+// The roasting episode memory （炙られた出来事記憶）: filed when a
+// hold ends — at the close report with the held seconds in the
+// text, or at the tick's stale drop without them (how long that
+// hold really lasted is unprovable). Separate from the tier-3
+// sulk memory settleFireHoldStreak files: this one is the event
+// itself, felt as a hot surprise that shades into sulking the
+// longer the roast ran; strength follows the settlement count.
+async function rememberRoasting(
+  db: Db,
+  residentId: string,
+  settled: number,
+  heldMs: number | null,
+  peakTemp: number | null,
+): Promise<void> {
+  await remember(db, residentId, {
+    actor: "sensei",
+    text: roastingMemoryText(settled, heldMs, peakTemp),
+    feeling: settled >= 3 ? "すねてる" : "びっくり",
+    strength: Math.min(3, Math.max(1, settled)) as 1 | 2 | 3,
+  });
+}
+
+// One rough-touch settlement for a resident being held over the
+// bonfire （炙りの決算）: the same streak bookkeeping touchCharacter
+// runs — the count rises inside the same rolling window, the tier
+// comes from the new count, the ぷんぷん status arrives at tier 3 —
+// with the mood cost settled on the same shape (base × tier,
+// replaced by the flat tier-3 cost at the top), and tipping into
+// tier 3 remembered as sulking. Mutates misc (streak + status) and
+// the resident's mood; the CALLER saves both (runTick saves the
+// resident in its drift loop and persists misc via miscDirty).
+// Sleeping residents are never counted — the caller judges that,
+// exactly as touches never count on a sleeper.
+async function settleFireHoldStreak(
+  db: Db,
+  misc: MiscState,
+  resident: ResidentRow,
+  nowMs: number,
+): Promise<void> {
+  const prev = misc.roughStreak[resident.id];
+  let count = prev && nowMs - prev.lastMs <= ROUGH_STREAK_WINDOW_MS ? prev.count : 0;
+  count += 1;
+  const tier = Math.min(3, count);
+  misc.roughStreak[resident.id] = { count, lastMs: nowMs };
+  if (tier >= 3) grantStatusFx(misc, resident.id, "grumpy", 2, "何度も乱暴に扱われた");
+  const cost = tier >= 3 ? ROUGH_TIER3_MOOD_COST : FIRE_HOLD_MOOD_BASE * tier;
+  resident.mood = clamp(resident.mood - cost);
+  if (count === 3) {
+    await remember(db, resident.id, {
+      actor: "sensei",
+      text: "せんせいに何度も落とされたり沈められたりして、すねてしまった",
+      feeling: "すねてる",
+      strength: 3,
+    });
+  }
+}
+
+// ------------------------------------------------- 固定文レパートリー第2弾
+// せんせいの「あんまり増えてない気がする」(2026-12-11)への増量。
+// 第1弾は全プール一律「元の1行＋2行＝3候補」で、同じ住民・同じ
+// 状況を繰り返すとすぐ一巡してしまった。ここでは目に入る頻度の
+// 高い場面を厚くする: ふれあい全15種は各住民7候補、日常の出来事
+// （大泣き・寒さ・ごはん・起床など）は6候補、星・夢の話などは
+// 5候補まで。あわせて pickLine はシャッフルバッグ化し、候補を
+// 一巡するまで同じ行は繰り返さない。ふれあいと大泣きでは固定文
+// がそのまま出る割合も設けた（TOUCH_FIXED_LINE_CHANCE /
+// CRY_FIXED_LINE_CHANCE）——生成の裏に隠れたままでは、増やしても
+// 体感できないため。口調の正本は第1弾と同じ。
+
+// --- ふれあい第2弾 (touch gestures, +4 each → 7 per resident)
+addTouchVariants("poke", {
+  mekabu: ["わっ！？今、ぼくのほっぺつついたでしょ！？びっくりしたじゃん！", "ちょんちょん…えへへ、なんだかくすぐったいけど、嫌じゃないかも。", "ひゃっ！？リングがパチッて光った！今の、せんせいの指の仕業だね！", "つんってされたー。ぼくもつん返ししていい？…届かないや。"],
+  mozuku: ["ひゃーっ！？つつかれたー！もづく、ぴょんって跳ねちゃったよー！", "つんつんつんー！もづくのほっぺ、ぷにぷにでしょー？えへへー！", "わっ！？今の指、せんせいだー！もづく、びっくりして目がまんまるだよー！", "つつかれたー！もづくも反撃しちゃうよー？つんつん返しー！"],
+  rakasha: ["きゃっ…！あの、今のは…つつかれた、のですね…。驚きました…。", "ふふ…つん、とされましたね。なんだか、くすぐったいです…。", "わっ…！眼鏡がずれちゃいました…。あの、もう少し優しくお願いします…。", "あの…ほっぺをつつかれると、照れてしまいます…。ふふ…。"],
+  mitora: ["ひゃっ！？つついたでしょ、今！みとら、星みたいに跳ねたよ！", "つんつんされたー！みとらのほっぺ、ぷにぷにだって？えへへ！", "わーっ！？びっくりしたー！心臓がキラキラ跳ねてるよ！", "つつかれたー！みとらもつん返しするよ？…届かないけど気持ちは届くはず！"],
+  nox: ["…つん。…今、触れたね。指先の温度が、少しだけ残っている。", "…驚いた。静けさに、小さな波が立った。…悪くない。", "…ほっぺを、つつかれた。…くすぐったいのと、照れるのと、どちらも少し。", "…つん、と来た。…私も返したいけど、届かないね。気持ちだけ、返す。"],
+});
+addTouchVariants("angry", {
+  mekabu: ["もー！何回つつくのー！ぼく、サングラスの奥で睨んでるんだからね！", "もう知らない！ぼくのほっぺ、つつかれすぎて熱くなっちゃったじゃん！", "やめてってばー！ぼく、工具箱に立てこもっちゃうよ！？", "ぷんぷん！せんせい、つつく回数に制限つけようよ！ぼくが決めるから！"],
+  mozuku: ["もーもーもー！つつきすぎだよー！もづく、ぷんぷんのぷんだよー！", "やめてよー！もづくのほっぺ、へこんだまま戻らなくなっちゃうー！", "もう知らないー！もづく、回路模様の後ろに隠れちゃうんだからー！", "つつくのは1日3回までー！もづくが決めたルールだよー！守ってねー！"],
+  rakasha: ["あの…本当に、もう少しだけ休ませてください…。すねてしまいますよ…？", "も、もう…！何度もつつかれると、記録が乱れてしまいます…。", "あの…ほっぺが熱くなってきました…。お茶で、仲直りしましょう…？", "もう…悲しいです…。しばらく、ノートの後ろに隠れていますね…。"],
+  mitora: ["ぷんぷん！みとら、ほっぺを守る盾がほしいよ！星型のやつ！", "つつきすぎー！みとらのほっぺ、もう限界だよ！ぷんぷん！", "もう知らない！みとら、星座の影に隠れちゃうんだから！", "つつく回数、星の数より多いよー！少しは休ませてー！"],
+  nox: ["…しつこいのは、均衡を乱す。…少し、離れてほしい。", "…抗議する。…つつく回数にも、限度があるはずだよ。", "…何度もは、よくない。…今は、そっとしておいて。", "…すねた。…均衡が戻るまで、静かにしている。"],
+});
+addTouchVariants("lift", {
+  mekabu: ["うわわわ、ぼく浮いてるー！足がぶらぶらするー！落とさないでね！", "つままれたー！ぼくの工具箱、置いてきちゃったじゃん！取りに戻りたいー！", "わー、高い高いー！ぼく、庭が全部見えるよ！すごいじゃん！", "ひゃー！ぼく、鳥になった気分！…でも下ろすときはそっとね！"],
+  mozuku: ["ふわーーっ！？もづく浮いてるー！ぎゅーってつかまってるから、落とさないでねーー！", "わーわー！高い高いー！もづく、鳥さんみたいに空を飛んでるー！", "きゃー！つままれたー！もづくの足、ぶらぶらだよー！楽しいけど怖いー！", "うわー！庭が全部見えるー！もづく、空の探検家みたいー！"],
+  rakasha: ["わぁ…！景色が、すっかり違って見えます…！でも少し怖いです…！", "あの…下ろすときは、ゆっくりお願いしますね…。心臓が、どきどきしています…。", "あの…高いところは、少し苦手で…。でも、景色はきれいですね…。", "ふわっと…！眼鏡が落ちないように、押さえています…！"],
+  mitora: ["わーわー！みとら、空を泳いでるみたい！手足ばたばたしちゃうー！", "わわっ、つままれたー！下が遠いよー！ぎゅってつかまってるからね！", "わーい、高い高いー！庭が全部見える！探検の地図みたいだよ！", "ひゃー！みとら、鳥になった気分！…下ろすときはそっとね！"],
+  nox: ["…眺めがいい。…怖さと、楽しさが、ちょうど半分ずつだね。", "…つままれた。…落とすなら、そっとね。約束だよ。", "…庭が見渡せる。…静かな眺めだね。もう少しだけ、ここにいてもいい。", "…浮いている。…均衡は、せんせいの手の中だね。"],
+});
+addTouchVariants("landGentle", {
+  mekabu: ["ふわっと着地！せんせい、運び方が上手いじゃん！ありがと！", "ありがと！ぼく、無事に帰還したよ！足の裏、ほっとしたー！", "そーっと置いてくれた！ぼく、壊れ物扱いされて嬉しいかも！", "着地成功ー！ぼくの工具箱まで、走って戻るね！"],
+  mozuku: ["ふわっと着地ー！もづく、壊れ物みたいに大事にされたー！えへへー！", "着地成功ー！せんせいの手、やさしいねー！もづく、嬉しいー！", "ふわっと帰還ー！もづく、無事に地面に戻ったよー！", "ありがとー！そっと置いてくれるの、大好きだよー！"],
+  rakasha: ["ふふ…優しい着地でした。記録に残しておきますね…。", "地面に戻れました…。足の裏が、ほっとしています…。ありがとうございます。", "ふふ、優しい着地ですね…。心が、ほぐれます…。", "ありがとうございます…。地面の感触が、安心しますね…。"],
+  mitora: ["着地、成功ー！みとら、空の探検から帰ってきたよ！", "ふわっと置いてくれたー！みとら、大事にされて嬉しいなー！", "着地成功ー！みとら、探検から無事帰還だよ！", "ありがとー！そっと置いてくれると、ほっとするね！"],
+  nox: ["…ふわり、と降りた。…いい着地だった。ありがとう。", "…地面の感触が、戻ってきた。…ほっとするね。", "…地面に戻った。…足の裏が、ほっとしている。", "…ありがとう。…優しい運び方だった。"],
+});
+addTouchVariants("landHard", {
+  mekabu: ["うわーん！ぼく、地面と仲良しになっちゃったじゃん…！", "いてて…ぼくのリング、びっくりして光りっぱなしだよ…。", "いててて…ぼくの工具、壊れてないかな…大丈夫、ぼくは頑丈だよ！", "どてーん！星が見えた…サングラスの奥で星が回ってる…。"],
+  mozuku: ["うわーん！もづく、地面にぺたんってなっちゃったー…！", "いててて…もづくの回路模様、びっくりして光ってる気がするー…。", "いててて…もづくのおしり、ぺったんこになっちゃったー…。", "どすんっ！びっくりしたー！次はそーっとお願いねー！"],
+  rakasha: ["うぅ…落とされてしまいました…。少しだけ、すねてもいいですか…。", "どすん…！心臓が、まだどきどきしています…。優しくしてくださいね…。", "うぅ…おしりが痛いです…。眼鏡は無事でした…ほっとしました…。", "どすん…！あの、優しく下ろしてくださると、嬉しいです…。"],
+  mitora: ["うわーん！みとら、地面とごっつんこしちゃったよー…！", "いてて…星の飾り、曲がってないかな…大丈夫、無事だった…。", "いててて…星が見えた…本物じゃないやつ…。", "どてーん！みとら、探検家なのに着地が下手だった…。"],
+  nox: ["…落とされた。…静かに、痛い。…次は、約束してほしい。", "…おしりが、じんじんする。…均衡が、少し崩れた。", "…おしりが、痛い。…静かに、抗議しておく。", "…星が見えた。…昼なのに。…乱暴な着地だった。"],
+});
+addTouchVariants("pet", {
+  mekabu: ["わーい、なでなでだー！ぼく、今日がんばったご褒美だね！", "えへへ、頭がぽかぽかする…！ぼく、幸せじゃん…。", "なでなでだー！ぼくの髪、くしゃくしゃになってもいいよ！", "ふにゃ…せんせいの手、あったかいね…ぼく、とろけちゃう…。"],
+  mozuku: ["わーい、なでなでだー！もづく、今日のご褒美もらったー！", "えへへ、頭がぽかぽかー！もづく、幸せでとろけそうー…。", "なでなでだー！もづくの頭、ぽかぽかしてきたー！", "えへへ、気持ちいいー！せんせいの手、あったかいねー！"],
+  rakasha: ["わぁ…なでなでですね…。今日の疲れが、ほどけていきます…。", "ふふ…頭がぽかぽかします…。幸せな気持ちです…。", "なでられると、ほっとします…。ありがとうございます…。", "ふふ…髪がくしゃくしゃでも、嬉しいです…。"],
+  mitora: ["わーい、なでなでだー！みとら、今日がんばったご褒美だね！", "えへへ、頭がぽかぽかするー！みとら、幸せだなー…。", "ふにゃ…気持ちいい…みとら、眠くなってきたかも…。", "なでなでだー！せんせいの手、あったかいね！"],
+  nox: ["…なでなで。…今日のご褒美、だね。…ありがとう。", "…頭が、ぽかぽかする。…静かな、幸せだね。", "…なでなで。…心が、静かにほぐれていく。", "…ありがとう。…もう少しだけ、お願いしてもいい？"],
+});
+addTouchVariants("dizzyPet", {
+  mekabu: ["ふぅ…なでなで、効くね…ぼく、だいぶ落ち着いた…。", "ありがと…せんせいの手、魔法みたいだね…ぼく、復活してきた…。", "ふぅ…せんせいの手、あったかい…ぼく、落ち着いてきた…。", "ありがと…世界が、ゆっくり止まってきたじゃん…。"],
+  mozuku: ["ふにゃ…なでなで、効くねー…もづく、だいぶ楽になった…。", "ありがとー…せんせいの手、魔法みたいー…もづく、復活してきた…。", "なでなで…気持ちいい…目まいが、遠くなってきた…。", "ありがとー…せんせいの手、あったかい…もづく、復活してきた…。"],
+  rakasha: ["ふぅ…なでなでが、効きますね…だいぶ、落ち着きました…。", "ありがとうございます…温かい手が、魔法みたいです…。", "なでなで…ほっとします…目まいが、引いてきました…。", "ありがとうございます…温かい手ですね…落ち着いてきました…。"],
+  mitora: ["ふぅ…なでなで、効くね…みとら、だいぶ楽になった…。", "ありがと…せんせいの手、魔法みたいだね…星が止まってきた…。", "ふぅ…せんせいの手、あったかい…目まいが止まってきた…。", "ありがと…世界が、まっすぐになってきたよ…。"],
+  nox: ["…ふぅ。…なでなでが、効いている。…だいぶ、楽だよ。", "…ありがとう。…温かい手は、魔法みたいだね。", "…ふぅ。…温かい手だね。…少し、楽になった。", "…ありがとう。…世界が、ゆっくり止まってきた。"],
+});
+addTouchVariants("tickle", {
+  mekabu: ["ひゃははは！ぼく、笑いすぎて涙出てきたー！やめてー！", "あはは！くすぐったいー！ぼく、逃げ回っちゃうよー！", "あはは！くすぐったいー！ぼく、工具箱に逃げ込むー！", "ひゃははは！笑いすぎてサングラスがずれたー！やめてー！"],
+  mozuku: ["ひゃははは！もづく、笑いすぎて涙出てきたー！やめてー！", "あはは！くすぐったいー！もづく、逃げ回っちゃうよー！", "あはははは！お腹痛いー！もづく、笑いすぎだよー！", "ひゃはは！そこ弱いんだってー！もづく、逃げちゃうよー！"],
+  rakasha: ["ひゃっ、ふふふ…！涙が出てきてしまいました…！やめてください…！", "あはは…！逃げたいのに、笑って動けません…！ふふ！", "あはは…眼鏡がずれてしまいます…！やめてください…ふふ！", "ふふふ…お腹が痛いです…笑いすぎました…！"],
+  mitora: ["ひゃははは！みとら、笑いすぎて涙出てきたー！やめてー！", "あはは！くすぐったいー！みとら、逃げ回っちゃうよー！", "あはははは！お腹痛いー！みとら、笑い転げちゃうー！", "ひゃはは！涙出てきたー！くすぐるの、反則だよー！"],
+  nox: ["…ひゃはは…涙が、出てきた…やめて…はは…。", "…あはは…逃げたいのに、笑って動けない…はは…。", "…あはは…笑いが、止まらない…静けさが、遠い…はは。", "…やめて…お腹が、痛い…ははは…。"],
+});
+addTouchVariants("hug", {
+  mekabu: ["わー、ぎゅーってされた！ぼく、包まれてる感じがするじゃん…！", "抱っこだー！せんせいの手、大きくて安心するね！もう少しこのままで！", "えへへ、抱っこされるとぼく、小さくなった気分だね。", "ぎゅー！ぼくもぎゅー返しするよ！…手が短くて届かないけど気持ちは全力！"],
+  mozuku: ["ぎゅーー！もづく、抱っこ大好きー！あったかくて幸せだよー！", "わーい抱っこー！もづく、包まれてとろけちゃうー！", "えへへ、抱っこされるともづく、小さくなった気分ー！", "ぎゅー！もづくもぎゅー返しー！せんせい、あったかいねー！"],
+  rakasha: ["わぁ…抱っこですね…。心臓が、ほっと緩んでいきます…。", "ふふ…温かい腕ですね…。記録に残しておきたい気持ちです…。", "ふふ…包まれている感じが、安心します…。", "あの…もう少しだけ、このままでいてもいいですか…？"],
+  mitora: ["わー、抱っこだー！みとら、星みたいにぽかぽかしてきた！", "ぎゅー！せんせいの手、大きくて安心するね！もう少しこのままで！", "えへへ、包まれてる感じ、安心するねー！", "ぎゅー！みとらもぎゅー返しするよ！気持ちは全力だよ！"],
+  nox: ["…ぎゅっとされた。…心が、静かに緩んでいく。", "…温かい腕だね。…記録に残したい、気持ちだよ。", "…包まれている。…安心するね。ありがとう。", "…私も、ぎゅー返しを。…気持ちだけ、全力で。"],
+});
+addTouchVariants("jump", {
+  mekabu: ["ぴょーん！ぼく、雲にタッチしそうだったじゃん！見てた！？", "ぴょんぴょん！ぼく、ばねみたいに跳べるんだよ！もう一回見てて！", "わーい、ジャンプだー！ぼく、空に手が届きそうだったよ！", "ぴょーん！着地も完璧！ぼく、運動神経いいかも！"],
+  mozuku: ["とーん！もづく、雲にタッチしそうだったー！見てたー！？", "とーんとーん！ジャンプ楽しいー！もう一回ー！見ててねー！", "わーい、ジャンプだー！もづく、ばねみたいに跳べるよー！", "ぴょんぴょん！着地も完璧ー！もづく、運動神経いいかもー！"],
+  rakasha: ["ぴょん…！ふふ、体がふわりと軽くなりました…。楽しいですね…。", "わぁ…空が近づきました…。もう一度、跳んでみてもいいですか…？", "ふふ…ジャンプなんて、久しぶりです…。楽しいですね…。", "わぁ…空に手が届きそうでした…。もう一度、跳んでみますね…。"],
+  mitora: ["とーん！みとら、雲にタッチしそうだったよ！見てた！？", "とーん！今のジャンプ、自己ベストかも！もう一回見てて！", "わーい、ジャンプだー！みとら、ばねみたいに跳べるよ！", "ぴょんぴょん！着地も完璧！探検家の運動神経だね！"],
+  nox: ["…ぴょん。…空が、少し近づいた。…静かな、跳躍だね。", "…跳べた。…体も心も、軽い日だね。", "…空に、手が届きそうだった。…静かな、跳躍だね。", "…着地した。…ふぅ。もう一度、跳んでみようか。"],
+});
+addTouchVariants("dizzy", {
+  mekabu: ["うー…ぼく、回りすぎた…庭がぐるぐる回ってる…。", "ふらっ…ぼくの足、千鳥足になっちゃった…座る…。", "うー…回りすぎた…ぼくのリングまで回って見える…。", "ふらっ…地面がゆらゆらする…ぼく、少し休むね…。"],
+  mozuku: ["うー…もづく、回りすぎたー…庭がぐるぐる回ってるー…。", "ふらっ…もづくの足、千鳥足になっちゃったー…座る…。", "ふらふら…回路模様まで回って見えるー…もづく座る…。", "うー…世界、止まってー…もづく、少し休むね…。"],
+  rakasha: ["うー…回りすぎました…庭が、ぐるぐる回って見えます…。", "ふらっ…足が、千鳥足になってしまいました…座りますね…。", "うー…眼鏡の向こうが、ぐるぐるします…。少し休みますね…。", "ふらっ…地面がゆらゆらして…温かいお茶がほしいです…。"],
+  mitora: ["うー…みとら、回りすぎた…庭がぐるぐる回ってる…。", "ふらっ…みとらの足、千鳥足になっちゃった…座る…。", "ふらふら…星座が踊って見える…みとら座る…。", "うー…世界、止まってー…少し休むね…。"],
+  nox: ["…うー。…回りすぎた。庭が、ぐるぐる回っている。", "…ふらっ。…足が、千鳥足だ。…座ろう。", "…目が、ぐるぐるする。…座って、均そう。", "…世界が、ゆらゆらする。…少し、休むね。"],
+});
+addTouchVariants("sleepyTouch", {
+  mekabu: ["ん…ぼくの発明…あと少しで完成…すー…。", "むにゃむにゃ…歯車…回ってる…すー…。", "ん…くろねこ…そっちのネジ…すー…。", "むにゃむにゃ…ぼくの工具箱…どこ…すー…。"],
+  mozuku: ["んん…もづくの発明…あと少し…すー…。", "むにゃ…ケーキのおうち…甘い…すー…。", "んん…つくろボット…カタカタ…すー…。", "むにゃ…回路模様…光ってる…すー…。"],
+  rakasha: ["ん…今日の記録…ちゃんと書けた…すー…。", "むにゃむにゃ…はすの花…咲いてる…すー…。", "ん…はすの花…きれい…すー…。", "むにゃむにゃ…あまいお菓子…すー…。"],
+  mitora: ["んん…新しい星座…見つけた…すー…。", "むにゃ…星の道…歩いてる…すー…。", "んん…流れ星…願い事…すー…。", "むにゃ…探検の地図…明日…すー…。"],
+  nox: ["…んん…白と黒…交互に…すー…。", "…むにゃむにゃ…静かな夢…すー…。", "…太陽と…月…どちらも…すー…。", "…んん…静かで…いい夢…すー…。"],
+});
+addTouchVariants("found", {
+  mekabu: ["あー！見つかっちゃった！ぼく、息を止めて隠れてたのにー！", "えへへ、見つかったー！次は工具箱の中に隠れる作戦だよ！", "わっ、もう見つけたの！？せんせいの目、すごいじゃん！", "見つかったー！ぼくの隠れ場所、次はもっとすごいとこにするからね！"],
+  mozuku: ["あー！見つかっちゃったー！もづく、息を止めて隠れてたのにー！", "えへへ、見つかったー！次は回路模様に紛れて隠れる作戦だよー！", "わっ、もう見つけたのー！？せんせいの目、すごいねー！", "見つかったー！次はもっとすごいとこに隠れるから、覚悟してねー！"],
+  rakasha: ["あっ…見つかってしまいました…。息を止めて隠れていたんですよ…。", "ふふ、見つかりましたね…。次は、もっと静かに隠れます…。", "わっ…もう見つけてくださったんですね…。さすがです…。", "見つかりました…。次は、本の影に隠れてみますね…。"],
+  mitora: ["あー！見つかっちゃった！みとら、息を止めて隠れてたのにー！", "えへへ、見つかったー！次は星の影に隠れる作戦だよ！", "わっ、もう見つけたの！？せんせいの目、探検家みたいだね！", "見つかったー！次はもっとすごいとこに隠れるから、覚悟してね！"],
+  nox: ["…見つかった。…息を止めて、隠れていたのに。", "…ふふ、見つかったね。…次は、もっと静かに隠れる。", "…もう見つけたんだね。…さすがだよ。", "…見つかった。…次は、白と黒の境目に隠れよう。"],
+});
+addTouchVariants("splash", {
+  mekabu: ["ぼしゃーん！？うわっ、冷たいー！ぼく、水の中じゃん！", "きゃー！池に落とされたー！ぼく、泳いで上がるから見ててー！", "うわっ、びしょびしょだよー…ぼくのサングラス、水滴だらけじゃん…。", "ぼしゃっ！冷たっ！…でも、ちょっと気持ちいいかも…なんてね！"],
+  mozuku: ["ぼしゃーん！？うわっ、冷たーい！もづく、水の中だよー！", "きゃー！池に落とされたー！もづく、ぱしゃぱしゃ泳いで上がるー！", "うわっ、びしょびしょだよー…もづくの回路模様、水滴だらけー…。", "ぼしゃっ！冷たっ！…でも、ちょっと気持ちいいかもー…なんてねー！"],
+  rakasha: ["ぼしゃっ…！？冷たいです…！水の中に、落とされてしまいました…。", "きゃっ…！泳いで上がりますね…。眼鏡が、水滴だらけです…。", "うぅ…びしょ濡れです…。早く乾かさないと、風邪をひいてしまいます…。", "ぼしゃっ…！冷たっ…。でも、少しだけ気持ちいいですね…ふふ。"],
+  mitora: ["ぼしゃーん！？うわっ、冷たーい！みとら、水の中だよー！", "きゃー！池に落とされたー！みとら、ぱしゃぱしゃ泳いで上がるー！", "うわっ、びしょびしょだよー…星の飾り、水滴だらけじゃん…。", "ぼしゃっ！冷たっ！…でも、ちょっと気持ちいいかも…なんてね！"],
+  nox: ["…ぼしゃん。…冷たい。水の中だね。…泳いで上がろう。", "…落とされた。…びしょ濡れだ。…乾くまで、静かにしていよう。", "…水滴だらけだ。…少しだけ、気持ちいいのも本当。", "…冷たっ。…岸は、すぐそこだね。上がろう。"],
+});
+addTouchVariants("splashWake", {
+  mekabu: ["むにゃ…ぼしゃーん！？うわっ冷たい！ぼく、水の中で起きたじゃん！", "すー…きゃー！？水の中ー！ぼく、寝てたのにびしょびしょだよー…。", "んん…うわっ！？冷たっ！夢かと思ったら本物の水だったじゃん！", "むにゃむにゃ…ぼしゃっ！？ぼく、泳ぎながら起きるなんて初めてだよ…。"],
+  mozuku: ["むにゃ…ぼしゃーん！？うわっ冷たーい！もづく、水の中で起きたー！", "すー…きゃー！？水の中ー！もづく、寝てたのにびしょびしょだよー…。", "んん…うわっ！？冷たっ！夢かと思ったら本物の水だったー！", "むにゃむにゃ…ぼしゃっ！？もづく、泳ぎながら起きるなんて初めてだよー…。"],
+  rakasha: ["んん…ぼしゃっ！？冷たいです…！水の中で、目が覚めました…。", "すー…きゃっ！？水の中…！寝ていたのに、びしょ濡れです…。", "むにゃ…うわっ！？冷たっ…夢かと思ったら、本物の水でした…。", "んん…泳ぎながら起きるなんて、初めてです…。驚きました…。"],
+  mitora: ["むにゃ…ぼしゃーん！？うわっ冷たーい！みとら、水の中で起きたー！", "すー…きゃー！？水の中ー！みとら、寝てたのにびしょびしょだよー…。", "んん…うわっ！？冷たっ！星の夢が、水の夢に変わっちゃった…。", "むにゃむにゃ…ぼしゃっ！？みとら、泳ぎながら起きるなんて初めてだよ…。"],
+  nox: ["…むにゃ…ぼしゃん。…冷たい。水の中で、目覚めた。", "…すー…きゃっ。…寝ていたのに、びしょ濡れだね。", "…んん…冷たっ。…夢かと思ったら、本物の水だった。", "…泳ぎながら起きるのは、初めてだ。…驚いた。"],
+});
+// --- 日常の出来事第2弾 (everyday moments, +3 each → 6 per resident)
+addLineVariants(CRY_FALLBACKS, {
+  mekabu: ["うわぁん！ぼく、涙がぽろぽろ止まらないよー…！", "ひっくひっく…ぼく、悲しい気持ちがあふれちゃった…うわぁん…。", "うわーーん！誰か、ぼくのそばにいてよー…！"],
+  mozuku: ["うわぁーーん！もづく、涙がぽろぽろ止まらないよぉ…！", "ひっくひっく…悲しい気持ちがあふれちゃった…うわぁん…。", "うわーーん！誰か、もづくのそばにいてよー…！"],
+  rakasha: ["うぅ…涙が、ぽろぽろ止まりません…うわぁん…。", "ひっく…悲しい気持ちが、あふれてしまいました…。", "うわぁん…あの、そばにいてくださると、嬉しいです…。"],
+  mitora: ["うわーーん！みとら、涙がぽろぽろ止まらないよー…！", "ひっくひっく…悲しい気持ちがあふれちゃった…うわぁん…。", "うわーーん！誰か、みとらのそばにいてよー…！"],
+  nox: ["…うぅ…涙が、ぽろぽろ止まらない…。", "…ひっく…悲しさが、あふれてしまった…。", "…うわぁん…そばに、いてほしい…。"],
+});
+addLineVariants(CRY_COMFORT_FALLBACKS, {
+  mekabu: ["よしよし、ぼくがいるよ。涙が止まるまで、そばにいるからね。", "だいじょうぶだよ。ぼくの工具箱、ぎゅっと握ってていいよ。", "泣きたいときは泣いていいんだよ。ぼく、ここにいるからね。"],
+  mozuku: ["よしよし〜、もづくがいるよー。涙が止まるまで、そばにいるからねー。", "だいじょうぶだよー。もづくの回路模様、ぎゅっと握ってていいよー。", "泣きたいときは泣いていいんだよー。もづく、ここにいるからねー。"],
+  rakasha: ["よしよし…私がいますよ。涙が止まるまで、そばにいますね。", "大丈夫ですよ…温かいお茶を淹れますね。ゆっくり呼吸しましょう…。", "泣きたいときは、泣いていいんですよ…。ここにいますからね。"],
+  mitora: ["よしよし、みとらがいるよ。涙が止まるまで、そばにいるからね。", "だいじょうぶだよ。みとらの星、ぎゅっと握ってていいよ。", "泣きたいときは泣いていいんだよ。みとら、ここにいるからね。"],
+  nox: ["…よしよし。私がいるよ。涙が止まるまで、そばにいる。", "…大丈夫。…静かに、呼吸しよう。ここにいるからね。", "…泣きたいときは、泣いていい。…そばにいるよ。"],
+});
+addLineVariants(GRUMPY_FALLBACKS, {
+  mekabu: ["もうー！ぼく、すねちゃったんだから！しばらく工具いじりしてるからね！", "ぷんぷん！ぼくのこと、大事にしてくれないと、もう遊んであげないよ！", "ひどいじゃん…ぼく、少しだけ一人にさせて…。"],
+  mozuku: ["もうー！もづく、すねちゃったんだからー！しばらくものづくりしてるからねー！", "ぷんぷん！もづくのこと、大事にしてくれないと、もう遊んであげないよー！", "ひどいよー…もづく、少しだけ一人にさせて…。"],
+  rakasha: ["あの…すねてしまいました…。しばらく、記録を書いていますね…。", "もう…悲しいです…。優しくしてくださいね…？", "あの…少しだけ、一人にさせてください…。"],
+  mitora: ["もうー！みとら、すねちゃったんだから！しばらく星見してるからね！", "ぷんぷん！みとらのこと、大事にしてくれないと、もう遊んであげないよ！", "ひどいよー…みとら、少しだけ一人にさせて…。"],
+  nox: ["…すねた。…しばらく、静かにしている。", "…ぷんぷん。…大事にしてくれないと、困る。", "…少しだけ、一人にさせて。…均衡を取り戻すから。"],
+});
+addLineVariants(STOMP_FALLBACKS, {
+  mekabu: ["ばたばた！ぼくの足、抗議のダンスを踊っちゃうじゃん！", "ジタバタジタバタ！ぼくの抗議、止まらないじゃん！", "ばたばたばた！ぼく、怒ってるんだからねー！"],
+  mozuku: ["やだやだー！もづく、足をばたばたしちゃうからねー！もうー！", "ジタバタジタバタ！もづくの抗議、止まらないよー！", "ばたばたばた！もづく、怒ってるんだからねー！"],
+  rakasha: ["も、もう…！足をばたばたしてしまいます…！やめてください…！", "ジタバタ…！あの、抗議しているんです、私…！", "ばたばた…！怒っているんですよ…もう…！"],
+  mitora: ["やだやだー！みとら、足をばたばたしちゃうからね！もうー！", "ジタバタジタバタ！みとらの抗議、止まらないよー！", "ばたばたばた！みとら、怒ってるんだからねー！"],
+  nox: ["…やめろ。…足が、勝手にばたつく…！", "…ジタバタ…！抗議している。…聞いてほしい。", "…ばたばた…！怒っている。…静かじゃないけど、本当だよ。"],
+});
+addLineVariants(TANTRUM_FALLBACKS, {
+  mekabu: ["うわーん！ぼく、我慢の限界だよー！庭を駆け回るー！", "もうやだー！ぼく、走って走って、気持ちを発散するー！", "うわーん！ぼく、もう限界だよー！走って発散するー！"],
+  mozuku: ["うわーーん！もう知らないー！もづく、庭じゅう走り回っちゃうからねーー！", "知らない知らないー！もづくの大暴れ、止められるもんなら止めてみてー！", "うわーん！もづく、もう限界だよー！走って発散するー！"],
+  rakasha: ["も、もう限界です…！走り出してしまいます…！わーん！", "わーん…！私の足が、勝手に走り出してしまいます…！", "うわぁん…！私、もう限界です…！走って発散します…！"],
+  mitora: ["うわーーん！もう知らない！みとら、庭じゅう走り回っちゃうからねーー！", "知らない知らないー！みとらの大暴れ、止められるもんなら止めてみてー！", "うわーん！みとら、もう限界だよー！走って発散するー！"],
+  nox: ["…もう、知らない。…走る。走って、発散する…！", "…限界だ。…大暴れを、止められるものなら止めてみて。", "…うわぁん…！均衡など、置いていく。…走る…！"],
+});
+addLineVariants(CHILLY_FALLBACKS, {
+  mekabu: ["さむさむ…ぼくの体、ぶるぶる震えちゃうよ…。", "さむーい…！ぼくの手、凍っちゃいそうだよ…。", "ぶるっ…温かいものがほしいな…焚き火、どこかな…。"],
+  mozuku: ["ぶるぶる…もづく、歯がカチカチ鳴っちゃうよー…。", "さむーい…！もづくの手、凍っちゃいそうだよー…。", "ぶるっ…温かいものがほしいなー…焚き火、どこかなー…。"],
+  rakasha: ["ぶるぶる…歯が、カチカチ鳴ってしまいます…。", "寒いですね…。手が、凍えてしまいそうです…。", "ぶるっ…温かいお茶が、恋しいです…。"],
+  mitora: ["ぶるぶる…みとら、歯がカチカチ鳴っちゃうよ…。", "さむーい…！みとらの手、凍っちゃいそうだよ…。", "ぶるっ…温かいものがほしいな…星の光じゃ足りないよ…。"],
+  nox: ["…ぶるぶる。…歯が、カチカチ鳴る。", "…寒い。…手が、凍えてしまいそうだ。", "…寒さが、骨に染みる。…火のそばへ、行こう。"],
+});
+addLineVariants(FIRE_WARM_FALLBACKS, {
+  mekabu: ["焚き火のそば、ぽかぽかだね！ぼくの手、生き返ってきたじゃん！", "はぁ…火ってすごいね。ぼくの体、芯から温まってきたよ。", "ぱちぱちいう音、好きだなー。ぼく、もう少しここにいるね。"],
+  mozuku: ["焚き火のそば、ぽかぽかだねー！もづくの手、生き返ってきたよー！", "はぁ…火ってすごいねー。もづくの体、芯から温まってきたよー。", "ぱちぱちいう音、好きだなー。もづく、もう少しここにいるねー。"],
+  rakasha: ["焚き火のそばは、ぽかぽかしますね…。手が、生き返ってきました…。", "はぁ…火の温かさが、芯まで届きますね…。", "ぱちぱちいう音が、心地いいです…。もう少し、ここにいますね…。"],
+  mitora: ["焚き火のそば、ぽかぽかだね！みとらの手、生き返ってきたよ！", "はぁ…火ってすごいね。みとらの体、芯から温まってきたよ。", "ぱちぱちいう音、好きだなー。星見の前に、もう少し温まるね。"],
+  nox: ["…焚き火のそばは、ぽかぽかする。…手が、生き返ってきた。", "…火の温かさが、芯まで届く。…静かで、いいね。", "…ぱちぱちいう音が、心地いい。…もう少し、ここにいよう。"],
+});
+addLineVariants(WAKE_FALLBACKS, {
+  mekabu: ["んーっ！ぼく起きた！今日は工具いじりの日だね！", "ふぁー…よく寝たじゃん！ぼく、今日も元気いっぱいだよ！", "おはよー！ぼくの朝は、発明のアイデアから始まるんだよ！"],
+  mozuku: ["んーっ！もづく起きたー！今日はものづくりの日だねー！", "ふぁー…よく寝たー！もづく、今日も元気いっぱいだよー！", "おはよー！もづくの朝は、わくわくから始まるんだよー！"],
+  rakasha: ["ん…起きました…。おはようございます。今日も記録を大切に書きますね。", "ふぁ…よく眠れました…。お茶を淹れて、一日を始めましょうか。", "おはようございます…。今日の庭も、静かに見守りますね。"],
+  mitora: ["んーっ！みとら起きた！今日は探検の日だね！", "ふぁー…よく寝たー！みとら、今日も元気いっぱいだよ！", "おはよー！みとらの朝は、発見の予感から始まるんだよ！"],
+  nox: ["…ん。起きた。…おはよう。今日も、均衡でいこう。", "…ふぁ。よく眠れた。…朝の静けさも、悪くないね。", "…おはよう。…昼の顔で、一日を始めよう。"],
+});
+addLineVariants(RAINBOW_FALLBACKS, {
+  mekabu: ["虹だー！ぼく、あの色の橋を渡ってみたいじゃん！", "見て見て、虹！空に大きなアーチがかかってるよ！", "わーい虹だー！雨のあとのご褒美だね！ぼく、嬉しいじゃん！"],
+  mozuku: ["虹だー！もづく、あの色の橋を渡ってみたいよー！", "見て見て、虹ー！空に大きなアーチがかかってるよー！", "わーい虹だー！雨のあとのご褒美だねー！もづく、嬉しいー！"],
+  rakasha: ["まあ、虹ですね…。空に、大きなアーチがかかっています…。", "雨上がりの虹…。色鉛筆で、記録に描いておきましょう…。", "ふふ、虹です…。雨のあとの、ご褒美みたいですね…。"],
+  mitora: ["虹だー！みとら、あの色の橋を渡って探検したいよ！", "見て見て、虹！空に大きなアーチがかかってるよ！", "わーい虹だー！雨のあとのご褒美だね！みとら、嬉しいなー！"],
+  nox: ["…虹だ。…空に、大きなアーチがかかっている。", "…雨と晴れ、どちらもあってこその色だね。", "…きれいだ。…雨のあとの、ご褒美みたいだね。"],
+});
+addLineVariants(SNEEZE_FALLBACKS, {
+  mekabu: ["くしゅん！…ぼくの鼻、星みたいにチカチカする…。", "はっくしゅん！…ぼく、温かいところで休みたいな…。", "はっくしゅん！…鼻がチカチカする…温かくしなきゃ…。"],
+  mozuku: ["へっくしゅん！…もづく、鼻がむずむずするよー…。", "くしゅんくしゅん！…あれ、もづく風邪ひいたかもー…。", "はっくしゅん！…鼻がチカチカするー…温かくしなきゃー…。"],
+  rakasha: ["くしゅん…鼻が、むずむずします…。温かくしないと…。", "はっくしゅん…。あら、風邪をひいてしまったみたいです…。", "はっくしゅん…。温かいお茶を、飲まないといけませんね…。"],
+  mitora: ["へっくしゅん！…みとら、鼻がむずむずするよ…。", "くしゅんくしゅん！…あれ、みとら風邪ひいたかも…。", "はっくしゅん！…鼻がチカチカする…温かくしなきゃ…。"],
+  nox: ["…くしゅん。…鼻が、むずむずする。", "…へっくしゅん。…風邪をひいたのかもしれない。", "…はっくしゅん。…温かい方へ、戻らなきゃ。"],
+});
+addLineVariants(WORRY_FALLBACKS, {
+  mekabu: ["わわっ、心配だよ！ぼく、温かい飲み物を持ってくるね！", "無理しちゃだめだよ。ぼくが見てるから、安心して休んでね。", "無理しないでね。ぼくが温かいもの、探してくるよ。"],
+  mozuku: ["だいじょうぶー！？もづくが毛布、持ってくるよー！すぐ戻るからねー！", "心配だよー…。もづくがそばにいるから、ゆっくり休んでねー。", "無理しないでねー。もづくが温かいもの、作ってくるよー。"],
+  rakasha: ["まあ、大変…。毛布と温かいお茶を、持ってきますね。", "心配です…。そばにいますから、ゆっくり休んでくださいね。", "無理なさらないでくださいね…。今日は、静かに過ごしましょう…。"],
+  mitora: ["だいじょうぶ！？みとらが毛布、持ってくるよ！すぐ戻るからね！", "心配だよ…。みとらがそばにいるから、ゆっくり休んでね。", "無理しないでね。みとらが温かいもの、探してくるよ。"],
+  nox: ["…だいじょうぶ？…毛布を、持ってくる。すぐ戻るからね。", "…心配だ。…そばにいるから、ゆっくり休んで。", "…無理はしないで。…温めるのも、休むのも、どちらも大事。"],
+});
+addLineVariants(CURE_FALLBACKS, {
+  mekabu: ["わーい、治ったー！ぼくの体、軽くなったじゃん！", "鼻が通ったー！ぼく、発明のアイデアが湧いてきたよ！", "風邪、飛んでったー！ぼく、今日から全力だよ！"],
+  mozuku: ["鼻がすっきりしたー！もづく、もう元気いっぱいだよー！ありがとー！", "へへへ、治ったー！もづく、ものづくり再開するよー！", "風邪、飛んでったー！もづく、今日から全力だよー！"],
+  rakasha: ["鼻が、すっきりしました…。おかげさまで、元気になりました…。", "ふふ、治りました…。記録も、再開できますね…。", "風邪が、飛んでいきました…。ありがとうございます…。"],
+  mitora: ["鼻がすっきりしたー！みとら、もう元気いっぱいだよ！ありがと！", "へへ、治ったー！みとら、探検再開するよ！", "風邪、飛んでったー！みとら、今日から全力だよ！"],
+  nox: ["…鼻が、すっきりした。…元気が、戻ってきた。ありがとう。", "…治った。…静かな日常に、戻れるね。", "…風邪が、飛んでいった。…均衡が、戻った。"],
+});
+addLineVariants(REST_FALLBACKS, {
+  mekabu: ["充電タイムだよ…ぼく、おうちで横になってくるね…。", "眠気がきたじゃん…ぼく、布団に直行するね…。", "電池切れ寸前だよ…ぼく、充電してくるね…。"],
+  mozuku: ["もづく、ちょっと疲れちゃったー…おうちでごろんしてくるー…。", "ふぁ〜…目がしょぼしょぼするー…もづく、少し休んでくるねー…。", "電池切れ寸前だよー…もづく、充電してくるねー…。"],
+  rakasha: ["少し、疲れてしまいました…。おうちで、休んできますね…。", "眠気が、きました…。少しだけ、布団で休みますね…。", "お茶を飲んで、ひと休みしますね…。無理は、禁物です…。"],
+  mitora: ["みとら、ちょっと疲れちゃった…おうちでごろんしてくる…。", "ふぁ…目がしょぼしょぼする…みとら、少し休んでくるね…。", "電池切れ寸前だよ…みとら、充電してくるね…。"],
+  nox: ["…少し、疲れた。…家で、静かに休む…。", "…ふぁ。目が、重い。…少しだけ、横になろう…。", "…消耗が過ぎた。…休んで、均そう…。"],
+});
+addLineVariants(COLLAPSE_FALLBACKS, {
+  mekabu: ["…電池切れ…ぼく、ここで…すー…。", "…発明は…明日…すー…。", "…限界…ごろん…すー…。"],
+  mozuku: ["…電池切れ…もづく、ここで…すー…。", "…発明は…明日…すー…。", "…電池切れ…ごろん…すー…。"],
+  rakasha: ["…電池切れです…ここで…すー…。", "…ノートは…明日…すー…。", "…限界です…ごろん…すー…。"],
+  mitora: ["…電池切れ…みとら、ここで…すー…。", "…星見は…明日…すー…。", "…限界…ごろん…すー…。"],
+  nox: ["…電池切れだ。…ここで、静かに…すー…。", "…静けさに…任せよう…すー…。", "…ごろん…静かに…すー…。"],
+});
+addLineVariants(CARRY_FALLBACKS, {
+  mekabu: ["大変だー！ぼくの背中、空いてるよ！布団まで直行だね！", "よいしょっと！ぼく、運び屋さんになるよ！安心して寝ててね！", "よいしょっと！ぼく、力持ちなんだよ！安心して寝ててね！"],
+  mozuku: ["わわっ、倒れちゃったー！もづくが背負って運ぶよー！よいしょー！", "よいしょっとー！もづく、運び屋さんになるよー！安心して寝ててねー！", "よいしょっとー！もづく、力持ちなんだよー！安心して寝ててねー！"],
+  rakasha: ["まあ…倒れてしまいましたね…。私が背負って運びますね…。", "よいしょ…。運び屋さんになりますね。安心して、眠っていてください…。", "よいしょ…。安心してくださいね。布団まで、お連れします…。"],
+  mitora: ["大変だー！みとらの背中、空いてるよ！布団まで直行だね！", "よいしょっと！みとら、運び屋さんになるよ！安心して寝ててね！", "よいしょっと！みとら、力持ちなんだよ！安心して寝ててね！"],
+  nox: ["…大変だ。…私の背中、空いているよ。布団まで直行しよう。", "…よいしょ。…運び屋さんになろう。安心して、眠っていてね。", "…よいしょ。…安心して、寝ていてね。"],
+});
+addLineVariants(NAP_FALLBACKS, {
+  mekabu: ["充電タイム…ぼく、木陰でごろんするね…すー…。", "眠気がきたじゃん…ぼく、ちょっとだけ夢の中へ…すー…。", "眠くなってきた…ぼく、充電タイムだよ…すー…。"],
+  mozuku: ["充電タイムー…もづく、木陰でごろんするねー…すー…。", "眠気がきたよー…もづく、ちょっとだけ夢の中へ…すー…。", "眠くなってきたー…もづく、充電タイムだよー…すー…。"],
+  rakasha: ["充電タイムです…木陰で、ごろんしますね…すー…。", "眠気が、きました…少しだけ、夢の中へ…すー…。", "眠くなってきました…少しだけ、充電しますね…。"],
+  mitora: ["充電タイム…みとら、木陰でごろんするね…すー…。", "眠気がきたよ…みとら、ちょっとだけ夢の中へ…すー…。", "眠くなってきた…みとら、充電タイムだよ…すー…。"],
+  nox: ["…お昼寝の時間だね。…少しだけ、目を閉じよう…すー…。", "…眠気がきた。…少しだけ、夢の中へ…すー…。", "…眠くなってきた。…少しだけ、充電しよう…。"],
+});
+addLineVariants(RELOCATE_FALLBACKS, {
+  mekabu: ["…雨粒が…ぽつん…ぼく、屋根の下で寝る…すー…。", "…雨粒が…冷たい…屋根の下へ行こう…すー…。", "…雨だ…ぼく、避難する…すー…。"],
+  mozuku: ["…ぽつぽつ…雨だ…もづく、中へ避難…すー…。", "…雨粒が…冷たい…屋根の下へ行こう…すー…。", "…雨の音…もづく、中で寝るー…すー…。"],
+  rakasha: ["…ぽつぽつ…雨です…中へ避難しましょう…すー…。", "…雨粒が、冷たいです…屋根の下へ行きましょう…すー…。", "…雨です…中へ避難しましょう…すー…。"],
+  mitora: ["…ぽつぽつ…雨だ…みとら、中へ避難…すー…。", "…雨粒が…冷たい…屋根の下へ行こう…すー…。", "…雨だ…みとら、避難する…すー…。"],
+  nox: ["…雨粒が、ぽつん。…屋根の下で、眠ろう…。", "…雨粒が、冷たい。…屋根の下へ行こう…。", "…雨の音…中へ、避難しよう…。"],
+});
+addLineVariants(SNOW_RELOCATE_FALLBACKS, {
+  mekabu: ["…雪が…ひらり…ぼく、屋根の下で寝る…すー…。", "…雪が…冷たい…屋根の下へ行こう…すー…。", "…雪の音…ぼく、避難する…すー…。"],
+  mozuku: ["…はらはら…雪だ…もづく、中へ避難…すー…。", "…雪が…冷たい…屋根の下へ行こう…すー…。", "…雪の音…もづく、中で寝るー…すー…。"],
+  rakasha: ["…雪が、ひらり…屋根の下で、眠りましょう…すー…。", "…雪が、冷たいです…屋根の下へ行きましょう…すー…。", "…雪です…中へ避難しましょう…すー…。"],
+  mitora: ["…雪が…ひらり…みとら、屋根の下で寝る…すー…。", "…雪が…冷たい…屋根の下へ行こう…すー…。", "…雪だ…みとら、避難する…すー…。"],
+  nox: ["…雪が、ひらり。…屋根の下で、眠ろう…。", "…雪が、冷たい。…屋根の下へ行こう…。", "…雪の音…中へ、避難しよう…。"],
+});
+addLineVariants(EAT_FALLBACKS, {
+  mekabu: ["いただきまーす！…もぐもぐ、うまいじゃん！ぼく、元気でてきたよ！", "はふはふ…あったかくておいしいー！ぼく、おかわりほしいかも！", "もぐもぐもぐ…幸せの味だね！ぼく、ほっぺが落ちそうだよ！"],
+  mozuku: ["いただきまーす！…もぐもぐ、おいしーい！もづく、元気でてきたよー！", "はふはふ…あったかくておいしいー！もづく、おかわりほしいかもー！", "もぐもぐもぐ…幸せの味だねー！もづく、ほっぺが落ちそうだよー！"],
+  rakasha: ["いただきます…。もぐもぐ、ふふ、おいしいです…。", "はふ…温かくて、おいしいですね…。ほっとします…。", "もぐもぐ…幸せの味ですね…。ありがとうございます…。"],
+  mitora: ["いただきまーす！…もぐもぐ、おいしいー！みとら、元気でてきたよ！", "はふはふ…あったかくておいしいー！みとら、おかわりほしいかも！", "もぐもぐもぐ…幸せの味だね！みとら、ほっぺが落ちそうだよ！"],
+  nox: ["…いただきます。…もぐもぐ、うん、おいしい。", "…はふ。温かくて、おいしい。…体が、満ちてきた。", "…もぐもぐ。…幸せの味だね。ありがとう。"],
+});
+addLineVariants(FULL_FALLBACKS, {
+  mekabu: ["ごちそうさまー！ぼく、もうお腹いっぱいだよ！", "うっぷ…ぼくのお腹、ぱんぱんだよ…幸せだね…。", "もう入らないじゃん！ぼく、まんまるになっちゃったよ！"],
+  mozuku: ["ごちそうさまー！もづく、もうお腹いっぱいだよー！", "うっぷ…もづくのお腹、ぱんぱんだよー…幸せだねー…。", "もう入らないよー！もづく、まんまるになっちゃったー！"],
+  rakasha: ["ごちそうさまでした…。もう、お腹いっぱいです…ふふ。", "うっぷ…お腹が、ぱんぱんです…幸せですね…。", "もう入りません…。気持ちだけ、いただきますね…。"],
+  mitora: ["ごちそうさまー！みとら、もうお腹いっぱいだよ！", "うっぷ…みとらのお腹、ぱんぱんだよ…幸せだね…。", "もう入らないよー！みとら、まんまるになっちゃった！"],
+  nox: ["…ごちそうさま。…もう、満ちている。", "…うっぷ。お腹が、ぱんぱんだ。…幸せだね。", "…もう入らない。…均衡が、満ちた方に偏っている。"],
+});
+addLineVariants(NOFOOD_FALLBACKS, {
+  mekabu: ["お腹すいたー…でも、台所に何もないじゃん！探しに行こうかな。", "食べたいけど…食べ物がないみたい…何か採ってこようか？", "ぐぅ…ぼくのお腹が鳴ってる…何か見つけに行こうっと。"],
+  mozuku: ["お腹すいたよー…でも、台所に何もないみたいー…探しに行こうかなー。", "食べたいけどー…食べ物がないみたいー…何か作らなきゃだねー！", "ぐぅ…もづくのお腹が鳴ってるー…何か見つけに行こうっとー。"],
+  rakasha: ["お腹がすきました…。台所に、食べられるものがありませんね…。", "食べたいのですが…何か、探してきましょうか…。", "ぐぅ…お腹が鳴ってしまいました…。何か、見つけに行きますね…。"],
+  mitora: ["お腹すいたー…でも、台所に何もないみたい！探しに行こうかな。", "食べたいけど…食べ物がないみたい…星のごはん、どこかにないかな。", "ぐぅ…みとらのお腹が鳴ってる…何か見つけに行こうっと。"],
+  nox: ["…お腹がすいた。…台所に、何もないようだ。", "…食べたいけど、食べ物がない。…探しに行こうか。", "…ぐぅ。お腹が、鳴っている。…何か、見つけに行こう。"],
+});
+addLineVariants(COME_FALLBACKS, {
+  mekabu: ["呼んだ呼んだー？ぼく、飛んできたよ！何かあったの？", "呼んだー？ぼく、すぐ行くじゃん！待っててね！", "とーちゃく！ぼく、呼ばれたらすぐ来るんだよ！"],
+  mozuku: ["呼んだ呼んだー？もづく、飛んできたよー！何かあったのー？", "呼んだ呼んだー？もづく、飛んでいくよー！待っててねー！", "とーちゃくー！もづく、呼ばれたらすぐ来るんだよー！"],
+  rakasha: ["はい、呼ばれましたね…。今、そちらへ向かいます…。", "はーい…。あの、何かありましたか…？今行きますね…。", "到着しました…。あの、何かありましたか…？"],
+  mitora: ["はーい！みとら、来たよ！なになにー？", "呼んだー？みとら、すぐ行くよ！待っててね！", "とーちゃく！みとら、呼ばれたらすぐ来るんだよ！"],
+  nox: ["…来た。…呼んだ？", "…呼ばれたね。…ここにいるよ。何かあった？", "…到着した。…静かに、ここにいるよ。"],
+});
+addLineVariants(ENTER_FALLBACKS, {
+  mekabu: ["おうちに入るねー！ぼく、中でほっとするじゃん！", "ただいまー！ぼく、おうちの中でゆっくりするね！", "ただいまー！おうちの中、あったかいね！ぼく、ほっとしたよ！"],
+  mozuku: ["おうちに入るねー！もづく、中でほっとするよー！", "ただいまー！もづく、おうちの中でゆっくりするねー！", "ただいまー！おうちの中、あったかいねー！もづく、ほっとしたよー！"],
+  rakasha: ["中に入りますね…。おうちの中で、ほっとしましょう…。", "ただいま…。おうちの中は、温かいですね…。", "ただいま…。おうちの中は、ほっとしますね…。"],
+  mitora: ["はーい！みとら、おうちに入るー！中で星の本を読むんだー！", "ただいまー！みとら、おうちの中でゆっくりするね！", "ただいまー！おうちの中、あったかいね！みとら、ほっとしたよ！"],
+  nox: ["…うん、入る。…中は静かで、温かい。", "…ただいま。…中は、温かくて静かだね。", "…ただいま。…中は、ほっとするね。"],
+});
+addLineVariants(EXHAUSTED_FALLBACKS, {
+  mekabu: ["行きたい気持ちはあるけど…ぼく、へとへとで…。ここで応援してるね…。", "ごめんね…ぼく、もう動けなくて…。ここで見送るよ…。", "ごめんね…ぼく、電池切れで…。ここで見送るよ…。"],
+  mozuku: ["行きたい気持ちはあるけどー…もづく、へとへとでー…。ここで応援してるねー…。", "ごめんねー…もづく、もう動けなくてー…。ここで見送るよー…。", "ごめんねー…もづく、電池切れでー…。ここで見送るよー…。"],
+  rakasha: ["行きたい気持ちはあるのですが…へとへとで…。ここで応援していますね…。", "ごめんなさい…もう動けなくて…。ここで、見送りますね…。", "ごめんなさい…電池切れで…。ここで、見送りますね…。"],
+  mitora: ["行きたい気持ちはあるけど…みとら、へとへとで…。ここで応援してるね…。", "ごめんね…みとら、もう動けなくて…。ここで見送るよ…。", "ごめんね…みとら、へとへとで…。ここで見送るよ…。"],
+  nox: ["…行きたい気持ちはある。だが、体がもう限界だ。ここで休んで見送る。", "…ごめん。もう、動けない。…ここで、見送るよ。", "…ごめん。電池切れだ。…ここで、見送るよ。"],
+});
+addLineVariants(STARTLED_FALLBACKS, {
+  mekabu: ["はっ！？ぼく、心臓が跳ねたよ！何の音だったの！？", "うわっ！？目が覚めちゃった！ぼく、びっくりしたよ！", "はっ！？ぼく、跳び起きちゃった！みんな大丈夫！？"],
+  mozuku: ["はっ！？もづく、心臓が跳ねたよ！何の音だったの！？", "うわっ！？目が覚めちゃった！もづく、びっくりしたよ！", "はっ！？もづく、跳び起きちゃったー！みんな大丈夫ー！？"],
+  rakasha: ["はっ…！心臓が、跳ねました…。何の音だったんですか…？", "わっ…！目が覚めてしまいました…。びっくりしました…。", "わっ…！跳び起きてしまいました…。何があったんですか…？"],
+  mitora: ["はっ！？みとら、心臓が跳ねたよ！何の音だったの！？", "うわっ！？目が覚めちゃった！みとら、びっくりしたよ！", "はっ！？みとら、跳び起きちゃった！みんな大丈夫！？"],
+  nox: ["…はっ。心臓が、跳ねた。…何の音だったんだろう。", "…うわっ。目が覚めた。…びっくりしたよ。", "…跳び起きた。…みんな、大丈夫？"],
+});
+addLineVariants(DIZZY_WAKE_FALLBACKS, {
+  mekabu: ["んん…うわっ！？ぼく、寝てたのに目が回ってるよ…。", "むにゃ…はっ！？世界がぐるぐるしてる…ぼく、起きたけど回ってる…。", "んん…はっ！？ぼく、寝てたはずなのに世界が回ってるじゃん…。"],
+  mozuku: ["んん…うわっ！？もづく、寝てたのに目が回ってるよ…。", "むにゃ…はっ！？世界がぐるぐるしてる…もづく、起きたけど回ってる…。", "んん…はっ！？もづく、寝てたはずなのに世界が回ってるよー…。"],
+  rakasha: ["んん…はっ！？寝ていたのに、目が回っています…。", "むにゃ…はっ！？世界が、ぐるぐるしています…。", "むにゃ…はっ！？寝ていたはずなのに、世界が回っています…。"],
+  mitora: ["んん…うわっ！？みとら、寝てたのに目が回ってるよ…。", "むにゃ…はっ！？世界がぐるぐるしてる…みとら、起きたけど回ってる…。", "んん…はっ！？みとら、寝てたはずなのに世界が回ってるよ…。"],
+  nox: ["…んん…はっ。寝ていたのに、目が回っている…。", "…むにゃ…はっ。世界が、ぐるぐるしている…。", "…んん…はっ。…寝ていたはずなのに、世界が回っている…。"],
+});
+addLineVariants(TOWER_BASE_FALLBACKS, {
+  mekabu: ["うー、ぼくの肩が限界かも…少しだけ下りてー…。", "おもいよー…ぼく、ぺったんこになっちゃう…。", "ぼくの肩、限界かも…誰か、少しだけ下りてー…。"],
+  mozuku: ["うー、もづくの肩が限界かも…少しだけ下りてー…。", "おもいよー…もづく、ぺったんこになっちゃう…。", "もづくの足、ぷるぷるしてきたー…誰か、少しだけ下りてー…。"],
+  rakasha: ["うー、肩が限界かもしれません…少しだけ下りてください…。", "重いです…私、ぺったんこになってしまいます…。", "肩が、限界かもしれません…あの、少しだけ下りてください…。"],
+  mitora: ["うー、みとらの肩が限界かも…少しだけ下りてー…。", "おもいよー…みとら、ぺったんこになっちゃう…。", "みとらの肩、限界かも…誰か、少しだけ下りてー…。"],
+  nox: ["…うー。肩が、限界かもしれない。…少しだけ、下りてほしい。", "…重い。…ぺったんこになってしまう。", "…肩が、限界かもしれない。…少しだけ、下りてほしい…。"],
+});
+addLineVariants(TOWER_BASE_HARD_FALLBACKS, {
+  mekabu: ["ぎゃー！ぼく、もう潰れちゃうよーー！誰か下りてーー！", "むりむりー！ぼくの足、もう持たないよーー！", "むりむりむりー！ぼくの足、もう持たないよーー！"],
+  mozuku: ["ぎゃー！もづく、もう潰れちゃうよーー！誰か下りてーー！", "むりむりー！もづくの足、もう持たないよーー！", "も、もう限界ー！もづく、ぺしゃんこになっちゃうーー！"],
+  rakasha: ["ぎゃー…！もう潰れてしまいます…！誰か、下りてください…！", "む、無理です…！足が、もう持ちません…！", "ぎゃー…！重すぎます…！誰か、下りてください…！"],
+  mitora: ["ぎゃー！みとら、もう潰れちゃうよーー！誰か下りてーー！", "むりむりー！みとらの足、もう持たないよーー！", "も、もう限界…！みとらの足、もう持たないよーー！"],
+  nox: ["…ぎゃー。もう、潰れてしまう。…誰か、下りて…！", "…むりだ。足が、もう持たない…！", "…ぎゃー。…重すぎる。…もう、持たない…！"],
+});
+addLineVariants(CHEER_FALLBACKS, {
+  mekabu: ["わーい、応援だー！ぼく、やる気出てきたよ！", "ありがとー！ぼく、完成までがんばっちゃうよ！", "応援、力になるよ！ぼく、完成まで全力だよ！"],
+  mozuku: ["わーい、応援だー！もづく、やる気出てきたよ！", "ありがとー！もづく、完成までがんばっちゃうよ！", "応援、力になるよー！もづく、完成まで全力だよー！"],
+  rakasha: ["わぁ、応援ですね…。やる気が出てきました…。", "ありがとうございます…。完成まで、がんばりますね…。", "応援は、力になりますね…。完成まで、がんばります…。"],
+  mitora: ["わーい、応援だー！みとら、やる気出てきたよ！", "ありがとー！みとら、完成までがんばっちゃうよ！", "応援、力になるよ！みとら、完成まで全力だよ！"],
+  nox: ["…応援だね。…やる気が、出てきたよ。", "…ありがとう。…完成まで、がんばろう。", "…応援、ありがとう。…完成まで、静かに全力でいこう。"],
+});
+addLineVariants(WATERPLAY_FALLBACKS, {
+  mekabu: ["ざばーん！冷たくて気持ちいいー！ぼく、涼しくなってきたよ！", "ぱしゃぱしゃー！水遊び楽しいー！ぼく、生き返ったよ！", "ざばーん！水って最高だね！ぼく、生き返ったじゃん！"],
+  mozuku: ["ざばーん！冷たくて気持ちいいー！もづく、涼しくなってきたよ！", "ぱしゃぱしゃー！水遊び楽しいー！もづく、生き返ったよ！", "ぱしゃぱしゃー！水遊び楽しいー！もづく、涼しくなってきたよー！"],
+  rakasha: ["ざばーん…冷たくて、気持ちいいです…。涼しくなりました…。", "ぱしゃぱしゃ…水遊びですね…。ふふ、生き返りました…。", "ぱしゃ…水遊びですね…。ふふ、涼しくて気持ちいいです…。"],
+  mitora: ["ざばーん！冷たくて気持ちいいー！みとら、涼しくなってきたよ！", "ぱしゃぱしゃー！水遊び楽しいー！みとら、生き返ったよ！", "ぱしゃぱしゃー！水遊び楽しいー！みとら、涼しくなってきたよ！"],
+  nox: ["…ざばーん。冷たくて、気持ちいい。…涼しくなってきた。", "…ぱしゃぱしゃ。水遊びも、悪くない。…生き返った。", "…ぱしゃ。…水遊びも、悪くない。涼しくなってきた。"],
+});
+addLineVariants(PUDDLE_FALLBACKS, {
+  mekabu: ["水たまりジャンプ、もう一回！ぼく、靴が濡れても楽しいじゃん！", "見て見て！水たまりに空が映ってるよ！ぼく、雲の上みたいだね！", "ぱしゃっ！水たまり、きらきらしてるね！ぼく、もう一回跳ぶよ！"],
+  mozuku: ["ぱしゃっ！水たまり、きらきらしてるね！もづく、もう一回跳ぶよ！", "見て見て！水たまりに空が映ってるよ！もづく、雲の上みたいだね！", "見て見て！水たまりに空が映ってるー！雲の上を歩いてるみたいー！"],
+  rakasha: ["ぱしゃ…水たまりが、きらきらしていますね…。", "見てください…水たまりに、空が映っています…。", "ぱしゃ…水たまりですね…。ふふ、少しだけ跳んでみます…。"],
+  mitora: ["水たまりジャンプ、もう一回！みとら、靴が濡れても楽しいよ！", "見て見て！水たまりに空が映ってるよ！みとら、雲の上みたいだね！", "ぱしゃっ！水たまり、きらきらしてるね！みとら、もう一回跳ぶよ！"],
+  nox: ["…ぱしゃ。水たまりが、きらきらしているね。", "…見て。水たまりに、空が映っている。…雲の上みたいだね。", "…ぱしゃ。…水たまりも、悪くない。きらきらしている。"],
+});
+// --- 星・夢の話第2弾 (+2 each → 5 per resident)
+addLineVariants(STAR_FALLBACKS, {
+  mekabu: ["流れ星だー！ぼくのお願いは、すごい工具がほしい…あ、言っちゃった！", "見た見た！？流れ星！ぼく、願い事を唱えるの速くなったかも！"],
+  mozuku: ["わーい、流れ星だー！もづくの願い、空まで届けー！", "きらーん！流れ星、今見えたでしょ！もづく、願い事したよ！"],
+  rakasha: ["わぁ、流れ星ですね…。願いが、空まで届きますように…。", "きらり…流れ星です…。願い事を、しましたよ…。"],
+  mitora: ["わーい、流れ星だー！みとらの願い、空まで届けー！", "きらーん！流れ星、今見えたでしょ！みとら、願い事したよ！"],
+  nox: ["…流れ星だ。…願いが、空まで届くといいね。", "…きらり。流れ星だね。…願い事を、したよ。"],
+});
+addLineVariants(DREAM_TALK_FALLBACKS, {
+  mekabu: ["聞いて聞いて！ぼく、昨夜すごい夢を見たんだよ！", "ぼくの夢の話、聞いてー！不思議で楽しい夢だったんだよ！"],
+  mozuku: ["聞いて聞いて！もづく、昨夜すごい夢を見たんだよ！", "もづくの夢の話、聞いてー！不思議で楽しい夢だったんだよ！"],
+  rakasha: ["聞いてください…昨夜、不思議で楽しい夢を見ました…。", "夢の話を、してもいいですか…。静かで、良い夢でした…。"],
+  mitora: ["聞いて聞いて！みとら、昨夜すごい夢を見たんだよ！", "みとらの夢の話、聞いてー！不思議で楽しい夢だったんだよ！"],
+  nox: ["…夢の話をしよう。…昨夜、不思議で楽しい夢を見た。", "…聞いてほしい。…静かで、良い夢だったんだ。"],
+});
+addLineVariants(DREAM_COMFORT_FALLBACKS, {
+  mekabu: ["よしよし、ぼくがそばにいるよ。怖い夢は、もう終わったよ。", "だいじょうぶだよ。ぼくがついてるから、安心してね。"],
+  mozuku: ["よしよし、もづくがそばにいるよ。怖い夢は、もう終わったよ。", "だいじょうぶだよ。もづくがついてるから、安心してね。"],
+  rakasha: ["よしよし…そばにいますよ。怖い夢は、もう終わりました…。", "大丈夫ですよ…。私がついていますから、安心してくださいね…。"],
+  mitora: ["よしよし、みとらがそばにいるよ。怖い夢は、もう終わったよ。", "だいじょうぶだよ。みとらがついてるから、安心してね。"],
+  nox: ["…よしよし。そばにいるよ。怖い夢は、もう終わった。", "…大丈夫。私がついているから、安心してね。"],
+});
+// --- ほろ酔いの独り言第2弾 (+3 each → 6 per resident)
+addLineVariants(TIPSY_MUTTERS, {
+  mekabu: ["えへへ…神の水、うまいじゃん…！今日の疲れ、流れてっちゃうね…！", "かんぱーい…！ぼく、ほろ酔いで工具いじりしたら、すごいもの作れそう…！", "ふにゃ…神の水のおかげで、ぼくごきげんだよ…！"],
+  mozuku: ["えへへへ〜…神の水、うまいねぇ…もづく、ふわふわしてきた〜", "かんぱ〜い…！もづく、ほろ酔いでものづくりしたら、すごいもの作れそう〜", "ふにゃ〜…神の水のおかげで、もづくごきげんだよ〜…"],
+  rakasha: ["ふふ…神の水、美味しいですね…。今日の記録も、ちゃんと書けました…", "かんぱい…。ほろ酔いで書く字は、少しだけ踊ってしまいます…ふふ", "ふふ…疲れが、静かにほどけていきますね…神の水のおかげです…"],
+  mitora: ["えへへ…神の水、うまいね…！星がゆらゆら踊って見えるの…！", "かんぱーい…！みとら、ほろ酔いで星見するの、大好き…！", "ふにゃ…神の水のおかげで、みとらごきげんだよ…！"],
+  nox: ["…神の水。…均衡が、少しだけ傾くのも、悪くないね…", "…かんぱい。…昼の疲れと、夜の静けさの、境目にいる…", "…ふにゃ。…神の水のおかげで、静かにごきげんだよ…"],
+});
+// --- 相棒・焚き火第2弾 (companions / fire hold / roasting scenes)
+// These pools are plain arrays in their definitions, so the extra
+// variants are pushed straight on, skipping any line already
+// present; pickLine's shuffle bag cycles them all.
+const pushUnique = (arr: string[], ...lines: string[]) => {
+  for (const line of lines) if (!arr.includes(line)) arr.push(line);
+};
+COMPANION_ARRIVE_FALLBACKS.cat.line = [
+  ...(COMPANION_ARRIVE_FALLBACKS.cat.line as string[]),
+  "くろねこー！ぼく、ちょうど休憩しようと思ってたんだよ。一緒にごろんしよ！",
+  "わーい、くろねこだー！ぼくの新しい発明、見て見て！すごいでしょ！",
+];
+COMPANION_ARRIVE_FALLBACKS.bot.line = [
+  ...(COMPANION_ARRIVE_FALLBACKS.bot.line as string[]),
+  "つくろボットー！もづく、ちょうど休憩しようと思ってたんだー！一緒にごろんしよー！",
+  "わーい、つくろボットだー！もづくの新しい発明、見て見てー！すごいでしょー！",
+];
+COMPANION_PLAY_FALLBACKS.cat.chase = [
+  ...(COMPANION_PLAY_FALLBACKS.cat.chase as string[]),
+  "くろねこが走り出したー！ぼくも追いかけるー！待って待ってー！",
+  "追いかけっこだー！くろねこ、速いー！ぼくも負けないよー！",
+];
+COMPANION_PLAY_FALLBACKS.cat.rest = [
+  ...(COMPANION_PLAY_FALLBACKS.cat.rest as string[]),
+  "くろねこと並んで、木陰でひと休み…。風が気持ちいいね。",
+  "くろねこの隣、落ち着くなー…。ぼく、ちょっとだけ目を閉じるね…。",
+];
+COMPANION_PLAY_FALLBACKS.bot.chase = [
+  ...(COMPANION_PLAY_FALLBACKS.bot.chase as string[]),
+  "つくろボットが走り出したー！もづくも追いかけるー！待って待ってー！",
+  "追いかけっこだー！つくろボット、カタカタ速いー！もづくも負けないよー！",
+];
+COMPANION_PLAY_FALLBACKS.bot.rest = [
+  ...(COMPANION_PLAY_FALLBACKS.bot.rest as string[]),
+  "つくろボットと並んで、木陰でひと休み…。風が気持ちいいねー。",
+  "つくろボットの隣、落ち着くなー…。もづく、ちょっとだけ目を閉じるねー…。",
+];
+COMPANION_BYE_FALLBACKS.cat = [
+  ...(COMPANION_BYE_FALLBACKS.cat as string[]),
+  "くろねこ、バイバイ…。また遊びに来てね、ぼく待ってるからね！",
+  "くろねこ、もう帰るの？…うん、気をつけて帰ってね。また明日ね！",
+];
+COMPANION_BYE_FALLBACKS.bot = [
+  ...(COMPANION_BYE_FALLBACKS.bot as string[]),
+  "つくろボット、バイバイー！明日も一緒にものづくりしようねー！",
+  "つくろボット、もう帰るのー？…うん、気をつけて帰ってねー。また明日ねー！",
+];
+// 焚き火の上の台詞: each stage 3 → 6 per resident.
+pushUnique(FIRE_HOLD_LINES.mekabu.first,
+  "あちちち！？ぼく、火の上にいるじゃん！熱いよー！",
+  "わっ！？足の裏が熱いー！ぼく、炙られてる！？",
+  "きゃー！あちち！せんせい、ぼくを火の上に置いたでしょ！？",
+);
+pushUnique(FIRE_HOLD_LINES.mekabu.mid,
+  "まだ熱いー！ぼくのサングラス、曇ってきたじゃん…！",
+  "あちちち…！ぼく、汗が止まらないよー！",
+  "熱い熱い！ぼく、焼き物になっちゃうよー！",
+);
+pushUnique(FIRE_HOLD_LINES.mekabu.hot,
+  "もうやめてー！ぼく、丸焦げになっちゃうよー！",
+  "ぎゃー！あついあつい！降ろしてー！お願いー！",
+  "ぷんぷん！ぼくを炙るなんて、ひどいじゃん！",
+);
+pushUnique(FIRE_HOLD_LINES.mozuku.first,
+  "あちちち！？もづく、火の上にいるー！熱いよー！",
+  "わっ！？足の裏が熱いー！もづく、炙られてるー！？",
+  "きゃー！あちち！せんせい、もづくを火の上に置いたでしょー！？",
+);
+pushUnique(FIRE_HOLD_LINES.mozuku.mid,
+  "まだ熱いー！もづく、汗が止まらないよー！",
+  "あちちち…！もづく、焼き物になっちゃうよー！",
+  "熱い熱い！もづくの回路模様、熱で光ってる気がするー！",
+);
+pushUnique(FIRE_HOLD_LINES.mozuku.hot,
+  "もうやめてー！もづく、丸焦げになっちゃうよー！",
+  "ぎゃーー！あついあつい！降ろしてー！お願いー！",
+  "ぷんぷんだよー！もづくを炙るなんて、ひどいよー！",
+);
+pushUnique(FIRE_HOLD_LINES.rakasha.first,
+  "きゃっ…！？あちち…火の上に、います…！熱いです…！",
+  "わっ…足の裏が熱いです…！私、炙られているんですか…？",
+  "きゃあ…！あちちち…せんせい、火の上は困ります…！",
+);
+pushUnique(FIRE_HOLD_LINES.rakasha.mid,
+  "まだ熱いです…！汗が、止まりません…！",
+  "あちち…焼き物になってしまいます…！",
+  "熱いです…眼鏡が、曇ってきました…！",
+);
+pushUnique(FIRE_HOLD_LINES.rakasha.hot,
+  "も、もうやめてください…！焦げてしまいます…！",
+  "きゃああ…！熱い、熱いです…降ろしてください…！",
+  "ぷんぷんです…私を炙るなんて、あんまりです…。",
+);
+pushUnique(FIRE_HOLD_LINES.mitora.first,
+  "あちちち！？みとら、火の上にいるー！熱いよー！",
+  "わっ！？足の裏が熱いー！みとら、炙られてるー！？",
+  "きゃー！あちち！せんせい、みとらを火の上に置いたでしょー！？",
+);
+pushUnique(FIRE_HOLD_LINES.mitora.mid,
+  "まだ熱いー！みとら、汗が止まらないよー！",
+  "あちちち…！みとら、焼き物になっちゃうよー！",
+  "熱い熱い！星の飾りが、熱で曇ってきたよー！",
+);
+pushUnique(FIRE_HOLD_LINES.mitora.hot,
+  "もうやめてー！みとら、丸焦げになっちゃうよー！",
+  "ぎゃー！あついあつい！降ろしてー！お願いー！",
+  "ぷんぷん！みとらを炙るなんて、ひどいよー！",
+);
+pushUnique(FIRE_HOLD_LINES.nox.first,
+  "…あちち。火の上に、いる。…熱いね。",
+  "…足の裏が、熱い。…炙られているのかな。",
+  "…きゃっ。…火の上は、均衡が取れない。熱い。",
+);
+pushUnique(FIRE_HOLD_LINES.nox.mid,
+  "…まだ熱い。…汗が、止まらない。",
+  "…あちち。…焼き物になってしまう。",
+  "…熱い。…静けさが、熱で揺れている。",
+);
+pushUnique(FIRE_HOLD_LINES.nox.hot,
+  "…もう、やめて。…焦げてしまう。降ろしてほしい。",
+  "…ぎゃー。あつい、あつい。…お願い、降ろして。",
+  "…ぷんぷん。…私を炙るなんて、均衡に反する。",
+);
+// 炙られた様子（出来事記憶の地の文）: each stage 3 → 5.
+pushUnique(ROASTING_SCENES[1],
+  "「あちちち！」と叫んで、足をばたつかせた。短い間でも、火の上はしっかり熱かった",
+  "びっくりして目を丸くした。足の裏が熱くて、降ろされてからほっと息をついた",
+);
+pushUnique(ROASTING_SCENES[2],
+  "頬がほんのり赤くなって、汗がにじんだ。「あちちち」と叫びながら足をばたつかせた",
+  "熱さにバタバタ暴れて、顔が赤く染まった。降ろされたときは、少しへとへとだった",
+);
+pushUnique(ROASTING_SCENES[3],
+  "真っ赤な顔で汗だくになり、「もうやめてー！」と叫び続けた",
+  "汗だくでバタバタ暴れた。叫び声が、少し裏返っていた",
+);
+pushUnique(ROASTING_SCENES[4],
+  "顔は真っ赤、汗でびしょびしょ。離されたあとは、その場にへたり込んでしばらく動けなかった",
+  "叫んで暴れて、汗だくになった。終わったあとはぐったりして、静かに息を整えていた",
+);
+
+// --- 候補数の底上げ (some original lines duplicated a round-1
+// variant, leaving those pools one short of their target size;
+// one fresh line each brings every pool to its full count).
+addTouchVariants("splashWake", {
+  rakasha: ["水をかけられて、起きてしまいました…びっくりしました…。"],
+});
+addLineVariants(CHEER_FALLBACKS, {
+  mekabu: ["応援ありがとー！ぼく、がんばるよー！"],
+  mozuku: ["応援ありがとー！もづく、がんばるよー！"],
+  rakasha: ["応援、ありがとうございます。がんばりますね。"],
+  mitora: ["応援ありがとー！みとら、がんばるよー！"],
+  nox: ["…応援、ありがとう。…がんばるよ。"],
+});
+addLineVariants(COME_FALLBACKS, {
+  mozuku: ["はーい！もづく、行くよー！何かあったのー？"],
+  rakasha: ["はい、参りますね。何かありましたか？"],
+  mitora: ["はーい！みとら、行くよー！何かあったのー？"],
+  nox: ["…うん、行く。…何かあったのかな。"],
+});
+addLineVariants(CREATURE_REACTION_FALLBACKS, {
+  mekabu: ["わーい、小さなお客さんだー！ぼく、観察しちゃお！"],
+  mozuku: ["わーい、小さなお客さんだー！もづく、観察しちゃお！"],
+  rakasha: ["まあ、可愛いお客さま…。観察させてくださいね。"],
+  mitora: ["わーい、小さなお客さんだー！みとら、観察しちゃお！"],
+});
+addLineVariants(CURE_FALLBACKS, {
+  mitora: ["ありがとー！みとら、もう元気だよー！"],
+});
+addLineVariants(DESERT_CREATURE_REACTION_FALLBACKS, {
+  mekabu: ["わーい、砂漠のお客さんだー！ぼく、観察しちゃお！"],
+  mozuku: ["わーい、砂漠のお客さんだー！もづく、観察しちゃお！"],
+  rakasha: ["まあ、砂漠のお客さま…。観察させてくださいね。"],
+  mitora: ["わーい、砂漠のお客さんだー！みとら、観察しちゃお！"],
+});
+addLineVariants(DIARY_FALLBACKS, {
+  mekabu: ["今日も楽しい一日だったー！明日もがんばるぞー！――ぼく"],
+  mozuku: ["今日も楽しい一日だったー！明日もがんばるぞー！――もづく"],
+  rakasha: ["今日も、穏やかな一日でした。明日も、良い日になりますように。――らかしゃ"],
+  mitora: ["今日も楽しい一日だったー！明日もがんばるぞー！――みとら"],
+  nox: ["…昼と夜、どちらも静かで良い一日だった。――ノクス"],
+});
+addLineVariants(DIZZY_WAKE_FALLBACKS, {
+  mekabu: ["うわっ！？ぼく、目が回ってるー！世界がぐるぐるだよー！"],
+});
+addLineVariants(DREAM_COMFORT_FALLBACKS, {
+  mekabu: ["よしよし…ぼくがそばにいるから、もう大丈夫だよ。"],
+  mozuku: ["よしよし…もづくがそばにいるから、もう大丈夫だよ。"],
+  rakasha: ["よしよし…そばにいますから、もう大丈夫ですよ…。"],
+  mitora: ["よしよし…みとらがそばにいるから、もう大丈夫だよ。"],
+  nox: ["…よしよし。そばにいるから、もう大丈夫だよ。"],
+});
+addLineVariants(DREAM_TALK_FALLBACKS, {
+  mekabu: ["ねえ聞いて！ぼく、昨夜おもしろい夢を見たんだよ！"],
+  mozuku: ["ねえ聞いて！もづく、昨夜おもしろい夢を見たんだよ！"],
+  mitora: ["ねえ聞いて！みとら、昨夜おもしろい夢を見たんだよ！"],
+});
+addLineVariants(ENTER_FALLBACKS, {
+  mekabu: ["はーい！ぼく、中に入るよー！ぬくぬくするんだー！"],
+  mozuku: ["はーい！もづく、中に入るよー！ぬくぬくするんだー！"],
+  rakasha: ["はい、中に入りますね。ぬくぬくしましょう。"],
+  mitora: ["はーい！みとら、中に入るよー！ぬくぬくするんだー！"],
+  nox: ["…うん、入る。…中は、ぬくぬくだね。"],
+});
+addLineVariants(EXHAUSTED_FALLBACKS, {
+  mekabu: ["うー…ぼく、もうへとへとだよ…ちょっと休むね…。"],
+  nox: ["…うー。もう、へとへとだ。…少し、休むね。"],
+});
+addLineVariants(FULL_FALLBACKS, {
+  mekabu: ["うー…ぼく、もうお腹いっぱいだよ…入らないよ…。"],
+  mozuku: ["うー…もづく、もうお腹いっぱいだよ…入らないよ…。"],
+  rakasha: ["うー…もう、お腹いっぱいです…入りません…。"],
+  nox: ["…うー。もう、満ちている。…入らない。"],
+});
+addLineVariants(LETTER_REACTION_FALLBACKS, {
+  mekabu: ["お返事ありがとー！ぼく、とっても嬉しいよー！"],
+  mozuku: ["お返事ありがとー！もづく、とっても嬉しいよー！"],
+  rakasha: ["お返事、ありがとうございます…。とっても嬉しいです…。"],
+  mitora: ["お返事ありがとー！みとら、とっても嬉しいよー！"],
+  nox: ["…返事、ありがとう。…嬉しいよ。"],
+});
+addLineVariants(LOST_FIND_FALLBACKS, {
+  mekabu: ["あれ、光ってる！落とし物だー！ぼく、見つけたよー！"],
+  mozuku: ["あれ、光ってる！落とし物だー！もづく、見つけたよー！"],
+  rakasha: ["あら、光っています…落とし物ですね。見つけましたよ。"],
+  mitora: ["あれ、光ってる！落とし物だー！みとら、見つけたよー！"],
+  nox: ["…光っている。落とし物だね。…見つけたよ。"],
+});
+addLineVariants(NOFOOD_FALLBACKS, {
+  mekabu: ["お腹すいたー…でも、食べ物がないよー…どうしよう…。"],
+  mozuku: ["お腹すいたー…でも、食べ物がないよー…どうしよう…。"],
+  rakasha: ["お腹がすきました…でも、食べ物がありませんね…。"],
+  mitora: ["お腹すいたー…でも、食べ物がないよー…どうしよう…。"],
+  nox: ["…腹が、減った。…だが、食べ物がない。"],
+});
+addLineVariants(PUDDLE_FALLBACKS, {
+  mekabu: ["水たまりだー！ぼく、ぱしゃぱしゃしちゃおー！"],
+  mozuku: ["水たまりだー！もづく、ぱしゃぱしゃしちゃおー！"],
+  rakasha: ["水たまりですね…。ぱしゃぱしゃ、楽しいです…。"],
+  mitora: ["水たまりだー！みとら、ぱしゃぱしゃしちゃおー！"],
+  nox: ["…水たまりだ。…ぱしゃぱしゃ、悪くないね。"],
+});
+addLineVariants(SEASIDE_CREATURE_REACTION_FALLBACKS, {
+  mekabu: ["わーい、海のお客さんだー！ぼく、観察しちゃお！"],
+  mozuku: ["わーい、海のお客さんだー！もづく、観察しちゃお！"],
+  rakasha: ["まあ、海のお客さま…。観察させてくださいね。"],
+  mitora: ["わーい、海のお客さんだー！みとら、観察しちゃお！"],
+});
+addLineVariants(SLEEPOVER_FALLBACKS, {
+  nox: ["…お泊まり会だ。…みんなと一緒は、悪くないね。"],
+});
+addLineVariants(SLEEPOVER_MORNING_FALLBACKS, {
+  mozuku: ["ふぁー…よく眠れたー！お泊まり会、楽しかったねー！"],
+  rakasha: ["ふぁ…よく眠れました…。お泊まり会、楽しかったですね…。"],
+});
+addLineVariants(STARTLED_FALLBACKS, {
+  mozuku: ["うわっ！？びっくりしたー！もづく、心臓ばくばくだよー！"],
+  rakasha: ["うわっ…びっくりしました…。心臓が、ばくばくです…。"],
+  mitora: ["うわっ！？びっくりしたー！みとら、心臓ばくばくだよー！"],
+  nox: ["…うわっ。びっくりした。…心臓が、ばくばくだ。"],
+});
+addLineVariants(TOWER_BASE_FALLBACKS, {
+  mekabu: ["うー、重いよー…ぼくの肩、ぷるぷるしてきたー！"],
+  mozuku: ["うー、重いよー…もづくの肩、ぷるぷるしてきたー！"],
+  rakasha: ["うー、重いです…私の肩、ぷるぷるしてきました…！"],
+  mitora: ["うー、重いよー…みとらの肩、ぷるぷるしてきたー！"],
+  nox: ["…うー、重い。…私の肩が、ぷるぷるしてきた。"],
+});
+addLineVariants(TOWER_BASE_HARD_FALLBACKS, {
+  mekabu: ["おもすぎー！ぼく、ぺしゃんこになっちゃうよー！"],
+  mozuku: ["おもすぎー！もづく、ぺしゃんこになっちゃうよー！"],
+  rakasha: ["お、重すぎます…私、ぺしゃんこになってしまいます…！"],
+  mitora: ["おもすぎー！みとら、ぺしゃんこになっちゃうよー！"],
+  nox: ["…重すぎる。…ぺしゃんこになってしまう。"],
+});
+addLineVariants(WATERPLAY_FALLBACKS, {
+  mekabu: ["水遊びだー！ばしゃばしゃー！ぼく、気持ちいいよー！"],
+  rakasha: ["水遊びですね…。ばしゃばしゃ、気持ちいいです…。"],
+  mitora: ["水遊びだー！ばしゃばしゃー！みとら、気持ちいいよー！"],
+  nox: ["…水遊びだ。…ばしゃばしゃ、気持ちいいね。"],
+});
+
+export const Actions = bustWorldCacheAfterWrites({
   getWorld: defineAction({
     description: "Advances the garden simulation to now and returns residents' stats, affinities, the world diary, and gifts.",
     request: z.object({
@@ -12995,19 +20465,22 @@ export const Actions = {
       localMinute: z.number().int().min(0).max(59).optional(),
       localDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
     }),
-    response: worldResponse,
+    response: worldResponse.extend({
+      // true: this is the last finished world while a newer tick is
+      // still generating; the client polls again shortly to pick it up.
+      pending: z.boolean(),
+    }),
     async handler(ctx, args) {
       // Deliberately ungated: opening the garden is what a visitor does.
       // It does advance the shared simulation (same tick as before), but
       // its dialogue generation is budgeted and visitor-metered in runTick.
       const db = ctx.db<typeof schema>();
-      const tick = await runTick(ctx, db, { localHour: args.localHour, localMinute: args.localMinute, localDate: args.localDate });
-      return buildWorld(db, tick, args.localDate, ctx);
+      return getWorldNoWait(ctx, db, args);
     },
   }),
 
   talkToCharacter: defineAction({
-    description: "The user speaks to one resident; the resident replies in character and the exchange is saved to the diary. A clear action instruction in the message （寝なさい・起きて・食べて・こっち来て・糸作って — judged semantically, with decisive imperative keyword forms settled directly) is executed for real before the reply is written: sleep starts an actual nap span (or sends a night owl back to bed for the night via applyTonight), wake clears a nap / records a startled span / pulls the morning wake-up forward, eat consumes a real pantry item and restores hunger, come records a real outing span that moves the resident into the garden, and a thread-making ask （糸作って・糸を紡いで） to らかしゃ makes her really spin thread into the frontier cloth stock — the tick's own spin step run on the spot (fiber −2 → thread +1, the yarn-scrap bonus included; when the fiber stock is short she gathers stems first and then spins, filing the usual 繊維あつめ / 糸紡ぎ diary entries). When the instruction cannot be carried out (already asleep, collapsed and unwakeable, too full, no food in the pantry, already outside, a spin ask to anyone but らかしゃ, or no workbench / cloth chain yet), the state is left alone and the reply says so — the diary never claims an action that did not happen. Ordinary chat and feelings stay words-only. The optional bystander is cast only from residents at the same place as the target who are not collapsed (a collapsed resident never joins another's conversation); a same-place resident in ordinary sleep may join as sleep-talk only, never as an awake observer.",
+    description: "The user speaks to one resident; the resident replies in character and the exchange is saved to the diary. A clear action instruction in the message （寝なさい・起きて・食べて・こっち来て・糸作って — judged semantically, with decisive imperative keyword forms settled directly) is executed for real before the reply is written: sleep starts an actual nap span — ending any outing span still running for them, and on a rain / snow day with a roof standing the nap starts sheltered (a napShelter span), so the napper is under the roof in state from the first moment (or sends a night owl back to bed for the night via applyTonight), wake clears a nap / records a startled span / pulls the morning wake-up forward, eat consumes a real pantry item and restores hunger, come records a real outing span that moves the resident into the garden, an enter ask （おうちに入って・家に戻って) records a real indoors span (45–60 min) that keeps the resident awake under the roof — the house once it stands, the tent before it — ending any outing / thrown-out span still running for them (already inside is an honest no-op; with no roof standing there is nowhere to enter), and a thread-making ask （糸作って・糸を紡いで） to らかしゃ makes her really spin thread into the frontier cloth stock — the tick's own spin step run on the spot (fiber −2 → thread +1, the yarn-scrap bonus included; when the fiber stock is short she gathers stems first and then spins, filing the usual 繊維あつめ / 糸紡ぎ diary entries). A brewing ask （醸造樽作って・ビール作って・栄養ドリンク作って） to もづく runs the same brewing step as the tick: the barrel is really built at the workbench (wood −10, clay −2) or a batch really goes in (wheat ×2 for beer, forage ×2 for a tonic; it ferments overnight and is bottled the next day). A carry ask （○○を運んで・○○を運んであげて） makes the resident being talked to really carry the named resident to a bed under the roof, claimed in state before the reply is written by the same machinery as the tick's own carries: a night / morning sleeper's sleepSpots are rewritten to the sheltered spot, a napper gains a napShelter span, a collapsed resident's span gains the carrier and the bed spot, a night owl is put to bed for the night, and an awake resident is put down for a home rest — a separate shelter diary entry, a grateful memory for the carried resident and affinity +4 follow, and a carrier under energy 20 strains at −5 energy (a resting carrier interrupts their rest to carry). When the instruction cannot be carried out (already asleep, collapsed and unwakeable, too full, no food in the pantry, already outside, a spin ask to anyone but らかしゃ, a brewing ask to anyone but もづく, no workbench / cloth chain / brewing yet, or for a carry: no roof standing yet, the carrier asleep or collapsed, the target already home, away working, unnamed, or the carrier themselves), the state is left alone and the reply says so — the diary never claims an action that did not happen. Ordinary chat and feelings stay words-only. The optional bystander is cast only from residents at the same place as the target who are not collapsed (a collapsed resident never joins another's conversation); a same-place resident in ordinary sleep may join as sleep-talk only, never as an awake observer.",
     request: z.object({
       characterId: z.enum(RESIDENT_IDS),
       message: z.string().trim().min(1).max(200),
@@ -13019,7 +20492,7 @@ export const Actions = {
       requireOwner(ctx);
       ctx = withHandlerInferenceTimeout(ctx);
       const db = ctx.db<typeof schema>();
-      const tick = await runTick(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
       const me = tick.residents.find((r) => r.id === args.characterId) as ResidentRow;
       const name = NAMES[args.characterId];
       // Asleep for every purpose of this conversation: tonight's
@@ -13031,6 +20504,7 @@ export const Actions = {
         (tick.phase === "night" && !tick.owls.includes(args.characterId) && !tick.startled.includes(args.characterId)) ||
         tick.morningSleepers.includes(args.characterId) ||
         tick.napping.includes(args.characterId) ||
+        tick.resting.includes(args.characterId) ||
         tick.collapsed.some((c) => c.id === args.characterId);
       // The bystander (相づち・見守り役） is cast under the same
       // reality rules as every other scene:
@@ -13046,7 +20520,8 @@ export const Actions = {
       const asleepNow = (id: string) =>
         (tick.phase === "night" && !tick.owls.includes(id) && !tick.startled.includes(id)) ||
         tick.morningSleepers.includes(id) ||
-        tick.napping.includes(id);
+        tick.napping.includes(id) ||
+        tick.resting.includes(id);
       const myLoc = tickLocOf(tick, args.localDate, args.characterId);
       const eligible = tick.residents.filter(
         (r) =>
@@ -13075,19 +20550,22 @@ export const Actions = {
           directiveNote = `実際に起きたこと: ${name}は元気切れで深く眠っていて（気絶）、もともと眠っている。新たに寝たとは書かない。`;
         } else if (sleeping) {
           directiveNote = `実際に起きたこと: ${name}はもともと眠っている。新たに寝たとは書かず、眠ったままの様子として書くこと。`;
-        } else if (tick.phase === "night" && tick.owls.includes(args.characterId)) {
-          // A night owl told to sleep goes back to bed for the
-          // night: tonight's roll is steered (applyTonight) and any
-          // startled span is closed, so they are asleep everywhere.
-          const [st] = await db.select().from(schema.worldState).limit(1);
+        } else if (
+          tick.phase === "night" &&
+          (tick.owls.includes(args.characterId) || tick.startled.includes(args.characterId))
+        ) {
+          // A resident who is up at night told to sleep — a night
+          // owl, or a sleeper woken into a startled span — goes back
+          // to bed for the night: tonight's roll is steered
+          // (applyTonight) and any startled span is closed, so they
+          // are asleep everywhere. An explicit 寝なさい always
+          // outranks the night-owl lottery.
+          const st = await loadWorld(db);
           if (st) {
             const misc = parseMisc(st.miscState);
             if (misc.startled.some((s) => s.id === args.characterId)) {
               misc.startled = misc.startled.filter((s) => s.id !== args.characterId);
-              await db
-                .update(schema.worldState)
-                .set({ miscState: JSON.stringify(misc) })
-                .where(eq(schema.worldState.id, 1));
+              await patchWorld(db, { misc });
             }
           }
           await applyTonight(db, args.localDate, args.localHour, {
@@ -13098,14 +20576,14 @@ export const Actions = {
           directiveNote = `実際に起きたこと: ${name}は夜更かしをやめて、本当に寝床に戻って眠り始めた。今夜はもう起きてこない。返事は眠りに落ちる間際の一言にすること。`;
           forcedFallback = {
             narration: `${name}はあくびをして、寝床に戻っていった。`,
-            lines: [{ speaker: args.characterId, text: NAP_FALLBACKS[args.characterId] }],
+            lines: [{ speaker: args.characterId, text: pickLine(NAP_FALLBACKS[args.characterId]) }],
           };
         } else {
           // Awake in the daytime: a real nap starts now (~30 min)
           // — the same nap state the afternoon-nap event uses, so
           // the scene, later talks and touches all treat them as
           // asleep until it lapses.
-          const [st] = await db.select().from(schema.worldState).limit(1);
+          const st = await loadWorld(db);
           if (st) {
             const misc = parseMisc(st.miscState);
             const nowMs = Date.now();
@@ -13113,10 +20591,38 @@ export const Actions = {
             misc.napIds = [...new Set([...live, args.characterId])];
             misc.napUntil = Math.max(misc.napUntil > nowMs ? misc.napUntil : 0, nowMs + 30 * 60_000);
             misc.napDay = args.localDate;
-            await db
-              .update(schema.worldState)
-              .set({ miscState: JSON.stringify(misc) })
-              .where(eq(schema.worldState.id, 1));
+            // The nap starts HERE, where the reply says it does —
+            // so any outing span still running for them ends now
+            // (the same claim the carry directive makes). While the
+            // outing lived, locateResident kept placing them
+            // outdoors, and a wet-day nap "taken at home" was judged
+            // as sleeping out in the rain / snow: 🥶 at once, then
+            // the rescue carried them in — a chain the narration
+            // never matched.
+            misc.outings = misc.outings.filter((o) => o.id !== args.characterId);
+            // On a wet day with a roof standing, the nap is
+            // sheltered from its very first moment: a napShelter
+            // span pins the place under the roof in state, so the
+            // scene, the chill judgement and the rescue blocks all
+            // agree the napper is inside.
+            if (
+              (tick.weather === "rain" || tick.weather === "snow") &&
+              (buildUnlocked(tick.buildStage, "house") || buildUnlocked(tick.buildStage, "bonfire"))
+            ) {
+              misc.napShelter = misc.napShelter.filter((s) => s.id !== args.characterId);
+              misc.napShelter.push({ id: args.characterId, untilMs: misc.napUntil });
+            }
+            await patchWorld(db, { misc });
+          }
+          // An evening 寝なさい (17:00 on) also steers tonight's
+          // roll, so the resident put to bed early is never picked
+          // as tonight's night owl when 22:00 comes — the explicit
+          // instruction outranks the lottery, not just at night.
+          if (args.localHour >= 17) {
+            await applyTonight(db, args.localDate, args.localHour, {
+              addSleeps: [args.characterId],
+              buildStage: tick.buildStage,
+            });
           }
           me.energy = clamp(me.energy + 5);
           await saveResident(db, me);
@@ -13130,28 +20636,33 @@ export const Actions = {
           }`;
           forcedFallback = {
             narration: `${name}は毛布にくるまって、本当に眠り始めた。`,
-            lines: [{ speaker: args.characterId, text: NAP_FALLBACKS[args.characterId] }],
+            lines: [{ speaker: args.characterId, text: pickLine(NAP_FALLBACKS[args.characterId]) }],
           };
         }
       } else if (directive === "wake") {
         if (collapsed) {
           directiveNote = `実際に起きたこと: ${name}は元気切れで深く眠っていて（気絶）、声をかけても起きられなかった。起きたとは絶対に書かず、起きられないことが伝わる様子にすること。`;
-        } else if (tick.napping.includes(args.characterId)) {
-          const [st] = await db.select().from(schema.worldState).limit(1);
+        } else if (tick.napping.includes(args.characterId) || tick.resting.includes(args.characterId)) {
+          const wasResting = tick.resting.includes(args.characterId);
+          const st = await loadWorld(db);
           if (st) {
             const misc = parseMisc(st.miscState);
             misc.napIds = misc.napIds.filter((id) => id !== args.characterId);
             if (misc.napIds.length === 0) misc.napUntil = 0;
-            await db
-              .update(schema.worldState)
-              .set({ miscState: JSON.stringify(misc) })
-              .where(eq(schema.worldState.id, 1));
+            // A rest woken early ends through endRestSpan, so the post-
+            // rest grace is armed like every other early end — without
+            // it the next tick sends a still-tired resident straight
+            // back home (the diary says they woke; the scene says rest).
+            if (wasResting) endRestSpan(misc, args.characterId, Date.now());
+            await patchWorld(db, { misc });
           }
           sleeping = false;
-          directiveNote = `実際に起きたこと: ${name}はお昼寝を終えて、本当に目を覚ました。眠そうでも、起きている返事にすること。`;
+          directiveNote = wasResting
+            ? `実際に起きたこと: ${name}はおうちでの休憩を終えて、本当に目を覚ました。眠そうでも、起きている返事にすること。`
+            : `実際に起きたこと: ${name}はお昼寝を終えて、本当に目を覚ました。眠そうでも、起きている返事にすること。`;
           forcedFallback = {
             narration: `${name}が目をこすりながら起き上がった。`,
-            lines: [{ speaker: args.characterId, text: STARTLED_FALLBACKS[args.characterId] }],
+            lines: [{ speaker: args.characterId, text: pickLine(STARTLED_FALLBACKS[args.characterId]) }],
           };
         } else if (
           tick.phase === "night" &&
@@ -13160,41 +20671,35 @@ export const Actions = {
         ) {
           // A night sleeper woken by a direct call: a real startled
           // span, the same mechanism big world events use.
-          const [st] = await db.select().from(schema.worldState).limit(1);
+          const st = await loadWorld(db);
           if (st) {
             const misc = parseMisc(st.miscState);
             const nowMs = Date.now();
             misc.startled = misc.startled.filter((s) => s.id !== args.characterId);
             misc.startled.push({ id: args.characterId, fromMs: nowMs, untilMs: nowMs + STARTLED_SPAN_MS });
-            await db
-              .update(schema.worldState)
-              .set({ miscState: JSON.stringify(misc) })
-              .where(eq(schema.worldState.id, 1));
+            await patchWorld(db, { misc });
           }
           sleeping = false;
           directiveNote = `実際に起きたこと: ${name}は呼びかけで本当に目を覚ました（しばらく起きている）。眠そうでも、起きている返事にすること。`;
           forcedFallback = {
             narration: `${name}が目をこすりながら起き上がった。`,
-            lines: [{ speaker: args.characterId, text: STARTLED_FALLBACKS[args.characterId] }],
+            lines: [{ speaker: args.characterId, text: pickLine(STARTLED_FALLBACKS[args.characterId]) }],
           };
         } else if (tick.morningSleepers.includes(args.characterId)) {
           // Still in bed past six: the call pulls today's wake-up
           // forward (the alarm mechanism), so they are up for real.
-          const [st] = await db.select().from(schema.worldState).limit(1);
+          const st = await loadWorld(db);
           if (st) {
             const misc = parseMisc(st.miscState);
             if (misc.fxAlarm.day !== args.localDate) misc.fxAlarm = { day: args.localDate, ids: [] };
             if (!misc.fxAlarm.ids.includes(args.characterId)) misc.fxAlarm.ids.push(args.characterId);
-            await db
-              .update(schema.worldState)
-              .set({ miscState: JSON.stringify(misc) })
-              .where(eq(schema.worldState.id, 1));
+            await patchWorld(db, { misc });
           }
           sleeping = false;
           directiveNote = `実際に起きたこと: ${name}は呼びかけで本当に目を覚ました。眠そうでも、起きている返事にすること。`;
           forcedFallback = {
             narration: `${name}が目をこすりながら起き上がった。`,
-            lines: [{ speaker: args.characterId, text: STARTLED_FALLBACKS[args.characterId] }],
+            lines: [{ speaker: args.characterId, text: pickLine(STARTLED_FALLBACKS[args.characterId]) }],
           };
         } else {
           directiveNote = `実際に起きたこと: ${name}はもともと起きている。新たに起きたとは書かない。`;
@@ -13206,7 +20711,7 @@ export const Actions = {
           directiveNote = `実際に起きたこと: ${name}はお腹いっぱいで、もう食べられなかった。食べたとは書かない。`;
           forcedFallback = {
             narration: `${name}はお腹をさすって首を振った。`,
-            lines: [{ speaker: args.characterId, text: FULL_FALLBACKS[args.characterId] }],
+            lines: [{ speaker: args.characterId, text: pickLine(FULL_FALLBACKS[args.characterId]) }],
           };
         } else {
           const stock = (await db.select().from(schema.pantry)).filter((p) => p.qty > 0);
@@ -13217,13 +20722,13 @@ export const Actions = {
             directiveNote = `実際に起きたこと: ${name}は台所の「${chosen.itemName}」を本当に食べた（お腹が回復した）。食べている・食べた様子の返事にすること。`;
             forcedFallback = {
               narration: `${name}が台所の${chosen.itemName}をもぐもぐ食べた。`,
-              lines: [{ speaker: args.characterId, text: EAT_FALLBACKS[args.characterId] }],
+              lines: [{ speaker: args.characterId, text: pickLine(EAT_FALLBACKS[args.characterId]) }],
             };
           } else {
             directiveNote = `実際に起きたこと: 台所に今すぐ食べられるものがなく、${name}は何も食べられなかった。食べたとは書かず、そのことが伝わる返事にすること。`;
             forcedFallback = {
               narration: `${name}は台所を見に行ったが、食べられるものはなかった。`,
-              lines: [{ speaker: args.characterId, text: NOFOOD_FALLBACKS[args.characterId] }],
+              lines: [{ speaker: args.characterId, text: pickLine(NOFOOD_FALLBACKS[args.characterId]) }],
             };
           }
         }
@@ -13237,21 +20742,25 @@ export const Actions = {
           } else {
             // A real outing span: their place is the garden now —
             // in the scene and in later casting alike.
-            const [st] = await db.select().from(schema.worldState).limit(1);
+            const st = await loadWorld(db);
             if (st) {
               const misc = parseMisc(st.miscState);
               const nowMs = Date.now();
               misc.outings = misc.outings.filter((o) => o.untilMs > nowMs && o.id !== args.characterId);
               misc.outings.push({ id: args.characterId, untilMs: nowMs + OUTING_SPAN_MS });
-              await db
-                .update(schema.worldState)
-                .set({ miscState: JSON.stringify(misc) })
-                .where(eq(schema.worldState.id, 1));
+              // Out in the garden: a live home rest (should one
+              // remain) ends here, with its grace and the roof's あったか.
+              if (misc.rests.some((s) => s.id === args.characterId && s.fromMs <= nowMs && nowMs < s.untilMs)) {
+                leaveRoofForGarden(misc, args.characterId, nowMs);
+              }
+              // An indoors stay ends here too: they came out.
+              misc.indoors = misc.indoors.filter((s) => s.id !== args.characterId);
+              await patchWorld(db, { misc });
             }
             directiveNote = `実際に起きたこと: ${name}は本当に${loc === "tent" ? "テント" : "家"}から庭へ出て、せんせいのそばへ来た。来た様子の返事にすること。`;
             forcedFallback = {
               narration: `${name}が庭へ出てきた。`,
-              lines: [{ speaker: args.characterId, text: COME_FALLBACKS[args.characterId] }],
+              lines: [{ speaker: args.characterId, text: pickLine(COME_FALLBACKS[args.characterId]) }],
             };
           }
         }
@@ -13278,7 +20787,7 @@ export const Actions = {
           } else if (!buildUnlocked(tick.buildStage, "workbench")) {
             directiveNote = `実際に起きたこと: まだ作業台がないので、らかしゃは糸を紡げなかった。紡いだとは書かず、「作業台ができたら紡ぐね」という旨の返事にすること。`;
           } else {
-            const [spinSt] = await db.select().from(schema.worldState).limit(1);
+            const spinSt = await loadWorld(db);
             const spinMisc = parseMisc(spinSt?.miscState);
             const lucky =
               !!kt.fortune && kt.fortune.day === args.localDate && kt.fortune.act === "weave";
@@ -13311,10 +20820,7 @@ export const Actions = {
             gainSkillXp(spinMisc, "rakasha", "cooking");
             await saveKaitaku(db, kt);
             if (spinSt) {
-              await db
-                .update(schema.worldState)
-                .set({ miscState: JSON.stringify(spinMisc) })
-                .where(eq(schema.worldState.id, 1));
+              await patchWorld(db, { misc: spinMisc });
             }
             await addLog(
               db,
@@ -13328,6 +20834,286 @@ export const Actions = {
             forcedFallback = {
               narration: `らかしゃが繊維をよって、糸を紡いだ。`,
               lines: [{ speaker: "rakasha", text: "できましたよ。くるくる紡いだ糸、見てください。" }],
+            };
+          }
+        }
+      } else if (directive === "brew") {
+        // 醸造樽作って／ビール作って: brewing is もづく's craft,
+        // and being asked runs the same state step as the tick's
+        // brewing event (applyBrewStep) — the barrel is really
+        // built (materials consumed) or a batch really goes in
+        // (pantry consumed, ready tomorrow). Every other outcome
+        // is stated honestly and changes nothing.
+        if (args.characterId !== "mozuku") {
+          directiveNote = `実際に起きたこと: 醸造はもづくの仕事で、${name}は醸造できなかった。作った・仕込んだとは絶対に書かず、「もづくに頼んでみて」という旨の返事にすること。`;
+        } else if (collapsed) {
+          directiveNote = `実際に起きたこと: もづくは元気切れで深く眠っていて（気絶）、醸造はできなかった。作ったとは書かない。`;
+        } else if (sleeping) {
+          directiveNote = `実際に起きたこと: もづくは眠っていて、醸造はできなかった。作ったとは書かず、眠ったままの様子として書くこと。`;
+        } else if (tick.phase === "night") {
+          directiveNote = `実際に起きたこと: 夜は醸造もお休みで、もづくは仕込みをしなかった。作ったとは書かず、「明日ね」という旨の返事にすること。`;
+        } else {
+          const kt = await loadKaitaku(db);
+          if (kt.cycle === 0) {
+            directiveNote = `実際に起きたこと: 今の庭には醸造の暮らし（醸造樽で飲み物を仕込む仕組み）がなく、もづくは醸造できなかった。作ったとは書かない。`;
+          } else if (!buildUnlocked(tick.buildStage, "workbench")) {
+            directiveNote = `実際に起きたこと: まだ作業台がないので、もづくは醸造樽を作れなかった。作ったとは書かず、「作業台ができたら作るね」という旨の返事にすること。`;
+          } else {
+            const want: BrewDrink | null = /ビール/.test(args.message)
+              ? "beer"
+              : /栄養ドリンク|エナジー/.test(args.message)
+                ? "tonic"
+                : null;
+            // 「醸造樽を作って」 names the barrel itself, not a
+            // drink: that ask builds another barrel (or honestly
+            // reports the cap of three).
+            const buildBarrel = want === null && /醸造樽/.test(args.message);
+            const res = await applyBrewStep(db, kt, want, args.localDate, "mozuku", buildBarrel);
+            if (res.type === "barrel") {
+              const firstBarrel = !kt.milestones.firstBarrel;
+              if (firstBarrel) kt.milestones.firstBarrel = args.localDate;
+              await saveKaitaku(db, kt);
+              await addLog(
+                db,
+                "brew",
+                "醸造樽ができた",
+                "もづくが作業台で木の板を組み、粘土で継ぎ目を埋めて、醸造樽を作り上げた。これでビールや栄養ドリンクが仕込める。（🪵木材−10・🟫粘土−2）",
+                [{ speaker: "mozuku", text: "できたー！醸造樽！これでビールも栄養ドリンクも作れるよー！" }],
+                ["mozuku"],
+              );
+              if (firstBarrel) {
+                await writeKaitakuJournal(ctx, db, kt, args.localDate, "文明の節目：醸造樽", "作業台で木の板を組んで、醸造樽を作った。畑の麦はビールに、山菜や木の実は栄養ドリンクになる。発酵は一晩。暮らしに「仕込んで待つ」楽しみが増えた。", tick.phase, tick.weather);
+              }
+              directiveNote = `実際に起きたこと: もづくは頼まれて本当に醸造樽を作った（木材−10・粘土−2、これで${res.count}つ目）。樽を見せながら嬉しそうに報告する返事にすること。材料があれば、次は仕込みもできる。`;
+              forcedFallback = {
+                narration: `もづくが醸造樽を作り上げた。`,
+                lines: [{ speaker: "mozuku", text: "できたー！醸造樽！これでビールも栄養ドリンクも作れるよー！" }],
+              };
+            } else if (res.type === "started") {
+              await saveKaitaku(db, kt);
+              const meta = BREW_META[res.drink];
+              await addLog(
+                db,
+                "brew",
+                `醸造：${meta.name}を仕込んだ`,
+                `もづくが醸造樽に${res.used.join("と")}を仕込んだ。${meta.name}は一晩発酵させて、明日のお楽しみ。`,
+                [{ speaker: "mozuku", text: `${meta.name}、仕込み完了！明日まで、じっくり発酵だよ。` }],
+                ["mozuku"],
+              );
+              directiveNote = `実際に起きたこと: もづくは頼まれて醸造樽に${meta.name}を本当に仕込んだ（材料: ${res.used.join("・")}）。発酵に一晩かかり、飲めるのは明日。仕込んだ様子を嬉しそうに報告する返事にすること（もう飲める・飲んだとは書かない）。`;
+              forcedFallback = {
+                narration: `もづくが醸造樽に${meta.name}を仕込んだ。`,
+                lines: [{ speaker: "mozuku", text: `${meta.name}、仕込み完了！明日まで、じっくり発酵だよ。` }],
+              };
+            } else if (res.type === "barrelsFull") {
+              directiveNote = `実際に起きたこと: 醸造樽はもう${brewMaxBarrels(kt)}つ立っていて（上限）、もづくは新しい樽を作らなかった。状態は何も変わっていない。作ったとは書かず、「もう${brewMaxBarrels(kt)}つある」という旨の返事にすること。`;
+            } else if (res.type === "allFermenting") {
+              directiveNote = `実際に起きたこと: 醸造樽はどれも発酵中（${res.drinks.map((d) => BREW_META[d as BrewDrink]?.name ?? "飲み物").join("・")}）で、新しい仕込みはできなかった。仕込んだとは書かず、発酵の様子と「明日できるよ」という旨の返事にすること。`;
+            } else if (res.type === "shortMaterials") {
+              directiveNote = `実際に起きたこと: 醸造樽の材料（木材10・粘土2）が足りなくて、もづくは樽を作れなかった。作ったとは書かず、材料が足りないことが分かる返事にすること。`;
+            } else {
+              directiveNote = `実際に起きたこと: ${BREW_META[res.drink].name}の材料が足りなくて、仕込みはできなかった（ビールには畑の麦が2つ、栄養ドリンクには採集した山菜や木の実が2つ要る）。仕込んだとは書かず、材料を集めようという返事にすること。`;
+            }
+          }
+        }
+      } else if (directive === "carry") {
+        // ○○を運んで: the resident being talked to carries the
+        // named resident to a bed under the roof — for real, by
+        // the same state machinery the tick's own carries use,
+        // claimed in the database before any reply is written:
+        // a night / morning sleeper's sleepSpots are rewritten, a
+        // napper gains a napShelter span, a collapsed resident's
+        // span gains carriedBy / carriedSpot, a night owl is put
+        // to bed for the night (applyTonight), and an awake
+        // resident is put down for a home rest under the roof.
+        // The carried resident stays in the state they were in
+        // (a sleeper is carried without waking). Every other
+        // outcome — no roof yet, carrier asleep or collapsed,
+        // target already home, target away working, target
+        // unnamed or the carrier themselves — changes nothing
+        // and the reply says so honestly.
+        const carrierId = args.characterId;
+        const targetId = parseCarryTarget(args.message);
+        const houseBuilt = buildUnlocked(tick.buildStage, "house");
+        const tentBuilt = buildUnlocked(tick.buildStage, "bonfire");
+        const dest: SleepSpot | null = houseBuilt ? "indoor" : tentBuilt ? "tent" : null;
+        const destHome = dest === "indoor" ? "おうち" : dest === "tent" ? (tentTierOf(tick.kaitaku) === 0 && tick.kaitaku.cycle > 0 ? "仮小屋" : "テント") : "";
+        const destName = dest === "indoor" ? "おうちのベッド" : dest === "tent" ? (tentTierOf(tick.kaitaku) === 0 && tick.kaitaku.cycle > 0 ? "仮小屋の寝袋" : "テントの寝袋") : "";
+        if (!targetId) {
+          directiveNote = `実際に起きたこと: 誰を運べばいいのか、言葉からは分からなかったので、${name}は誰も運ばなかった。運んだとは絶対に書かず、「誰を運ぶのか、名前で教えてほしい」という旨の返事にすること。`;
+        } else if (targetId === carrierId) {
+          directiveNote = `実際に起きたこと: ${name}は自分自身を運ぶことはできず、誰も運ばなかった。運んだとは書かず、「他の子なら運ぶよ」という旨の返事にすること。`;
+        } else if (!dest) {
+          directiveNote = `実際に起きたこと: まだおうちもテントもなく、運ぶ先の寝床がないので、${name}は${NAMES[targetId]}を運ばなかった。運んだとは書かず、運ぶ先がないことが分かる返事にすること。`;
+        } else if (collapsed) {
+          directiveNote = `実際に起きたこと: ${name}は元気切れで深く眠っていて（気絶）、${NAMES[targetId]}を運ぶことはできなかった。運んだとは書かない。`;
+        } else {
+          const targetName = NAMES[targetId];
+          const carrierResting = tick.resting.includes(carrierId);
+          const targetCollapsed = tick.collapsed.some((c) => c.id === targetId);
+          const targetNapping = tick.napping.includes(targetId);
+          const targetOwl = tick.phase === "night" && tick.owls.includes(targetId);
+          // In bed for the night / morning, startled or not: their
+          // place follows tonight's sleepSpots, so a carry moves
+          // them by rewriting the spot (a startled resident is
+          // awake, though — targetAsleep below excludes them).
+          const targetInBed =
+            !targetCollapsed &&
+            ((tick.phase === "night" && !targetOwl) || tick.morningSleepers.includes(targetId));
+          const targetSleeper = targetInBed && !tick.startled.includes(targetId);
+          const targetAsleep = targetCollapsed || targetNapping || targetSleeper;
+          const targetLoc = tickLocOf(tick, args.localDate, targetId);
+          const preSt = await loadWorld(db);
+          const preMisc = parseMisc(preSt?.miscState);
+          const nowPre = Date.now();
+          const targetAway =
+            !!preMisc.workJob && preMisc.workJob.dueAt > nowPre && preMisc.workJob.crew.includes(targetId);
+          if (sleeping && !carrierResting) {
+            directiveNote = `実際に起きたこと: ${name}は眠っていて、${targetName}を運ぶことはできなかった。運んだとは書かず、眠ったままの様子として書くこと。`;
+          } else if (targetAway) {
+            directiveNote = `実際に起きたこと: ${targetName}は今、作業で出かけていてここにいないので、${name}は運ぶことができなかった。運んだとは書かず、そのことが分かる返事にすること。`;
+          } else if (targetLoc === dest && !targetOwl) {
+            directiveNote = `実際に起きたこと: ${targetName}はもう${destHome}の中にいるので、${name}は運ばなかった（状態は何も変わっていない）。運んだとは書かず、「もう${destHome}にいるよ」という旨の返事にすること。`;
+          } else {
+            // A night owl carried to bed goes to bed for the
+            // night first (its own write), then the fresh state
+            // is reloaded so the claim below never overwrites it.
+            if (targetOwl) {
+              await applyTonight(db, args.localDate, args.localHour, {
+                addSleeps: [targetId],
+                buildStage: tick.buildStage,
+              });
+            }
+            const st = await loadWorld(db);
+            const misc = parseMisc(st?.miscState);
+            const nowMs = Date.now();
+            // A resting carrier gets up to carry, like the tick's
+            // fallback carriers: the rest ends here (grace armed)
+            // as part of the claim.
+            if (carrierResting) {
+              endRestSpan(misc, carrierId, nowMs);
+              sleeping = false;
+            }
+            // せんせい's explicit ask outranks a thrown-out /
+            // outing span on the target: both end here, so no
+            // later read places them back outside.
+            misc.thrownOut = misc.thrownOut.filter((o) => o.id !== targetId);
+            misc.outings = misc.outings.filter((o) => o.id !== targetId);
+            let spotsPatch: string | undefined;
+            if (targetCollapsed) {
+              const span = misc.collapses.find(
+                (c) => c.id === targetId && c.fromMs <= nowMs && nowMs < c.untilMs,
+              );
+              if (span) {
+                span.carriedBy = carrierId;
+                span.carriedSpot = dest;
+              }
+            } else if (targetNapping) {
+              misc.napShelter = misc.napShelter.filter((s) => s.id !== targetId);
+              misc.napShelter.push({ id: targetId, untilMs: Math.max(misc.napUntil, nowMs) });
+            } else if (targetInBed || targetOwl) {
+              misc.startled = misc.startled.filter((s) => s.id !== targetId);
+              const spots = parseJson<Record<string, SleepSpot>>(st?.sleepSpots ?? "{}", {});
+              spots[targetId] = dest;
+              spotsPatch = JSON.stringify(spots);
+            } else {
+              // Awake (daytime, or startled awake at night):
+              // carried home and put down to rest under the roof.
+              misc.rests = misc.rests.filter((s) => s.id !== targetId);
+              misc.rests.push({ id: targetId, fromMs: nowMs, untilMs: nowMs + REST_SPAN_MS });
+            }
+            // Claim the move NOW, before the reply is generated:
+            // the rewritten spot / span is what places the target
+            // at the bed in every later read.
+            await patchWorld(db, {
+              misc,
+              ...(spotsPatch ? { sleepSpots: spotsPatch } : {}),
+            });
+            const strained = me.energy < 20;
+            if (strained) me.energy = clamp(me.energy - 5);
+            me.mood = clamp(me.mood + 3);
+            await saveResident(db, me);
+            await bumpAffinity(db, carrierId, targetId, 4);
+            await remember(db, targetId, {
+              actor: carrierId,
+              text: `せんせいの頼みで、${name}に背負って${destName}まで運んでもらった`,
+              feeling: "ありがたい",
+              strength: 2,
+            });
+            const carryNarration = targetAsleep
+              ? `${name}が、眠っている${targetName}を起こさないようにそっと背負って、${destName}まで運んで寝かせた。`
+              : `${name}が${targetName}をよいしょと背負って、${destName}まで運んだ。${targetName}はそこで少し休むことにした。`;
+            await addLog(db, "shelter", `${targetName}を${destHome}に運んでくれた`, carryNarration, [
+              { speaker: carrierId, text: pickLine(CARRY_FALLBACKS[carrierId]) },
+              targetAsleep
+                ? { speaker: targetId, text: pickLine(NAP_FALLBACKS[targetId]) }
+                : { speaker: targetId, text: pickLine(REST_FALLBACKS[targetId]) },
+            ], [targetId, carrierId]);
+            directiveNote = `実際に起きたこと: ${name}は頼まれて本当に${targetName}を背負って${destName}まで運んだ（${targetName}は今、${destHome}の中にいる）。${targetAsleep ? `${targetName}は眠ったままで、起こしてはいない。` : `${targetName}は${destHome}で少し休んでいる。`}${strained ? `${name}は元気があまり残っていなかったので、少し無理をして運んだ。` : ""}運び終えた様子を報告する返事にすること。`;
+            forcedFallback = {
+              narration: carryNarration,
+              lines: [
+                { speaker: carrierId, text: pickLine(CARRY_FALLBACKS[carrierId]) },
+                ...(targetAsleep
+                  ? [{ speaker: targetId, text: pickLine(NAP_FALLBACKS[targetId]) }]
+                  : []),
+              ],
+            };
+          }
+        }
+      } else if (directive === "enter") {
+        // おうちに入って: the resident goes under the roof and
+        // STAYS there, awake — an indoors span, claimed in state
+        // before the reply is written, exactly like come's outing
+        // span in the opposite direction. The destination follows
+        // the carry rule (house → indoor, bonfire → tent, no roof
+        // → nowhere to enter). Already inside is an honest no-op,
+        // and a sleeping resident cannot walk in.
+        const houseBuilt = buildUnlocked(tick.buildStage, "house");
+        const tentBuilt = buildUnlocked(tick.buildStage, "bonfire");
+        const dest: SleepSpot | null = houseBuilt ? "indoor" : tentBuilt ? "tent" : null;
+        const destHome =
+          dest === "indoor"
+            ? "おうち"
+            : dest === "tent"
+              ? tentTierOf(tick.kaitaku) === 0 && tick.kaitaku.cycle > 0
+                ? "仮小屋"
+                : "テント"
+              : "";
+        if (!dest) {
+          directiveNote = `実際に起きたこと: まだおうちもテントもなく、入る先がないので、${name}はどこにも入らなかった。入ったとは絶対に書かず、入る先がないことが分かる返事にすること。`;
+        } else {
+          const loc = tickLocOf(tick, args.localDate, args.characterId);
+          if (loc === dest) {
+            directiveNote = `実際に起きたこと: ${name}はもともと${destHome}の中にいるので、何も変わらなかった（状態は何も変わっていない）。わざわざ入ったとは書かず、もう中にいることが分かる返事にすること。`;
+          } else if (collapsed) {
+            directiveNote = `実際に起きたこと: ${name}は元気切れで深く眠っていて（気絶）、${destHome}へ入ることはできなかった。入ったとは書かない。`;
+          } else if (sleeping) {
+            directiveNote = `実際に起きたこと: ${name}は眠っていて、今は${destHome}へ入るために動けない。入ったとは書かず、眠ったままの様子として書くこと。`;
+          } else {
+            const st = await loadWorld(db);
+            if (st) {
+              const misc = parseMisc(st.miscState);
+              enterRoof(misc, args.characterId, Date.now());
+              // A startled resident was sitting up in tonight's
+              // bed: going inside moves tonight's bed under the
+              // roof too, so the sleeper-side reads (tickLocOf)
+              // agree with the span when the startled span lapses.
+              let spotsPatch: string | undefined;
+              if (tick.phase === "night" && tick.startled.includes(args.characterId)) {
+                const spots = parseJson<Record<string, SleepSpot>>(st.sleepSpots ?? "{}", {});
+                spots[args.characterId] = dest;
+                spotsPatch = JSON.stringify(spots);
+              }
+              await patchWorld(db, {
+                misc,
+                ...(spotsPatch ? { sleepSpots: spotsPatch } : {}),
+              });
+            }
+            directiveNote = `実際に起きたこと: ${name}は本当に${destHome}の中へ入った（しばらく起きたまま、屋根の下で過ごす。眠ってはいない）。入った様子の返事にすること。`;
+            forcedFallback = {
+              narration: `${name}は${destHome}の中へ入っていった。`,
+              lines: [{ speaker: args.characterId, text: pickLine(ENTER_FALLBACKS[args.characterId]) }],
             };
           }
         }
@@ -13350,7 +21136,7 @@ export const Actions = {
 
       // Current buffs / debuffs flavour the reply (a sulky resident
       // answers sulkily, a focused one brightly, and so on).
-      const [talkSt] = await db.select().from(schema.worldState).limit(1);
+      const talkSt = await loadWorld(db);
       const talkFx = statusFxView(
         parseMisc(talkSt?.miscState),
         args.characterId,
@@ -13382,11 +21168,16 @@ export const Actions = {
         : bystanderAsleep
           ? `\n${NAMES[bystander.id as ResidentId]}は同じ場所で眠っている（気絶ではない）。加える場合は寝言としてのみ1行まで。起きている観察者のようなコメントや、他者への動作（毛布をかける等）のセリフは絶対に言わせないこと。`
           : `\n必要なら近くにいた${NAMES[bystander.id as ResidentId]}の相づちを1行まで足してください。`;
-      const out = await genDialogue(
-        ctx,
-        "あなたは小さな箱庭で暮らすちびキャラたちの会話を書く作家です。日本語で、各キャラの口調と性格を守って、短く（1〜3行）自然な返事を書いてください。",
-        `登場キャラ:\n${personaBlock(bystander ? [args.characterId, bystander.id] : [args.characterId])}\n\n今の状態:\n${statLine(me)}${me.bond >= 75 ? `\nなつき度: ${NAMES[args.characterId]}はせんせいにすっかり懐いていて、甘えた・嬉しそうな様子がにじむ` : ""}${statusNote}${memoryNote}\n時間帯: ${PHASE_LABEL[tick.phase]}${sleeping ? "（このキャラは眠っている。寝言のような返事にする）" : ""}${directiveNote ? `\n${directiveNote}` : ""}\n\n庭の外から見守っている人（せんせい）が${NAMES[args.characterId]}に話しかけた: 「${args.message}」\n${NAMES[args.characterId]}の返事を中心に書いてください。${bystanderNote}speakerにはキャラのidを使ってください。`,
-        fallback,
+      // The directive (if any) is already executed and written: the
+      // reply is generated outside the world lock, and the action
+      // comes back in only to file it (see generateOutsideWorldLock).
+      const out = await generateOutsideWorldLock(ctx, db, tick.residents, () =>
+        genDialogue(
+          ctx,
+          "あなたは小さな箱庭で暮らすちびキャラたちの会話を書く作家です。日本語で、各キャラの口調と性格を守って、短く（1〜3行）自然な返事を書いてください。",
+          `登場キャラ:\n${personaBlock(bystander ? [args.characterId, bystander.id] : [args.characterId])}\n\n今の状態:\n${statLine(me)}${me.bond >= 75 ? `\nなつき度: ${NAMES[args.characterId]}はせんせいにすっかり懐いていて、甘えた・嬉しそうな様子がにじむ` : ""}${statusNote}${memoryNote}\n時間帯: ${PHASE_LABEL[tick.phase]}${sleeping ? "（このキャラは眠っている。寝言のような返事にする）" : ""}${directiveNote ? `\n${directiveNote}` : ""}\n\n庭の外から見守っている人（せんせい）が${NAMES[args.characterId]}に話しかけた: 「${args.message}」\n${NAMES[args.characterId]}の返事を中心に書いてください。${bystanderNote}speakerにはキャラのidを使ってください。`,
+          fallback,
+        ),
       );
 
       const entry = await addLog(db, "talk", `${NAMES[args.characterId]}との会話`, out.narration, [
@@ -13419,12 +21210,13 @@ export const Actions = {
       requireOwner(ctx);
       ctx = withHandlerInferenceTimeout(ctx);
       const db = ctx.db<typeof schema>();
-      const tick = await runTick(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
       const me = tick.residents.find((r) => r.id === args.characterId) as ResidentRow;
       const sleeping =
         (tick.phase === "night" && !tick.owls.includes(args.characterId) && !tick.startled.includes(args.characterId)) ||
         tick.morningSleepers.includes(args.characterId) ||
         tick.napping.includes(args.characterId) ||
+        tick.resting.includes(args.characterId) ||
         tick.collapsed.some((c) => c.id === args.characterId);
 
       // --- where the item comes from. Gifts are no longer
@@ -13437,7 +21229,7 @@ export const Actions = {
       let questDone = false;
       let furnishNote = "";
       {
-        const [stRow] = await db.select().from(schema.worldState).limit(1);
+        const stRow = await loadWorld(db);
         const miscPre = parseMisc(stRow?.miscState);
         let miscTouched = false;
         if (source === "box") {
@@ -13492,9 +21284,7 @@ export const Actions = {
           }
         }
         if (miscTouched) {
-          await db.update(schema.worldState)
-            .set({ miscState: JSON.stringify(miscPre) })
-            .where(eq(schema.worldState.id, 1));
+          await patchWorld(db, { misc: miscPre });
         }
       }
 
@@ -13503,6 +21293,24 @@ export const Actions = {
         itemName: args.itemName,
         isFood: args.isFood ? 1 : 0,
       });
+
+      // A sleeping recipient has not noticed the gift yet: it waits
+      // by their pillow (see MiscState.pillowGifts) until the first
+      // tick that finds them awake, when the discovery reaction
+      // fires. Until then it can also slip into tonight's dream.
+      if (sleeping) {
+        const stPillow = await loadWorld(db);
+        const miscPillow = parseMisc(stPillow?.miscState);
+        const pile = miscPillow.pillowGifts[args.characterId] ?? [];
+        pile.push({
+          itemName: args.itemName,
+          isFood: args.isFood,
+          provenance,
+          day: args.localDate,
+        });
+        miscPillow.pillowGifts = { ...miscPillow.pillowGifts, [args.characterId]: pile };
+        await patchWorld(db, { misc: miscPillow });
+      }
 
       // The gift is judged first (see reviewGift): the item itself,
       // its strength, this resident's likes / dislikes and name-origin
@@ -13557,6 +21365,12 @@ export const Actions = {
         case "drink":
           planned.mood = 10; planned.bond = 2;
           if (energizing) planned.energy = 5;
+          // The tonic's floor holds on the legacy path too (normal
+          // tier): a solid recovery, never a night owl (below).
+          if (isTonicItem(args.itemName)) planned.energy = TONIC_ENERGY_FLOOR.normal;
+          // Beer is everyone's favourite （労働をいたわる神の水）:
+          // a bigger lift than an ordinary drink, on this path too.
+          if (isAlcoholItem(args.itemName)) { planned.mood = 16; planned.bond = 4; }
           break;
         case "pretty":
           planned.mood = 10; planned.bond = 2;
@@ -13586,6 +21400,26 @@ export const Actions = {
         .filter((e) => e.delta !== 0);
       await saveResident(db, me);
       await bumpCount(db, args.characterId, "gift");
+
+      // Beer on the legacy path still gets drunk: ほろ酔い lands
+      // (a sleeping recipient only finds the bottle by their pillow
+      // in the morning — no status for them).
+      // The tonic on the legacy path still warms: 🧣あったか lands
+      // (14h, the gift path's usual), and its drinker is steered
+      // out of tonight's owl roll — never into it.
+      if (!sleeping && (isAlcoholItem(args.itemName) || isTonicItem(args.itemName))) {
+        const st = await loadWorld(db);
+        const legacyMisc = parseMisc(st?.miscState);
+        if (isAlcoholItem(args.itemName)) grantTipsy(legacyMisc, args.characterId, args.itemName);
+        if (isTonicItem(args.itemName)) grantStatusFx(legacyMisc, args.characterId, "warm", 14, args.itemName);
+        await patchWorld(db, { misc: legacyMisc });
+        if (isTonicItem(args.itemName)) {
+          await applyTonight(db, args.localDate, args.localHour, {
+            addSleeps: [args.characterId],
+            buildStage: tick.buildStage,
+          });
+        }
+      }
 
       // The gift is remembered: a favourite fondly and for long, an
       // ordinary kind gift lightly. (The judged path records its own
@@ -13661,13 +21495,18 @@ export const Actions = {
           };
 
       const giftMemoryNote = sleeping ? "" : await senseiMemoryNote(db, args.characterId);
+      // Every effect of the gift is already applied and saved; only
+      // the diary entry is written after the reaction, so the
+      // generation runs outside the world lock.
       const out = sleeping
         ? fallback
-        : await genDialogue(
-            ctx,
-            "あなたは小さな箱庭で暮らすちびキャラたちの会話を書く作家です。日本語で、キャラの口調と性格を守って短い反応（1〜2行）を書いてください。",
-            `登場キャラ:\n${personaBlock([args.characterId])}\n\n今の状態:\n${statLine(me)}\n時間帯: ${PHASE_LABEL[tick.phase]}${giftMemoryNote}\n\n庭を見守るせんせいが${NAMES[args.characterId]}に「${args.itemName}」（${meta.label}）をくれた。${favorite ? "どうやら相手の好物らしい。ひときわ嬉しそうな反応にしてください。" : ""}喜びの反応を書いてください。speakerにはキャラのidを使ってください。`,
-            fallback,
+        : await outsideWorldLock(ctx, () =>
+            genDialogue(
+              ctx,
+              "あなたは小さな箱庭で暮らすちびキャラたちの会話を書く作家です。日本語で、キャラの口調と性格を守って短い反応（1〜2行）を書いてください。",
+              `登場キャラ:\n${personaBlock([args.characterId])}\n\n今の状態:\n${statLine(me)}\n時間帯: ${PHASE_LABEL[tick.phase]}${giftMemoryNote}\n\n庭を見守るせんせいが${NAMES[args.characterId]}に「${args.itemName}」（${meta.label}）をくれた。${favorite ? "どうやら相手の好物らしい。ひときわ嬉しそうな反応にしてください。" : ""}${isAlcoholItem(args.itemName) ? "ビールはこの子の大好物（『労働をいたわる神の水』）。ひときわ嬉しそうな反応にしてください。" : ""}喜びの反応を書いてください。speakerにはキャラのidを使ってください。`,
+              fallback,
+            ),
           );
 
       // The diary keeps the applied stat changes next to the reaction,
@@ -13677,6 +21516,9 @@ export const Actions = {
         .join(" ");
       const narration =
         `${out.narration}（${provenance}）` +
+        (!sleeping && isTonicItem(args.itemName)
+          ? "栄養ドリンクで元気が戻って、体がぽかぽか温まった（🧣あったか）。夜ふかしにはならず、今夜はふだん通りに眠れそう。"
+          : "") +
         (questDone ? "おねだりしていたものだった！特別に喜んでいる。" : "") +
         (furnishNote ? furnishNote : "") +
         (fxText ? `（${favorite ? "⭐好物だったみたい！ " : ""}${fxText}）` : "");
@@ -13709,7 +21551,7 @@ export const Actions = {
   }),
 
   touchCharacter: defineAction({
-    description: "The user touches a resident directly (poke / lift / pet / tickle / hug / jump / swung dizzy / dropped in the pond): returns one generated in-character reaction line, applies a small mood effect, and throttled-logs the interaction to the diary. Rough handling （高い所からの落下・振り回し・水落下） piles up inside a rolling 2-hour window: each repeat raises the streak tier (max 3), the mood cost multiplies by the tier, the reaction line is told the resident is getting fed up, and at tier 3 they go properly ぷんぷん (a timed grumpy status badge, a sulking memory, a crosser diary title) until kind touches (pet / hug / dizzy-comfort / gentle set-down) talk the streak back down a level at a time or the window lapses. Placing a carried resident next to another can also start a pair conversation. A normally sleeping resident can also be swung dizzy: they are carried around still asleep, then woken for real on landing (nap cleared / startled span / morning wake pulled forward — the same machinery as a direct wake call) and the dizzy plays out exactly like an awake one, always filed to the diary. With thrownOut, the landing is in the garden outside the tent / house: the resident's place really moves outdoors (a thrown-out span for the awake / owls / nappers; tonight's sleepSpots rewritten to outdoor for night and morning sleepers, so no indoor bed keeps claiming them), with the landing kind (landGentle / landHard / dizzy) deciding the reaction as usual. A splash landing (kind splash, or splashWake for a sleeper) is a pond / river dunking in the garden: the resident climbs out soaked, and in cold conditions (rain, snow, winter) gains the chilly status through the existing cold path (chilly grant + the morning cold roll's caught list); a sleeper splashed wakes with the cold shock under its own record, not the dizziness. A collapsed (unconscious) resident is never swung, thrown or woken this way — their touches stay sleepy murmurs. Rough landings also tire the body: a hard drop costs 2 energy and a dunking 3, plus (streak tier − 1) while a rough streak is live. A pet or hug landing on a resident who is mid big-cry ends the fit as せんせい's comfort (mood recovered to the comforted level, remembered, cooldown started). A rough touch that lands on a live sulk streak sets off a tantrum at the tier it reaches — tier 2 flails and stamps on the spot (tantrum \"stomp\"), tier 3 （ぷんぷん) tears around in a rage (\"rampage\") — returned in the response so the client can play the outburst; a rampage blows off steam and vents the streak one level (lifting the grumpy status), while a stomp is the warning flail and leaves the sulk standing so the next rough touch tips them over; either costs a little extra energy (stomp 1 / rampage 2), is remembered as sulking, and always files its own diary entry (「○○、いじけて大暴れ」 / 「○○、ジタバタ大暴れ」).",
+    description: "The user touches a resident directly (poke / lift / pet / tickle / hug / jump / swung dizzy / dropped in the pond): returns one generated in-character reaction line, applies a small mood effect, and throttled-logs the interaction to the diary. Rough handling （高い所からの落下・振り回し・水落下） piles up inside a rolling 2-hour window: each repeat raises the streak tier (max 3), the mood cost multiplies by the tier — and at tier 3 it settles at a flat −9 per hit, so a sustained run of rough handling can drag the mood down toward big-cry territory within roughly ten hits — the reaction line is told the resident is getting fed up, and at tier 3 they go properly ぷんぷん (a timed grumpy status badge, a sulking memory, a crosser diary title) until kind touches (pet / hug / dizzy-comfort / gentle set-down) talk the streak back down a level at a time or the window lapses. Placing a carried resident next to another can also start a pair conversation. A normally sleeping resident can also be swung dizzy: they are carried around still asleep, then woken for real on landing (nap cleared / startled span / morning wake pulled forward — the same machinery as a direct wake call) and the dizzy plays out exactly like an awake one, always filed to the diary. With thrownOut, the landing is in the garden outside the tent / house: the resident's place really moves outdoors (a thrown-out span for the awake / owls / nappers; tonight's sleepSpots rewritten to outdoor for night and morning sleepers, so no indoor bed keeps claiming them), with the landing kind (landGentle / landHard / dizzy) deciding the reaction as usual. A splash landing (kind splash, or splashWake for a sleeper) is a pond / river dunking in the garden: the resident climbs out soaked, and in cold conditions (rain, snow, winter) gains the chilly status through the existing cold path (chilly grant + the morning cold roll's caught list); a sleeper splashed wakes with the cold shock under its own record, not the dizziness. A dunking also chills the body-temperature barometer directly: −0.6℃ at once per dunk (clamped at 34.0℃, stacking on repeats), and the resident stays soaked for 60 minutes, during which the tick's temperature drift target sits 0.5℃ lower — under a roof (house / tent) or beside the bonfire they dry in half that time (30 minutes). A collapsed (unconscious) resident is never swung, thrown or woken this way — their touches stay sleepy murmurs. Rough landings also tire the body: a hard drop costs 2 energy and a dunking 3, plus (streak tier − 1) while a rough streak is live. A pet or hug landing on a resident who is mid big-cry ends the fit as せんせい's comfort (mood recovered to the comforted level, remembered, cooldown started). A rough touch that lands on a live sulk streak sets off a tantrum at the tier it reaches — tier 2 flails and stamps on the spot (tantrum \"stomp\"), tier 3 （ぷんぷん) tears around in a rage (\"rampage\") — returned in the response so the client can play the outburst; a rampage blows off steam and vents the streak one level (lifting the grumpy status), while a stomp is the warning flail and leaves the sulk standing so the next rough touch tips them over; either costs a little extra energy (stomp 1 / rampage 2), is remembered as sulking, and always files its own diary entry (「○○、いじけて大暴れ」 / 「○○、ジタバタ大暴れ」).",
     request: z.object({
       characterId: z.enum(RESIDENT_IDS),
       kind: z.enum(TOUCH_KINDS),
@@ -13729,13 +21571,14 @@ export const Actions = {
       requireOwner(ctx);
       ctx = withHandlerInferenceTimeout(ctx);
       const db = ctx.db<typeof schema>();
-      const tick = await runTick(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
       const me = tick.residents.find((r) => r.id === args.characterId) as ResidentRow;
       const collapsed = tick.collapsed.some((c) => c.id === args.characterId);
       let sleeping =
         (tick.phase === "night" && !tick.owls.includes(args.characterId) && !tick.startled.includes(args.characterId)) ||
         tick.morningSleepers.includes(args.characterId) ||
         tick.napping.includes(args.characterId) ||
+        tick.resting.includes(args.characterId) ||
         collapsed;
       const name = NAMES[args.characterId];
 
@@ -13756,14 +21599,16 @@ export const Actions = {
       let swungAwake = false;
       let splashedAwake = false;
       if ((effectiveKind === "dizzy" || effectiveKind === "splashWake") && sleeping && !collapsed) {
-        const [st] = await db.select().from(schema.worldState).limit(1);
+        const st = await loadWorld(db);
         if (st) {
           const misc = parseMisc(st.miscState);
           const nowMs = Date.now();
           let woke = false;
-          if (tick.napping.includes(args.characterId)) {
+          if (tick.napping.includes(args.characterId) || tick.resting.includes(args.characterId)) {
             misc.napIds = misc.napIds.filter((id) => id !== args.characterId);
             if (misc.napIds.length === 0) misc.napUntil = 0;
+            // Same early-end path as every other woken rest (grace armed).
+            if (tick.resting.includes(args.characterId)) endRestSpan(misc, args.characterId, nowMs);
             woke = true;
           } else if (
             tick.phase === "night" &&
@@ -13779,10 +21624,7 @@ export const Actions = {
             woke = true;
           }
           if (woke) {
-            await db
-              .update(schema.worldState)
-              .set({ miscState: JSON.stringify(misc) })
-              .where(eq(schema.worldState.id, 1));
+            await patchWorld(db, { misc });
             sleeping = false;
             if (effectiveKind === "splashWake") splashedAwake = true;
             else swungAwake = true;
@@ -13804,16 +21646,23 @@ export const Actions = {
       // out gently stays asleep out there; a swung one was already
       // woken by the wake block above.
       if (args.thrownOut && !collapsed) {
-        const [st] = await db.select().from(schema.worldState).limit(1);
+        const st = await loadWorld(db);
         if (st) {
           const misc = parseMisc(st.miscState);
           const nowMs = Date.now();
           misc.thrownOut = misc.thrownOut.filter((o) => o.id !== args.characterId);
           misc.thrownOut.push({ id: args.characterId, untilMs: nowMs + OUTING_SPAN_MS });
           misc.napShelter = misc.napShelter.filter((s) => s.id !== args.characterId);
-          const patch: { miscState: string; sleepSpots?: string } = {
-            miscState: JSON.stringify(misc),
-          };
+          // Carried out of the roof: an indoors stay ends here too.
+          misc.indoors = misc.indoors.filter((s) => s.id !== args.characterId);
+          // Out of the roof and into the garden: a home rest that was
+          // live when this touch began ends now (grace armed from now
+          // — also when the swung-awake wake above already lifted the
+          // span), and the roof's あったか (おうち / テント) comes off.
+          // Back under a roof, the ordinary grant puts it back.
+          leaveRoofForGarden(misc, args.characterId, nowMs);
+          if (tick.resting.includes(args.characterId)) endRestSpan(misc, args.characterId, nowMs);
+          const patch: WorldPatch = { misc };
           const beddedSleeper =
             (tick.phase === "night" && !tick.owls.includes(args.characterId)) ||
             tick.morningSleepers.includes(args.characterId);
@@ -13822,7 +21671,7 @@ export const Actions = {
             spots[args.characterId] = "outdoor";
             patch.sleepSpots = JSON.stringify(spots);
           }
-          await db.update(schema.worldState).set(patch).where(eq(schema.worldState.id, 1));
+          await patchWorld(db, patch);
         }
       }
 
@@ -13833,30 +21682,60 @@ export const Actions = {
       // a light soaking: the shivering line and the small mood
       // dip in TOUCH_MOOD are the whole of it.
       if ((effectiveKind === "splash" || splashedAwake) && !collapsed) {
+        // 🌡️💦 体温: a dunking chills the body at once — −0.6℃ per
+        // dunk (clamped at the 34.0℃ floor), stacking on repeats —
+        // and leaves the resident soaked: the soaked window is
+        // recorded here and runTick's tempTargetOf keeps the drift
+        // target 0.5℃ lower until it lapses (halved under a roof /
+        // at the fire). This is the touch handling itself writing
+        // the chill, in the same step as the mood / energy costs
+        // below — never a rewrite of stored history.
+        me.temp = clampTemp(me.temp - SPLASH_TEMP_DROP);
+        await saveResident(db, me);
+        {
+          const soakRow = await loadWorld(db);
+          if (soakRow) {
+            const soakMisc = parseMisc(soakRow.miscState);
+            const soakNow = Date.now();
+            soakMisc.soakedUntil[args.characterId] = {
+              atMs: soakNow,
+              untilMs: soakNow + SOAKED_WINDOW_MS,
+            };
+            await patchWorld(db, { misc: soakMisc });
+          }
+        }
         const coldWet =
           tick.weather === "snow" || tick.weather === "rain" || seasonOf(args.localDate) === "冬";
-        if (coldWet) {
-          const [st] = await db.select().from(schema.worldState).limit(1);
+        // A body still in the あつい zone after the dunk's
+        // −0.6℃ (a fire-roasted resident dropped in the pond)
+        // takes neither the さむい status nor the caught
+        // registration: hot and chilled never coexist — the
+        // soaked drift cools the body first, and the ordinary
+        // cold paths judge it once it is actually cold.
+        if (coldWet && me.temp < TEMP_HOT) {
+          const st = await loadWorld(db);
           if (st) {
             const misc = parseMisc(st.miscState);
             grantStatusFx(misc, args.characterId, "chilly", 3, "池の水");
             removeStatusFx(misc, args.characterId, "warm");
-            await db
-              .update(schema.worldState)
-              .set({ miscState: JSON.stringify(misc) })
-              .where(eq(schema.worldState.id, 1));
+            await patchWorld(db, { misc });
             const health = parseHealth(st.healthState);
-            const cKey = `n-${args.localDate}`;
+            // The same key the tick files a caught sleeper under (see
+            // the collapse-chill block): after midnight the night is
+            // still the previous date's, and `n-${localDate}` there
+            // reset the night's caught list, dropping everyone already
+            // caught from the morning cold roll.
+            const cKey =
+              tick.phase === "night"
+                ? nightKeyFor(args.localDate, args.localHour) || `n-${args.localDate}`
+                : `n-${args.localDate}`;
             if (health.caughtKey !== cKey) {
               health.caughtKey = cKey;
               health.caughtIds = [];
             }
             if (!health.caughtIds.includes(args.characterId)) {
               health.caughtIds.push(args.characterId);
-              await db
-                .update(schema.worldState)
-                .set({ healthState: JSON.stringify(health) })
-                .where(eq(schema.worldState.id, 1));
+              await patchWorld(db, { healthState: JSON.stringify(health) });
             }
           }
         }
@@ -13869,6 +21748,7 @@ export const Actions = {
           (tick.phase === "night" && !tick.owls.includes(otherId) && !tick.startled.includes(otherId)) ||
           tick.morningSleepers.includes(otherId) ||
           tick.napping.includes(otherId) ||
+          tick.resting.includes(otherId) ||
           tick.collapsed.some((c) => c.id === otherId);
         const other = tick.residents.find((r) => r.id === otherId);
         if (other && !otherAsleep && otherId !== args.characterId) {
@@ -13876,19 +21756,23 @@ export const Actions = {
           if (Date.now() - lastPair > 60_000) {
             lastPairTalkAt.set([args.characterId, otherId].sort().join("+"), Date.now());
             const c = pick(CONVERSATIONS);
-            const out = await genEventDialogue(ctx, {
-              participants: [me, other],
-              situation: `せんせいが${name}を運んで、${NAMES[otherId]}の隣にそっと置いた。隣同士になった二人が、置かれた場所の近くでそのままおしゃべりを始める場面。テーマの種は「${c.title}」でもよいし、置かれた場所の話でもよい。`,
-              phase: tick.phase,
-              weather: tick.weather,
-              fallback: {
-                narration: `${name}が${NAMES[otherId]}の隣に着地した。そのまま二人でおしゃべりが始まった。`,
-                lines: [
-                  { speaker: args.characterId, text: "わ、隣だね！せんせいが連れてきてくれたんだ。" },
-                  { speaker: otherId, text: "ほんとだ。じゃあここでお話ししようか。" },
-                ],
-              },
-            });
+            // Only the diary entry and a memory follow the chat, so
+            // it is generated outside the world lock.
+            const out = await outsideWorldLock(ctx, () =>
+              genEventDialogue(ctx, {
+                participants: [me, other],
+                situation: `せんせいが${name}を運んで、${NAMES[otherId]}の隣にそっと置いた。隣同士になった二人が、置かれた場所の近くでそのままおしゃべりを始める場面。テーマの種は「${c.title}」でもよいし、置かれた場所の話でもよい。`,
+                phase: tick.phase,
+                weather: tick.weather,
+                fallback: {
+                  narration: `${name}が${NAMES[otherId]}の隣に着地した。そのまま二人でおしゃべりが始まった。`,
+                  lines: [
+                    { speaker: args.characterId, text: "わ、隣だね！せんせいが連れてきてくれたんだ。" },
+                    { speaker: otherId, text: "ほんとだ。じゃあここでお話ししようか。" },
+                  ],
+                },
+              }),
+            );
             await addLog(db, "conversation", `${name}と${NAMES[otherId]}のおしゃべり`, out.narration, out.lines, [args.characterId, otherId]);
             // The gentle carry that brought them here is remembered.
             await remember(db, args.characterId, {
@@ -13918,7 +21802,7 @@ export const Actions = {
       let sulkStarted = false;
       let tantrum: "stomp" | "rampage" | null = null;
       if (!sleeping) {
-        const [streakRow] = await db.select().from(schema.worldState).limit(1);
+        const streakRow = await loadWorld(db);
         if (streakRow) {
           const misc = parseMisc(streakRow.miscState);
           const nowMs = Date.now();
@@ -13963,10 +21847,7 @@ export const Actions = {
             dirty = true;
           }
           if (dirty) {
-            await db
-              .update(schema.worldState)
-              .set({ miscState: JSON.stringify(misc) })
-              .where(eq(schema.worldState.id, 1));
+            await patchWorld(db, { misc });
           }
         }
       }
@@ -13977,7 +21858,7 @@ export const Actions = {
       // the usual 30-minute cooldown starts from now.
       let senseiComforted = false;
       if (!sleeping && (effectiveKind === "pet" || effectiveKind === "hug")) {
-        const [cryRow] = await db.select().from(schema.worldState).limit(1);
+        const cryRow = await loadWorld(db);
         if (cryRow) {
           const misc = parseMisc(cryRow.miscState);
           const nowMs = Date.now();
@@ -13987,10 +21868,7 @@ export const Actions = {
           if (span) {
             misc.crySpans = misc.crySpans.filter((s) => s !== span);
             misc.cryCooldownUntil[args.characterId] = nowMs + CRY_COOLDOWN_MS;
-            await db
-              .update(schema.worldState)
-              .set({ miscState: JSON.stringify(misc) })
-              .where(eq(schema.worldState.id, 1));
+            await patchWorld(db, { misc });
             senseiComforted = true;
           }
         }
@@ -14010,8 +21888,12 @@ export const Actions = {
             ? "（我慢できず、その場でジタバタ地団駄を踏んで抗議し始めたところ。ジタバタしながらの、怒りと抗議を込めた一言にすること）"
             : "";
 
-      // --- one generated reaction line (fallback: per-character fixed line)
-      const fallbackText =
+      // --- one reaction line: the fixed pool speaks for itself with
+      // probability TOUCH_FIXED_LINE_CHANCE; otherwise the line is
+      // generated and the pool is only the failure fallback. The
+      // pool is drawn lazily — only when its line will actually be
+      // shown — so unseen draws never burn shuffle-bag variants.
+      const fallbackPool: LinePool =
         tantrum === "rampage"
           ? TANTRUM_FALLBACKS[args.characterId]
           : tantrum === "stomp"
@@ -14023,25 +21905,51 @@ export const Actions = {
                 : swungAwake
                   ? DIZZY_WAKE_FALLBACKS[args.characterId]
                   : TOUCH_FALLBACKS[args.characterId][kind];
-      // What this resident remembers about せんせい tilts the
-      // reaction: dropped yesterday → a small brace before today's
-      // lift; petted kindly → leaning in. Context only, never stats.
-      const touchMemoryNote = sleeping ? "" : await senseiMemoryNote(db, args.characterId);
-      const out = await genDialogue(
-        ctx,
-        "あなたは小さな箱庭で暮らすちびキャラたちの会話を書く作家です。日本語で、キャラの口調と性格を厳密に守って、短い反応を1行だけ書いてください。",
-        `登場キャラ:\n${personaBlock([args.characterId])}\n\n今の状態:\n${statLine(me)}\n時間帯: ${PHASE_LABEL[tick.phase]}${sleeping ? "（このキャラは眠っている。起こさず、寝言のような反応にする）" : ""}${swungAwake ? "（さっきまで眠っていたが、振り回されて今まさに目を覚ましたところ）" : ""}${splashedAwake ? "（さっきまで眠っていたが、水に落とされて今まさに目を覚ましたところ。びしょ濡れ）" : ""}${touchMemoryNote}${streakNote}${tantrumNote}\n\n場面: ${splashedAwake ? SPLASH_WAKE_SITUATION : swungAwake ? DIZZY_WAKE_SITUATION : TOUCH_SITUATIONS[kind]}\n${name}の反応を1行だけ書いてください。speakerにはキャラのidを使ってください。`,
-        { narration: "", lines: [{ speaker: args.characterId, text: fallbackText }] },
-      );
-      const line = out.lines.find((l) => l.speaker === args.characterId) ?? out.lines[0];
-      const text = line?.text ?? fallbackText;
+      let text: string;
+      if (Math.random() < TOUCH_FIXED_LINE_CHANCE) {
+        text = pickLine(fallbackPool);
+      } else {
+        // What this resident remembers about せんせい tilts the
+        // reaction: dropped yesterday → a small brace before today's
+        // lift; petted kindly → leaning in. Context only, never stats.
+        const touchMemoryNote = sleeping ? "" : await senseiMemoryNote(db, args.characterId);
+        // The spans, the streak and the dunking are already written:
+        // the reaction line is generated outside the world lock. The
+        // mood / energy / bond deltas below are applied on the way
+        // back in, to rows rebased onto whatever the garden did in
+        // between (see generateOutsideWorldLock). The fallback text
+        // stays empty until generation actually fails (genDialogue
+        // returns the fallback object itself then), and only then is
+        // the pool drawn.
+        const fallback = { narration: "", lines: [{ speaker: args.characterId, text: "" }] };
+        const out = await generateOutsideWorldLock(ctx, db, tick.residents, () =>
+          genDialogue(
+            ctx,
+            "あなたは小さな箱庭で暮らすちびキャラたちの会話を書く作家です。日本語で、キャラの口調と性格を厳密に守って、短い反応を1行だけ書いてください。",
+            `登場キャラ:\n${personaBlock([args.characterId])}\n\n今の状態:\n${statLine(me)}\n時間帯: ${PHASE_LABEL[tick.phase]}${sleeping ? "（このキャラは眠っている。起こさず、寝言のような反応にする）" : ""}${swungAwake ? "（さっきまで眠っていたが、振り回されて今まさに目を覚ましたところ）" : ""}${splashedAwake ? "（さっきまで眠っていたが、水に落とされて今まさに目を覚ましたところ。びしょ濡れ）" : ""}${touchMemoryNote}${streakNote}${tantrumNote}\n\n場面: ${splashedAwake ? SPLASH_WAKE_SITUATION : swungAwake ? DIZZY_WAKE_SITUATION : TOUCH_SITUATIONS[kind]}\n${name}の反応を1行だけ書いてください。speakerにはキャラのidを使ってください。`,
+            fallback,
+          ),
+        );
+        const line = out === fallback ? undefined : out.lines.find((l) => l.speaker === args.characterId);
+        text = line?.text ? line.text : pickLine(fallbackPool);
+      }
 
-      // --- small mood effect (not while asleep: touching never wakes).
+      // --- mood effect (not while asleep: touching never wakes).
       // A rough touch on a live streak costs its tier times the base:
       // the third hard drop in a row is not three separate ouches, it
-      // is the one that finally makes them sulk.
+      // is the one that finally makes them sulk. At tier 3 the cost
+      // stops multiplying and settles at the flat ROUGH_TIER3_MOOD_COST
+      // instead — the same largish chunk on every further hit, so a
+      // run of rough handling keeps dragging the mood down at a
+      // steady, heavy pace (about ten hits from cheerful to near
+      // big-cry territory) rather than plateauing or running away.
       const baseDelta = sleeping ? 0 : (TOUCH_MOOD[effectiveKind] ?? 0);
-      const delta = roughTier > 0 && baseDelta < 0 ? baseDelta * roughTier : baseDelta;
+      const delta =
+        roughTier > 0 && baseDelta < 0
+          ? roughTier >= 3
+            ? -ROUGH_TIER3_MOOD_COST
+            : baseDelta * roughTier
+          : baseDelta;
       if (delta !== 0) {
         me.mood = clamp(me.mood + delta);
         await saveResident(db, me);
@@ -14170,8 +22078,131 @@ export const Actions = {
     },
   }),
 
+  reportFireHold: defineAction({
+    description: "The user is holding a resident over the bonfire (or has just moved / set them down away from it): the client, which owns the held position, reports the span's start (over=true) and end (over=false). While the span is live, runTick heats the resident's body temperature fast (about +1.0℃ per real minute, clamped at 38.5℃ as always) and keeps the 🥵あちあち status on them — no burns or injuries exist, only the heat, the flushed face the hot temperature band already draws, and the hot band's existing energy drain. The sulk side settles from the opening instant: over=true pays the first rough touch immediately, right here as the span opens (being put over the fire is already hot), and runTick then settles one more per full 15 seconds of holding in the existing sulk streak (the count rises inside the same rolling window, the tier applies to the mood cost the same way touchCharacter settles it, flat at tier 3; the ぷんぷん status arrives at tier 3 and tipping into tier 3 is remembered as sulking) — so the settlements land at 0 s, 15 s, 30 s, 45 s: a 30-second roast is three rough touches and already reaches tier 3. The span records how many settlements it has accounted and whether the opening one is paid (initialSettled), so a repeated start report for the same hold never pays the opening settlement twice, while a fresh hold after leaving the fire pays its own opening settlement again. Ending the span here settles nothing more — the unsettled remainder of a partial 15 seconds is forgiven, never double-counted — it only clears the span and removes the あちあち status (the gained heat stays). The response's streaked reports whether at least one rough touch was settled during the span, and its line carries the resident's opening roasting cry (from the per-resident FIRE_HOLD_LINES pools, escalating first / mid / hot with the settlement count) whenever the opening settlement actually lands here — the client shows it as a touch bubble; while the hold lasts, runTick files one diary entry per settlement pass that pays, carrying the next escalated cry for the live-event bubble. When a span ends (over=false), the roasting is filed as an episode memory for the resident (seconds over the fire, a scene of how the roasting looked — the shouting, the flushed face, the flailing and the sweat, denser the more settlements the span piled up — and the peak body temperature the hold drove them to when the tick recorded one at 37.0℃ or more; feeling びっくり, shading to すねてる and strength rising with the settlement count), separate from the tier-3 sulk memory; a span dropped as stale by the tick is remembered the same way, without a duration. A sleeping or collapsed resident heats up the same but is never streak-counted, matching the rule that sleeping touches are not counted.",
+    request: z.object({
+      characterId: z.enum(RESIDENT_IDS),
+      over: z.boolean(),
+      localHour: z.number().int().min(0).max(23),
+      localDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      heldMs: z.number(),
+      streaked: z.boolean(),
+      line: z.string().nullable(),
+    }),
+    async handler(
+      ctx,
+      args,
+    ): Promise<{ ok: true; heldMs: number; streaked: boolean; line: string | null }> {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const st = await loadWorld(db);
+      if (!st) return { ok: true as const, heldMs: 0, streaked: false, line: null };
+      const misc = parseMisc(st.miscState);
+      const nowMs = Date.now();
+      const fireReady = buildUnlocked(tick.buildStage, "bonfire");
+      if (args.over) {
+        // Open the span (an already-open span keeps its original
+        // start and its settled count, so a repeated report never
+        // resets the clock or re-pays a settlement) and put the
+        // あちあち status on at once; the tick refreshes it — and
+        // settles the further 15 s rough touches — while the span
+        // lives.
+        if (fireReady) {
+          if (misc.fireHold[args.characterId] == null) {
+            misc.fireHold[args.characterId] = { sinceMs: nowMs, settled: 0, initialSettled: false, peakTemp: 0 };
+          }
+          const span = misc.fireHold[args.characterId];
+          // --- the opening settlement （初回決算）: being put over
+          // the fire is already hot, so the first rough touch
+          // settles THIS instant, not 15 s later. The span's
+          // initialSettled flag is the guard: a repeated in-range
+          // report for the same hold finds it already accounted
+          // and pays nothing again, while a hold that starts after
+          // the resident was taken out of range is a NEW span and
+          // pays its opening settlement afresh. A sleeping or
+          // collapsed resident is never streak-counted (the same
+          // rule the tick applies), so for them the slot is only
+          // accounted — advanced past unsettled, never banked.
+          // When the settlement really lands, the resident cries
+          // out at once: the line rides this response into the
+          // client's touch bubble.
+          let openedLine: string | null = null;
+          if (span && !span.initialSettled) {
+            const fireSleeping =
+              (tick.phase === "night" &&
+                !tick.owls.includes(args.characterId) &&
+                !tick.startled.includes(args.characterId)) ||
+              tick.morningSleepers.includes(args.characterId) ||
+              tick.napping.includes(args.characterId) ||
+              tick.resting.includes(args.characterId) ||
+              tick.collapsed.some((c) => c.id === args.characterId);
+            if (!fireSleeping) {
+              const resident = tick.residents.find((r) => r.id === args.characterId);
+              if (resident) {
+                await settleFireHoldStreak(db, misc, resident, nowMs);
+                await saveResident(db, resident);
+                openedLine = fireHoldLine(args.characterId, span.settled + 1);
+              }
+            }
+            span.settled += 1;
+            span.initialSettled = true;
+          }
+          grantStatusFx(misc, args.characterId, "hot", 0.25, "焚き火");
+          // Held over the fire, a chilled body is impossible:
+          // the 🥶さむい comes off the moment the あちあち
+          // goes on, instead of waiting for the next tick.
+          if (hasStatusFx(misc, args.characterId, "chilly")) {
+            removeStatusFx(misc, args.characterId, "chilly");
+            misc.chillMins[args.characterId] = 0;
+          }
+          await patchWorld(db, { misc });
+          ctx.invalidateQueries();
+          return { ok: true as const, heldMs: 0, streaked: false, line: openedLine };
+        }
+        ctx.invalidateQueries();
+        return { ok: true as const, heldMs: 0, streaked: false, line: null };
+      }
+      const span = misc.fireHold[args.characterId];
+      if (span == null) return { ok: true as const, heldMs: 0, streaked: false, line: null };
+      const heldMs = Math.max(0, nowMs - span.sinceMs);
+      // The roasting stays with the resident as an episode memory
+      // (separate from the tier-3 sulk memory): how many seconds
+      // they spent over the fire, what the roasting looked like
+      // (flushed face, flailing, sweat — denser the longer it
+      // ran), and the peak body temperature it drove them to.
+      if (span.settled >= 1) {
+        await rememberRoasting(
+          db,
+          args.characterId,
+          span.settled,
+          heldMs,
+          span.peakTemp > 0 ? span.peakTemp : null,
+        );
+      }
+      delete misc.fireHold[args.characterId];
+      removeStatusFx(misc, args.characterId, "hot");
+      // No settlement happens here: the opening rough touch was
+      // settled when the span opened (the over=true branch above)
+      // and the tick settles one more per full 15 s WHILE the hold
+      // lasts (see the fire block in runTick); the span's settled
+      // count is what has already been paid. The unsettled
+      // remainder — a partial 15 s, or boundaries no tick reached
+      // before the release — is forgiven rather than settled late,
+      // so a release can never double-count what was already
+      // paid. (The tick still ran above, so the world is current
+      // at the release.)
+      await patchWorld(db, { misc });
+      ctx.invalidateQueries();
+      return { ok: true as const, heldMs, streaked: span.settled > 0, line: null };
+    },
+  }),
+
   postWorldPrompt: defineAction({
-    description: "The user posts a prompt to the whole garden (weather, an event, a wish); the world reacts with a short scene saved to the diary. The wish's intent is judged semantically (a model judgment merged with the keyword pass under fixed priority rules), so phrasing variants — ご飯作って・何か食べて・魚を釣ってきて — still count: a prompt asking for a concrete activity （釣り・畑仕事・料理・工事・かくれんぼ・おにごっこ・拾い物・石拾い・小枝集め・木集め・伐採・採集・探検・洞窟・雪だるま・お昼寝・工作・布づくり・糸紡ぎ・占い） runs that activity as a real event through the land's own machinery (participants, item box, pantry, materials, progress) — a thread-making ask （糸作って・糸を紡いで） is its own activity, not the whole cloth chain: らかしゃ spins thread specifically (gathering fiber first when the stock is short), and never weaves cloth instead, and a prompt naming the sky （雨・雪・晴れ・虹・流れ星） changes the world's actual weather state for the day. A request no event can honour gets an honest could-not reaction; the diary scene only ever claims what really happened. The prompt's own diary row is filed before anything it triggers runs (its reaction text is filled in afterwards), so in the newest-first diary a cause never sorts after its effect. A clear go-to-sleep instruction is likewise executed rather than merely answered: everyone genuinely awake goes to sleep for real (nap spans by day, tonight's bed for the night owls), and an explicit wake instruction in the morning pulls the woken residents' wake-up forward in state as well as in the scene. A resident left behind by a fired activity because they are worn out (energy nearly 0 — not collapsed, but their body will not follow) answers in that vein: that they wanted to go but are too tired to move and will rest / cheer from here, never as if they had joined in. Gathering work （伐採・採集・洞窟探検・釣り・探検） is the one exception to the instant pattern: the prompt only starts a job — everyone who is free goes out together on a real outing span (anyone asleep, collapsed or worn out stays behind; being busy is a fine excuse), the prompt's own scene narrates the setting-out and never the results, and the haul (materials / pantry / finds) plus the work's own diary entry land minutes later, when a tick at or after the job's due time runs the event for real. While a job is pending, another gathering wish starts nothing and the scene honestly says the crew is already out working. A wish naming something that warms the body （湯たんぽ・毛布・カイロ・温かい飲み物） or asking to warm the residents is a delivery, not an activity: the thing is actually delivered before the scene is written — everyone asleep and everyone carrying the さむい status receives it （さむい lifted, the あったか status granted for the night, chill minutes reset; on a mild day with nobody asleep or cold it is shared with everyone awake), the item itself is left in the item box as せんせいのお届け物, and each warmed sleeper keeps a resident memory of it. Sleepers are warmed in their sleep, never woken by the delivery.",
+    description: "The user posts a prompt to the whole garden (weather, an event, a wish); the world reacts with a short scene saved to the diary. The wish's intent is judged semantically (a model judgment merged with the keyword pass under fixed priority rules), so phrasing variants — ご飯作って・何か食べて・魚を釣ってきて — still count: a prompt asking for a concrete activity （釣り・畑仕事・料理・工事・かくれんぼ・おにごっこ・拾い物・石拾い・小枝集め・木集め・伐採・採集・探検・洞窟・雪だるま・お昼寝・工作・布づくり・糸紡ぎ・占い） runs that activity as a real event through the land's own machinery (participants, item box, pantry, materials, progress) — a thread-making ask （糸作って・糸を紡いで） is its own activity, not the whole cloth chain: らかしゃ spins thread specifically (gathering fiber first when the stock is short), and never weaves cloth instead, and a prompt naming the sky （雨・雪・晴れ・虹・流れ星） changes the world's actual weather state for the day. A request no event can honour gets an honest could-not reaction; the diary scene only ever claims what really happened. The prompt's own diary row is filed before anything it triggers runs (its reaction text is filled in afterwards), so in the newest-first diary a cause never sorts after its effect. A clear go-to-sleep instruction is likewise executed rather than merely answered: everyone genuinely awake goes to sleep for real (nap spans by day — each ending any outing span still running for that resident, and on a rain / snow day with a roof standing each nap starts sheltered via a napShelter span — tonight's bed for the night owls), and an explicit wake instruction in the morning pulls the woken residents' wake-up forward in state as well as in the scene. A clear go-inside instruction （おうちに入って・家に戻って) is executed the same way: everyone genuinely awake — or just the residents the prompt names — goes under the roof for real on an indoors span (45–60 min, ending any outing / thrown-out span) and stays there awake, the destination following the carry rule (house → indoors, bonfire → tent); a sleep instruction in the same prompt outranks it, residents already inside do not move, and with no roof standing the scene honestly says there is nowhere to enter. A resident left behind by a fired activity because they are worn out (energy nearly 0 — not collapsed, but their body will not follow) answers in that vein: that they wanted to go but are too tired to move and will rest / cheer from here, never as if they had joined in. Gathering work （伐採・採集・洞窟探検・釣り・探検） is the one exception to the instant pattern: the prompt only starts a job — everyone who is free goes out together on a real outing span (anyone asleep, collapsed or worn out stays behind; being busy is a fine excuse), the prompt's own scene narrates the setting-out and never the results, and the haul (materials / pantry / finds) plus the work's own diary entry land minutes later, when a tick at or after the job's due time runs the event for real. While a job is pending, another gathering wish starts nothing and the scene honestly says the crew is already out working. A wish naming something that warms the body （湯たんぽ・毛布・カイロ・温かい飲み物） or asking to warm the residents is a delivery, not an activity: the thing is actually delivered before the scene is written — everyone asleep and everyone carrying the さむい status receives it （さむい lifted, the あったか status granted for the night, chill minutes reset; on a mild day with nobody asleep or cold it is shared with everyone awake), the item itself is left in the item box as せんせいのお届け物, and each warmed sleeper keeps a resident memory of it. Sleepers are warmed in their sleep, never woken by the delivery.",
     request: z.object({
       prompt: z.string().trim().min(1).max(200),
       localHour: z.number().int().min(0).max(23),
@@ -14211,9 +22242,15 @@ export const Actions = {
       // must agree — for activities and for the sky alike). Which
       // real event a gathering wish maps to depends on the land the
       // residents live on, so read the cycle before detecting.
-      const [intentState] = await db.select().from(schema.worldState).limit(1);
+      const intentState = await loadWorld(db);
       const onFrontier = parseKaitaku(intentState?.kaitakuState).cycle > 0;
-      const { intent, unfulfilledLabel } = await resolveWorldIntent(ctx, args.prompt, onFrontier);
+      // Reading the prompt needs nothing from the world but the land
+      // just read, and nothing has been decided yet: the judging runs
+      // outside the world lock, and everything it leads to re-reads
+      // the world after coming back in.
+      const { intent, unfulfilledLabel } = await outsideWorldLock(ctx, () =>
+        resolveWorldIntent(ctx, args.prompt, onFrontier),
+      );
       // Sky wishes are written into misc state first, so the ticks
       // below already run under the new sky (rain gathers residents
       // indoors, a clearing can raise the rainbow, a wished star is
@@ -14223,7 +22260,7 @@ export const Actions = {
       let rainbowWished = false;
       let starWished = false;
       if (intent.weather || intent.rainbow || intent.star) {
-        const [st] = await db.select().from(schema.worldState).limit(1);
+        const st = await loadWorld(db);
         const overrideSet =
           !!st?.weatherOverride && ["sunny", "rain", "snow"].includes(st.weatherOverride);
         if (st && !overrideSet) {
@@ -14262,10 +22299,7 @@ export const Actions = {
             dirty = true;
           }
           if (dirty) {
-            await db
-              .update(schema.worldState)
-              .set({ miscState: JSON.stringify(misc) })
-              .where(eq(schema.worldState.id, 1));
+            await patchWorld(db, { misc });
           }
         }
       }
@@ -14303,14 +22337,14 @@ export const Actions = {
       }
       let activityTick: TickResult | null = null;
       if (intent.activity && activityAllowed && !isWorkRequest) {
-        activityTick = await runTick(ctx, db, {
+        activityTick = await runTickLocked(ctx, db, {
           localHour: args.localHour,
           localDate: args.localDate,
           forceKind: intent.activity,
           forceNatural: intent.activity === "fishing",
         });
       }
-      const tick = await runTick(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
       const allNewEvents = [...(activityTick?.newEvents ?? []), ...tick.newEvents];
       // A spin ask files under the diary kind "weave" (its entries
       // are the chain's 糸紡ぎ / 繊維あつめ records); prefer the
@@ -14319,7 +22353,9 @@ export const Actions = {
         ? intent.activity === "spin"
           ? (allNewEvents.find((e) => e.kind === "weave" && e.title.includes("糸紡ぎ")) ??
             allNewEvents.find((e) => e.kind === "weave"))
-          : allNewEvents.find((e) => e.kind === intent.activity)
+          : intent.activity.startsWith("brew")
+            ? allNewEvents.find((e) => e.kind === "brew")
+            : allNewEvents.find((e) => e.kind === intent.activity)
         : undefined;
       const rainbowFired = rainbowWished && allNewEvents.some((e) => e.kind === "rainbow");
       const starFired = starWished && allNewEvents.some((e) => e.kind === "shootingstar");
@@ -14340,6 +22376,7 @@ export const Actions = {
               !tick.collapsed.some((c) => c.id === r.id) &&
               !tick.morningSleepers.includes(r.id) &&
               !tick.napping.includes(r.id) &&
+              !tick.resting.includes(r.id) &&
               !(tick.phase === "night" && !tick.owls.includes(r.id) && !tick.startled.includes(r.id)),
           )
           .map((r) => r.id);
@@ -14347,14 +22384,11 @@ export const Actions = {
           if (tick.phase === "night") {
             const startledToBed = awakeIds.filter((id) => tick.startled.includes(id));
             if (startledToBed.length > 0) {
-              const [st] = await db.select().from(schema.worldState).limit(1);
+              const st = await loadWorld(db);
               if (st) {
                 const misc = parseMisc(st.miscState);
                 misc.startled = misc.startled.filter((s) => !startledToBed.includes(s.id));
-                await db
-                  .update(schema.worldState)
-                  .set({ miscState: JSON.stringify(misc) })
-                  .where(eq(schema.worldState.id, 1));
+                await patchWorld(db, { misc });
               }
             }
             const owlsToBed = awakeIds.filter((id) => tick.owls.includes(id));
@@ -14365,7 +22399,7 @@ export const Actions = {
               });
             }
           } else {
-            const [st] = await db.select().from(schema.worldState).limit(1);
+            const st = await loadWorld(db);
             if (st) {
               const misc = parseMisc(st.miscState);
               const nowMs = Date.now();
@@ -14373,10 +22407,37 @@ export const Actions = {
               misc.napIds = [...new Set([...live, ...awakeIds])];
               misc.napUntil = Math.max(misc.napUntil > nowMs ? misc.napUntil : 0, nowMs + 30 * 60_000);
               misc.napDay = args.localDate;
-              await db
-                .update(schema.worldState)
-                .set({ miscState: JSON.stringify(misc) })
-                .where(eq(schema.worldState.id, 1));
+              // The naps start HERE, where the scene says they do —
+              // so any outing span still running for a new napper
+              // ends now (the same claim talkToCharacter's sleep
+              // directive and the carry directive make). While an
+              // outing lived, locateResident kept placing them
+              // outdoors, and a wet-day nap "taken at home" was
+              // judged as sleeping out in the rain / snow.
+              misc.outings = misc.outings.filter((o) => !awakeIds.includes(o.id));
+              // On a wet day with a roof standing, each new nap is
+              // sheltered from its very first moment: a napShelter
+              // span pins the place under the roof in state, so the
+              // scene, the chill judgement and the rescue blocks
+              // all agree the nappers are inside.
+              if (
+                (tick.weather === "rain" || tick.weather === "snow") &&
+                (buildUnlocked(tick.buildStage, "house") || buildUnlocked(tick.buildStage, "bonfire"))
+              ) {
+                misc.napShelter = misc.napShelter.filter((s) => !awakeIds.includes(s.id));
+                for (const id of awakeIds) misc.napShelter.push({ id, untilMs: misc.napUntil });
+              }
+              await patchWorld(db, { misc });
+            }
+            // An evening みんな寝なさい (17:00 on) also steers
+            // tonight's roll for everyone put down, so none of them
+            // is picked as a night owl when 22:00 comes — the
+            // explicit instruction outranks the lottery.
+            if (args.localHour >= 17) {
+              await applyTonight(db, args.localDate, args.localHour, {
+                addSleeps: awakeIds,
+                buildStage: tick.buildStage,
+              });
             }
           }
           directiveSlept.push(...awakeIds);
@@ -14395,9 +22456,79 @@ export const Actions = {
         !(tick.phase === "night" && !tick.owls.includes(id) && !tick.startled.includes(id)) &&
         !tick.morningSleepers.includes(id) &&
         !directiveSlept.includes(id) &&
-        !tick.collapsed.some((c) => c.id === id);
+        !tick.collapsed.some((c) => c.id === id) &&
+        // Napping / resting at home are asleep for this purpose too —
+        // the work-crew block below relies on it ("`up` already leaves
+        // out … the napping"), and dailyMoment's isUp excludes both.
+        // Without this a napper was drafted onto a crew with a live
+        // nap, and a resident resting at home was pulled out of it.
+        !tick.napping.includes(id) &&
+        !tick.resting.includes(id);
       const up = tick.residents.filter((r) => isUp(r.id));
       const sleepers = tick.residents.filter((r) => !isUp(r.id));
+
+      // --- go inside （おうちに入って）: a clear go-inside
+      // instruction to the garden is a directive too, not a wish:
+      // everyone genuinely awake goes under the roof for real —
+      // an indoors span each, ending any outing / thrown-out span
+      // — and stays there, awake. A resident named in the prompt
+      // narrows it to them. `up` already leaves out everyone the
+      // sleep directive above put to bed, so a prompt carrying
+      // both instructions sleeps them instead (sleep wins). The
+      // destination follows the carry rule: the house once it
+      // stands, the tent before it, and with no roof there is
+      // nowhere to enter — stated in the facts below, never acted
+      // out. Residents already under the roof do not move; the
+      // facts name only who really went in.
+      const directiveEntered: string[] = [];
+      const enteredAlreadyIn: string[] = [];
+      let enterHomeNoRoof = false;
+      let enterHomeNobodyUp = false;
+      let enterHomeDest: SleepSpot | null = null;
+      if (intent.enterHome) {
+        enterHomeDest = buildUnlocked(tick.buildStage, "house")
+          ? "indoor"
+          : buildUnlocked(tick.buildStage, "bonfire")
+            ? "tent"
+            : null;
+        if (!enterHomeDest) {
+          enterHomeNoRoof = true;
+        } else {
+          const dest: SleepSpot = enterHomeDest;
+          const named = RESIDENT_IDS.filter((id) => args.prompt.includes(NAMES[id]));
+          const pool = named.length > 0 ? up.filter((r) => (named as string[]).includes(r.id)) : up;
+          if (pool.length === 0) enterHomeNobodyUp = true;
+          const movers = pool.filter((r) => tickLocOf(tick, args.localDate, r.id) !== dest);
+          for (const r of pool) {
+            if (!movers.some((m) => m.id === r.id)) enteredAlreadyIn.push(r.id);
+          }
+          if (movers.length > 0) {
+            const st = await loadWorld(db);
+            if (st) {
+              const misc = parseMisc(st.miscState);
+              const nowMs = Date.now();
+              let spotsPatch: string | undefined;
+              let spots: Record<string, SleepSpot> | null = null;
+              for (const r of movers) {
+                enterRoof(misc, r.id, nowMs);
+                // A startled mover was sitting up in tonight's
+                // bed: tonight's bed moves under the roof with
+                // them, so the sleeper-side reads agree.
+                if (tick.phase === "night" && tick.startled.includes(r.id)) {
+                  spots ??= parseJson<Record<string, SleepSpot>>(st.sleepSpots ?? "{}", {});
+                  spots[r.id] = dest;
+                }
+              }
+              if (spots) spotsPatch = JSON.stringify(spots);
+              await patchWorld(db, {
+                misc,
+                ...(spotsPatch ? { sleepSpots: spotsPatch } : {}),
+              });
+              directiveEntered.push(...movers.map((r) => r.id));
+            }
+          }
+        }
+      }
 
       // --- warmth delivery （湯たんぽ・毛布・温かいもの）: a wish to
       // warm the residents is a delivery, not an activity, and it
@@ -14418,7 +22549,7 @@ export const Actions = {
       let warmDelivered: { item: string; targets: ResidentRow[]; chillyCleared: string[] } | null = null;
       if (intent.warmItem) {
         const item = intent.warmItem;
-        const [wst] = await db.select().from(schema.worldState).limit(1);
+        const wst = await loadWorld(db);
         if (wst) {
           const wmisc = parseMisc(wst.miscState);
           const chillyIds = tick.residents
@@ -14443,10 +22574,7 @@ export const Actions = {
               await saveResident(db, r);
             }
           }
-          await db
-            .update(schema.worldState)
-            .set({ miscState: JSON.stringify(wmisc) })
-            .where(eq(schema.worldState.id, 1));
+          await patchWorld(db, { misc: wmisc });
           // The delivered thing stays in the world afterwards.
           await itemBoxAdd(db, item, { foundBy: "", foundWhere: "せんせいのお届け物" });
           for (const r of targets) {
@@ -14483,7 +22611,7 @@ export const Actions = {
       if (isWorkRequest && intent.activity && activityAllowed) {
         const gateBlocked = !!intent.gate && !buildUnlocked(tick.buildStage, intent.gate);
         if (!gateBlocked) {
-          const [jst] = await db.select().from(schema.worldState).limit(1);
+          const jst = await loadWorld(db);
           const jmisc = parseMisc(jst?.miscState);
           if (jmisc.workJob) {
             jobPending = jmisc.workJob;
@@ -14522,11 +22650,15 @@ export const Actions = {
                 const ex = jmisc.outings.find((o) => o.id === r.id);
                 if (ex) ex.untilMs = Math.max(ex.untilMs, job.dueAt);
                 else jmisc.outings.push({ id: r.id, untilMs: job.dueAt });
+                // Out with the crew: a live home rest (should one
+                // remain) ends here, with its grace and the roof's あったか.
+                if (jmisc.rests.some((s) => s.id === r.id && s.fromMs <= nowMs && nowMs < s.untilMs)) {
+                  leaveRoofForGarden(jmisc, r.id, nowMs);
+                }
+                // An indoors stay ends here too: they went out to work.
+                jmisc.indoors = jmisc.indoors.filter((s) => s.id !== r.id);
               }
-              await db
-                .update(schema.worldState)
-                .set({ miscState: JSON.stringify(jmisc) })
-                .where(eq(schema.worldState.id, 1));
+              await patchWorld(db, { misc: jmisc });
               jobStarted = job;
             }
           }
@@ -14545,6 +22677,38 @@ export const Actions = {
                 : `${tick.weather === "rain" ? "雨" : "雪"}が降っているが、まだ屋根がないので、大きな木の下で眠っている。`
               : ""
           }`,
+        );
+      }
+      if (enterHomeNoRoof) {
+        factLines.push(
+          "実際に起きたこと: せんせいは中へ入るよう言ったが、まだおうちもテントもなく入る先がないので、誰も中へは入らなかった。入ったとは絶対に書かず、入る先がないことが分かる反応にすること。",
+        );
+      } else if (directiveEntered.length > 0) {
+        const enteredNames = directiveEntered.map((id) => NAMES[id as ResidentId]).join("と");
+        const alreadyNames = enteredAlreadyIn.map((id) => NAMES[id as ResidentId]).join("と");
+        const destHome =
+          enterHomeDest === "indoor"
+            ? "おうち"
+            : tentTierOf(tick.kaitaku) === 0 && tick.kaitaku.cycle > 0
+              ? "仮小屋"
+              : "テント";
+        factLines.push(
+          `実際に起きたこと: せんせいの言葉で、${enteredNames}は本当に${destHome}の中へ入った（しばらく起きたまま、屋根の下で過ごす。眠ってはいない）。${alreadyNames ? `${alreadyNames}は、もともと${destHome}の中にいた。` : ""}中へ入ったのは${enteredNames}だけなので、それ以外の子が入ったとは書かない。`,
+        );
+      } else if (enteredAlreadyIn.length > 0) {
+        const alreadyNames = enteredAlreadyIn.map((id) => NAMES[id as ResidentId]).join("と");
+        const destHome =
+          enterHomeDest === "indoor"
+            ? "おうち"
+            : tentTierOf(tick.kaitaku) === 0 && tick.kaitaku.cycle > 0
+              ? "仮小屋"
+              : "テント";
+        factLines.push(
+          `実際に起きたこと: せんせいは中へ入るよう言ったが、${alreadyNames}はもともと全員${destHome}の中にいたので、何も変わらなかった。わざわざ入ったとは書かない。`,
+        );
+      } else if (enterHomeNobodyUp) {
+        factLines.push(
+          "実際に起きたこと: せんせいは中へ入るよう言ったが、起きている子がいなかったので、誰も中へは入らなかった。入ったとは書かない。",
         );
       }
       if (weatherChange) {
@@ -14614,12 +22778,24 @@ export const Actions = {
               ? "雪が積もっていないので、雪だるまは実際には作れなかった。作ったとは絶対に書かず、「雪が積もったら作ろう」という反応にすること。"
               : intent.activity === "craft"
                 ? "工作は実際には行われなかった（作れるものがもう無いか、材料が足りなかった）。何かを作ったとは書かず、次は何を作ろうか・材料を集めよう、という反応にすること。"
+                : intent.activity.startsWith("brew")
+                  ? intent.activity === "brew:barrel" && tick.kaitaku.brewBarrels >= brewMaxBarrels(tick.kaitaku)
+                    ? `醸造樽はもう${brewMaxBarrels(tick.kaitaku)}つ立っていて（上限）、新しい樽は実際には作らなかった。状態は何も変わっていない。作ったとは書かず、「もう${brewMaxBarrels(tick.kaitaku)}つある」ことが分かる反応にすること。`
+                    : tick.kaitaku.brewBarrels <= 0
+                      ? "醸造樽はまだなく、材料（木材10・粘土2）が足りないか作り手が眠っていて、実際には作れなかった。作った・仕込んだとは書かず、材料を集めようという反応にすること。"
+                      : tick.kaitaku.brews.length >= tick.kaitaku.brewBarrels
+                        ? `醸造樽は全部で${tick.kaitaku.brewBarrels}つあり、今はどれも発酵中（${tick.kaitaku.brews.map((b) => BREW_META[b.drink as BrewDrink]?.name ?? "飲み物").join("・")}、完成は明日）で、新しい仕込みは実際には行われなかった。仕込んだとは書かず、発酵の様子を気にする反応にすること。`
+                        : "醸造の材料が足りなくて、仕込みは実際には行われなかった（ビールには畑の麦が2つ、栄養ドリンクには採集した山菜や木の実が2つ要る）。仕込んだとは書かず、材料を集めようという反応にすること。"
                 : intent.activity === "fortune"
                   ? "占いは実際には行われなかった（ノクスが眠っている等）。占いの結果が出たとは書かず、そのことが分かる反応にすること。"
                   : tick.phase === "night"
                     ? `夜なので「${intent.activityLabel}」は実際には行われなかった。行われたとは書かない。`
                     : intent.activity === "building" && tick.buildStage >= activeProjects().length
-                      ? "作るものはもう全部完成しているので、工事は行われなかった。そのことが分かる反応にすること。"
+                      ? tick.kaitaku.lifeCurrent
+                        ? "暮らしの工事は実際には進まなかった（作業できる状況ではなかった）。進んだ・完成したとは書かない。"
+                        : tick.kaitaku.lifeProposals.length > 0
+                          ? "開拓の工事は全部完成していて、いま建てている暮らしの工事はまだない（住民の提案は出ているけれど、採用はされていない）。工事をしたとは書かず、提案の中から作りたいものを選ぼう、という反応にすること。"
+                          : "作るものはもう全部完成しているので、工事は行われなかった。そのことが分かる反応にすること。"
                       : `「${intent.activityLabel}」は、条件が合わず実際には行われなかった。行われたとは書かず、誘ったのに今はできなかった、という反応にすること。`;
         factLines.push(`実際に起きたこと: ${reason}`);
       }
@@ -14656,6 +22832,12 @@ export const Actions = {
       let factNote = factLines.join("\n");
       // (Who is genuinely up was computed before the facts — the
       // work-job block casts its crew from the same `up` list.)
+      // The sky and season in force, appended to the 時間帯 line of
+      // both scene prompts below (the same shape as the other
+      // generation paths). Without it the narrator only knew 「昼」
+      // and on a snowy winter day wrote 「ぽかぽかした草の上」.
+      // tick.weather already reflects a sky wish made by this prompt.
+      const skyNote = `・天気: ${WEATHER_LABEL[tick.weather]}・季節: ${seasonOf(args.localDate)}（地の文やセリフは、この天気・季節と矛盾する描写をしないこと）`;
 
       // Worn out and left behind: the activity really went out, but
       // a resident whose energy is nearly gone did not — their body
@@ -14676,7 +22858,7 @@ export const Actions = {
       // behind answers in the worn-out vein even in the fallback.
       const replyLineFor = (r: ResidentRow): Line =>
         tooTired.some((t) => t.id === r.id)
-          ? { speaker: r.id, text: EXHAUSTED_FALLBACKS[r.id as ResidentId] }
+          ? { speaker: r.id, text: pickLine(EXHAUSTED_FALLBACKS[r.id as ResidentId]) }
           : {
               speaker: r.id,
               text: r.id === "mozuku" ? "なになに、今のすごくない！？" : "…なにかが、変わった気がする。",
@@ -14761,11 +22943,16 @@ export const Actions = {
                     lines: genericLines,
                   };
         const memBlock = await memoryContextBlock(db, cast.map((r) => r.id));
-        const out = await genDialogue(
-          ctx,
-          "あなたは小さな箱庭の世界の語り手です。日本語で、キャラの口調を守りながら、短い情景（会話2〜4行）で世界の反応を書いてください。",
-          `登場キャラ:\n${personaBlock(cast.map((r) => r.id))}\n\n今の状態:\n${cast.map(statLine).join("\n")}\n時間帯: ${PHASE_LABEL[tick.phase]}${factNote ? `\n${factNote}` : ""}${memBlock ? `\n${memBlock}` : ""}\n\n庭を見守るせんせいが世界に投げかけた: 「${args.prompt}」\nこれを受けて庭で起きた小さな出来事と、キャラたちの反応を書いてください。speakerにはキャラのidを使ってください。`,
-          fallback,
+        // What the prompt caused is already in the world; the scene
+        // is generated outside the world lock and filed (with its
+        // small mood lift) on the way back in.
+        const out = await generateOutsideWorldLock(ctx, db, tick.residents, () =>
+          genDialogue(
+            ctx,
+            "あなたは小さな箱庭の世界の語り手です。日本語で、キャラの口調を守りながら、短い情景（会話2〜4行）で世界の反応を書いてください。",
+            `登場キャラ:\n${personaBlock(cast.map((r) => r.id))}\n\n今の状態:\n${cast.map(statLine).join("\n")}\n時間帯: ${PHASE_LABEL[tick.phase]}${skyNote}${factNote ? `\n${factNote}` : ""}${memBlock ? `\n${memBlock}` : ""}\n\n庭を見守るせんせいが世界に投げかけた: 「${args.prompt}」\nこれを受けて庭で起きた小さな出来事と、キャラたちの反応を書いてください。speakerにはキャラのidを使ってください。`,
+            fallback,
+          ),
         );
         const entry = await updateLog(db, reservedEntry.id, out.narration, [
           { speaker: "sensei", text: args.prompt },
@@ -14794,7 +22981,7 @@ export const Actions = {
         woken = judge.everyone ? wakeable : wakeable.length > 0 ? [pick(wakeable)] : [];
         if (woken.length > 0) {
           const nowMs = Date.now();
-          const [st] = await db.select().from(schema.worldState).limit(1);
+          const st = await loadWorld(db);
           const misc = parseMisc(st?.miscState);
           if (tick.phase === "night") {
             for (const r of woken) {
@@ -14811,10 +22998,7 @@ export const Actions = {
               if (!misc.fxAlarm.ids.includes(r.id)) misc.fxAlarm.ids.push(r.id);
             }
           }
-          await db
-            .update(schema.worldState)
-            .set({ miscState: JSON.stringify(misc) })
-            .where(eq(schema.worldState.id, 1));
+          await patchWorld(db, { misc });
         }
       }
       const stillAsleep = sleepers.filter((r) => !woken.includes(r));
@@ -14868,7 +23052,7 @@ export const Actions = {
               lines: [
                 ...woken.slice(0, 2).map((r) => ({
                   speaker: r.id,
-                  text: STARTLED_FALLBACKS[r.id as ResidentId],
+                  text: pickLine(STARTLED_FALLBACKS[r.id as ResidentId]),
                 })),
                 ...up.slice(0, 1).map((r) => ({
                   speaker: r.id,
@@ -14883,7 +23067,7 @@ export const Actions = {
                   ...speakers.slice(0, 2).map(replyLineFor),
                   ...murmurers.slice(0, 1).map((r) => ({
                     speaker: r.id,
-                    text: TOUCH_FALLBACKS[r.id as ResidentId].sleepyTouch,
+                    text: pickLine(TOUCH_FALLBACKS[r.id as ResidentId].sleepyTouch),
                   })),
                 ],
               }
@@ -14891,7 +23075,7 @@ export const Actions = {
                 narration: `庭に「${args.prompt}」の気配が満ちた。みんなは気づかず、すやすや眠っている。`,
                 lines: murmurers.slice(0, 2).map((r) => ({
                   speaker: r.id,
-                  text: TOUCH_FALLBACKS[r.id as ResidentId].sleepyTouch,
+                  text: pickLine(TOUCH_FALLBACKS[r.id as ResidentId].sleepyTouch),
                 })),
               };
 
@@ -14914,11 +23098,15 @@ export const Actions = {
       }
 
       const memBlock = await memoryContextBlock(db, cast.map((r) => r.id));
-      const out = await genDialogue(
-        ctx,
-        "あなたは小さな箱庭の世界の語り手です。日本語で、キャラの口調を守りながら、短い情景（会話2〜4行）で世界の反応を書いてください。",
-        `登場キャラ:\n${personaBlock(cast.map((r) => r.id))}\n\n今の状態:\n${cast.map(statLine).join("\n")}\n時間帯: ${PHASE_LABEL[tick.phase]}\n${sleepNote}${factNote ? `\n${factNote}` : ""}${memBlock ? `\n${memBlock}` : ""}\n\n庭を見守るせんせいが世界に投げかけた: 「${args.prompt}」\nこれを受けて庭で起きた小さな出来事と、キャラたちの反応を書いてください。speakerにはキャラのidを使ってください。`,
-        fallback,
+      // Same two steps as the nobody-asleep branch: the waking is
+      // already state; the scene is generated outside the world lock.
+      const out = await generateOutsideWorldLock(ctx, db, tick.residents, () =>
+        genDialogue(
+          ctx,
+          "あなたは小さな箱庭の世界の語り手です。日本語で、キャラの口調を守りながら、短い情景（会話2〜4行）で世界の反応を書いてください。",
+          `登場キャラ:\n${personaBlock(cast.map((r) => r.id))}\n\n今の状態:\n${cast.map(statLine).join("\n")}\n時間帯: ${PHASE_LABEL[tick.phase]}${skyNote}\n${sleepNote}${factNote ? `\n${factNote}` : ""}${memBlock ? `\n${memBlock}` : ""}\n\n庭を見守るせんせいが世界に投げかけた: 「${args.prompt}」\nこれを受けて庭で起きた小さな出来事と、キャラたちの反応を書いてください。speakerにはキャラのidを使ってください。`,
+          fallback,
+        ),
       );
 
       const entry = await updateLog(db, reservedEntry.id, out.narration, [
@@ -14966,7 +23154,7 @@ export const Actions = {
       let localDate = args.localDate;
       if (localHour === undefined || localDate === undefined) {
         await ensureSeeded(db);
-        const [st] = await db.select().from(schema.worldState).limit(1);
+        const st = await loadWorld(db);
         const learnedShift = parseMisc(st?.miscState).wallShiftMs;
         if (learnedShift !== null) {
           const wall = new Date(Date.now() + learnedShift);
@@ -14978,7 +23166,7 @@ export const Actions = {
           localHour = localHour ?? 14;
         }
       }
-      const tick = await runTick(ctx, db, {
+      const tick = await runTickLocked(ctx, db, {
         localHour,
         localMinute,
         localDate,
@@ -14989,7 +23177,7 @@ export const Actions = {
       // didn't already include a building session, run one.
       let buildStageNow = tick.buildStage;
       if (buildStageNow < activeProjects().length && !tick.newEvents.some((e) => e.kind === "building")) {
-        const tick2 = await runTick(ctx, db, {
+        const tick2 = await runTickLocked(ctx, db, {
           localHour,
           localMinute,
           localDate,
@@ -15007,7 +23195,7 @@ export const Actions = {
         Math.random() < 0.5
       ) {
         const playKind = hashStr(localDate) % 2 === 0 ? "hideandseek" : "tag";
-        const tickPlay = await runTick(ctx, db, {
+        const tickPlay = await runTickLocked(ctx, db, {
           localHour,
           localMinute,
           localDate,
@@ -15033,7 +23221,7 @@ export const Actions = {
                 ? "asleep"
                 : "awake";
         const locOfId = (id: string): SleepSpot => tickLocOf(tick, localDate, id);
-        const isUp = (id: string) => stateOf(id) !== "asleep" && !tick.napping.includes(id);
+        const isUp = (id: string) => stateOf(id) !== "asleep" && !tick.napping.includes(id) && !tick.resting.includes(id);
         const availConv = CONVERSATIONS.filter((c, i) => {
           if (buildStageNow < (CONV_MIN_STAGE[i] ?? 0)) return false;
           const speakers = [...new Set(c.lines.map((l) => l[0]))];
@@ -15060,17 +23248,21 @@ export const Actions = {
               : locOfId(speakers[0] as string) === "indoor"
                 ? "おうちの中"
                 : "広場";
-          const out = await genEventDialogue(ctx, {
-            participants: parts.length > 0 ? parts : tick.residents.slice(0, 2),
-            situation: `${place}での日常のおしゃべり。テーマは「${c.title}」。参加者の今の気分やお腹の具合も、さりげなく会話ににじませて。`,
-            weather: tick.weather,
-            phase: tick.phase,
-            affinityNote: pairNote,
-            fallback: {
-              narration: "",
-              lines: c.lines.map(([speaker, text]) => ({ speaker, text })),
-            },
-          });
+          // Nothing but the diary entry follows: generated outside
+          // the world lock.
+          const out = await outsideWorldLock(ctx, () =>
+            genEventDialogue(ctx, {
+              participants: parts.length > 0 ? parts : tick.residents.slice(0, 2),
+              situation: `${place}での日常のおしゃべり。テーマは「${c.title}」。参加者の今の気分やお腹の具合も、さりげなく会話ににじませて。`,
+              weather: tick.weather,
+              phase: tick.phase,
+              affinityNote: pairNote,
+              fallback: {
+                narration: "",
+                lines: c.lines.map(([speaker, text]) => ({ speaker, text })),
+              },
+            }),
+          );
           await addLog(db, "conversation", c.title, out.narration, out.lines, speakers);
           added = 1;
         } else {
@@ -15089,16 +23281,18 @@ export const Actions = {
             const [loc, members] = biggest;
             const place = loc === "tent" ? "テントの中" : loc === "indoor" ? "おうちの中" : "広場";
             const cast = members.slice(0, 3);
-            const out = await genEventDialogue(ctx, {
-              participants: cast,
-              situation: `${place}での日常のおしゃべり。テーマは「今日の${place === "広場" ? "庭" : "様子"}」。参加者の今の気分やお腹の具合も、さりげなく会話ににじませて。`,
-              weather: tick.weather,
-              phase: tick.phase,
-              fallback: {
-                narration: `${place}で、${cast.map((r) => NAMES[r.id as ResidentId]).join("と")}がのんびりおしゃべりしていた。`,
-                lines: [],
-              },
-            });
+            const out = await outsideWorldLock(ctx, () =>
+              genEventDialogue(ctx, {
+                participants: cast,
+                situation: `${place}での日常のおしゃべり。テーマは「今日の${place === "広場" ? "庭" : "様子"}」。参加者の今の気分やお腹の具合も、さりげなく会話ににじませて。`,
+                weather: tick.weather,
+                phase: tick.phase,
+                fallback: {
+                  narration: `${place}で、${cast.map((r) => NAMES[r.id as ResidentId]).join("と")}がのんびりおしゃべりしていた。`,
+                  lines: [],
+                },
+              }),
+            );
             await addLog(db, "conversation", "今日のおしゃべり", out.narration, out.lines, cast.map((r) => r.id));
             added = 1;
           }
@@ -15127,7 +23321,7 @@ export const Actions = {
       requireOwner(ctx);
       ctx = withHandlerInferenceTimeout(ctx);
       const db = ctx.db<typeof schema>();
-      const tick = await runTick(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
       if (!buildUnlocked(tick.buildStage, "farm")) {
         throw new Error("畑はまだありません（「畑」の建築が完成すると使えます）");
       }
@@ -15175,11 +23369,16 @@ export const Actions = {
         fallbackLine = `水やりありがとう！${plot.cropName}、ぐんぐん育ちそう。`;
       }
 
-      const out = await genDialogue(
-        ctx,
-        "あなたは小さな箱庭で暮らすちびキャラたちの会話を書く作家です。日本語で、キャラの口調と性格を厳密に守って、短い反応を1行だけ書いてください。",
-        `登場キャラ:\n${personaBlock([watcher.id])}\n\n今の状態:\n${statLine(watcher)}\n時間帯: ${PHASE_LABEL[tick.phase]}・天気: ${WEATHER_LABEL[tick.weather]}\n\n場面: ${situation}`,
-        { narration: "", lines: [{ speaker: watcher.id, text: fallbackLine }] },
+      // The plot, the pantry and the diary are already written and
+      // nothing is written after the line: generated outside the
+      // world lock.
+      const out = await outsideWorldLock(ctx, () =>
+        genDialogue(
+          ctx,
+          "あなたは小さな箱庭で暮らすちびキャラたちの会話を書く作家です。日本語で、キャラの口調と性格を厳密に守って、短い反応を1行だけ書いてください。",
+          `登場キャラ:\n${personaBlock([watcher.id])}\n\n今の状態:\n${statLine(watcher)}\n時間帯: ${PHASE_LABEL[tick.phase]}・天気: ${WEATHER_LABEL[tick.weather]}\n\n場面: ${situation}`,
+          { narration: "", lines: [{ speaker: watcher.id, text: fallbackLine }] },
+        ),
       );
       const line = out.lines.find((l) => l.speaker === watcher.id) ?? out.lines[0];
       ctx.invalidateQueries();
@@ -15188,10 +23387,10 @@ export const Actions = {
   }),
 
   towerEvent: defineAction({
-    description: "Reports a resident tower (shoulder-ride stack) formed or collapsed in the garden: forming logs a diary entry, collapsing makes everyone dizzy in the record, saves a memory, and returns a generated reaction line.",
+    description: "Reports a resident tower (shoulder-ride stack, up to 5 high) formed or collapsed in the garden: forming logs a diary entry — and from 3 high up, returns the bottom resident's generated complaint about the weight — while collapsing makes everyone dizzy in the record, saves a memory, and returns a generated reaction line.",
     request: z.object({
       kind: z.enum(["form", "collapse"]),
-      memberIds: z.array(z.enum(RESIDENT_IDS)).min(2).max(3),
+      memberIds: z.array(z.enum(RESIDENT_IDS)).min(2).max(5),
       localHour: z.number().int().min(0).max(23),
       localDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
     }),
@@ -15200,7 +23399,7 @@ export const Actions = {
       requireOwner(ctx);
       ctx = withHandlerInferenceTimeout(ctx);
       const db = ctx.db<typeof schema>();
-      const tick = await runTick(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
       const members = args.memberIds
         .map((id) => tick.residents.find((r) => r.id === id))
         .filter((r): r is ResidentRow => !!r);
@@ -15213,28 +23412,67 @@ export const Actions = {
           lastTowerFormAt = Date.now();
           await addLog(
             db, "tower", "肩車タワー！",
-            `${names}が重なって、小さなタワーになった。下の子はそろそろ歩き、上ではしゃいでいる。`,
+            members.length >= 4
+              ? `${names}が重なって、なんと${members.length}人のタワーになった！一番下の子は重さにふらふら、上ではしゃいでいる。`
+              : `${names}が重なって、小さなタワーになった。下の子はそろそろ歩き、上ではしゃいでいる。`,
             [], members.map((r) => r.id),
           );
         }
-        for (const r of members) { r.mood = clamp(r.mood + 3); await saveResident(db, r); }
+        // The fun is graded by depth (members are base-first): the
+        // top rides free and loves it, every rider above costs the
+        // ones below a point of it, and the base of a tall tower —
+        // carrying three or four — ends up slightly worse off and
+        // a little tired for their trouble.
+        for (const [i, r] of members.entries()) {
+          const above = members.length - 1 - i;
+          r.mood = clamp(r.mood + 3 - above);
+          if (above >= 3) r.energy = clamp(r.energy - 2);
+          await saveResident(db, r);
+        }
+        // From 3 high up, the bottom of the stack feels every gram:
+        // the base gets a generated grumble about the weight (the
+        // taller the tower, the more desperate), which the client
+        // shows as the base's bubble. A 2-high ride is still light
+        // enough that nobody complains.
+        const base = members[0];
+        if (base && members.length >= 3) {
+          const hard = members.length >= 4;
+          const fallbackText = pickLine((hard ? TOWER_BASE_HARD_FALLBACKS : TOWER_BASE_FALLBACKS)[base.id as ResidentId]);
+          const above = members.slice(1).map((r) => NAMES[r.id as ResidentId]).join("と");
+          const out = await outsideWorldLock(ctx, () =>
+            genDialogue(
+              ctx,
+              "あなたは小さな箱庭で暮らすちびキャラたちの会話を書く作家です。日本語で、キャラの口調と性格を厳密に守って、短い反応を1行だけ書いてください。",
+              `登場キャラ:\n${personaBlock([base.id])}\n\n今の状態:\n${statLine(base)}\n時間帯: ${PHASE_LABEL[tick.phase]}・天気: ${WEATHER_LABEL[tick.weather]}\n\n場面: 肩車タワーの一番下で、頭の上に${above}の${members.length - 1}人を乗せて支えている場面。${hard ? "もう限界に近くて、重さに悲鳴まじりの文句になっている。" : "重さにふらつきながら、文句を言っている。"}楽しさも少し残る、可愛い不満の一言にすること。\n${NAMES[base.id as ResidentId]}の反応を1行だけ書いてください。speakerにはキャラのidを使ってください。`,
+              { narration: "", lines: [{ speaker: base.id, text: fallbackText }] },
+            ),
+          );
+          const line = out.lines.find((l) => l.speaker === base.id) ?? out.lines[0];
+          ctx.invalidateQueries();
+          return { ok: true as const, line: line?.text ?? fallbackText, speaker: base.id };
+        }
         ctx.invalidateQueries();
         return { ok: true as const, line: "", speaker: speaker.id };
       }
 
-      const out = await genEventDialogue(ctx, {
-        participants: members,
-        situation: `肩車タワーが崩れて、${names}がみんな目を回してしまった場面。痛がるより笑いが勝つ、大騒ぎの一言ずつを2〜3行。`,
-        phase: tick.phase,
-        weather: tick.weather,
-        fallback: {
-          narration: `タワーがぐらりと傾いて、どさっと崩れた！${names}はみんな目を回している。`,
-          lines: [
-            { speaker: speaker.id, text: "うぅ…星がぐるぐる回ってる…でも楽しかった！" },
-            { speaker: members[0]?.id ?? speaker.id, text: "下で支えるの、重かったけど…もう一回やる？" },
-          ],
-        },
-      });
+      // Generated outside the world lock; the diary entry, the album
+      // memory and the small mood dip are written on the way back in
+      // (rows rebased, see generateOutsideWorldLock).
+      const out = await generateOutsideWorldLock(ctx, db, tick.residents, () =>
+        genEventDialogue(ctx, {
+          participants: members,
+          situation: `肩車タワーが崩れて、${names}がみんな目を回してしまった場面。痛がるより笑いが勝つ、大騒ぎの一言ずつを2〜3行。`,
+          phase: tick.phase,
+          weather: tick.weather,
+          fallback: {
+            narration: `タワーがぐらりと傾いて、どさっと崩れた！${names}はみんな目を回している。`,
+            lines: [
+              { speaker: speaker.id, text: "うぅ…星がぐるぐる回ってる…でも楽しかった！" },
+              { speaker: members[0]?.id ?? speaker.id, text: "下で支えるの、重かったけど…もう一回やる？" },
+            ],
+          },
+        }),
+      );
       await addLog(db, "tower", "タワー崩壊！", out.narration, out.lines, members.map((r) => r.id));
       await addMemory(
         db, "tower", "タワー崩壊！",
@@ -15243,7 +23481,14 @@ export const Actions = {
         tick.weather, tick.phase,
         { stage: gidOf(tick.buildStage), location: "outdoor" },
       );
-      for (const r of members) { r.mood = clamp(r.mood - 2); await saveResident(db, r); }
+      // The tumble costs the lower members more, too: they took
+      // the whole stack's weight on the way down (members are
+      // base-first, so the dip deepens toward index 0).
+      for (const [i, r] of members.entries()) {
+        const above = members.length - 1 - i;
+        r.mood = clamp(r.mood - 2 - Math.floor(above / 2));
+        await saveResident(db, r);
+      }
       const first = out.lines[0];
       ctx.invalidateQueries();
       return { ok: true as const, line: first?.text ?? "", speaker: first?.speaker ?? speaker.id };
@@ -15251,7 +23496,7 @@ export const Actions = {
   }),
 
   buildCheer: defineAction({
-    description: "The user taps the construction site to cheer the builders on: small build progress (+5%), one generated worker reaction line, and a throttled diary entry. Completing a project fires its celebration and files a memory.",
+    description: "The user taps the construction site to cheer the builders on: small build progress (+5%), one generated worker reaction line, and a throttled diary entry. Completing a project fires its celebration and files a memory — on a frontier land the stage only advances once the next stage's painting is adopted and measured (the transition gate), so the celebration waits with it.",
     request: z.object({
       localHour: z.number().int().min(0).max(23),
       localDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
@@ -15268,7 +23513,7 @@ export const Actions = {
       requireOwner(ctx);
       ctx = withHandlerInferenceTimeout(ctx);
       const db = ctx.db<typeof schema>();
-      const tick = await runTick(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
       const awake = tick.residents.filter(
         (r) =>
           !(tick.phase === "night" && !tick.owls.includes(r.id) && !tick.startled.includes(r.id)) &&
@@ -15292,7 +23537,11 @@ export const Actions = {
         cast = [...byLoc.values()].sort((a, b) => b.length - a.length)[0] ?? awake;
       }
       if (cast.length === 0) cast = tick.residents;
-      if (tick.buildStage >= activeProjects().length) {
+      // 暮らしの工事: on a completed land with an adopted life work,
+      // the cheer lands on that work instead (applyBuildProgress
+      // delegates to it).
+      const lifeDefNow = tick.kaitaku.lifeCurrent ? lifeDef(tick.kaitaku.lifeCurrent.key) : undefined;
+      if (tick.buildStage >= activeProjects().length && !lifeDefNow) {
         return {
           ok: true as const,
           line: "もう全部完成してるよー！見て見て、この庭ぜんぶ、みんなで作ったんだよ！",
@@ -15302,26 +23551,335 @@ export const Actions = {
           completedName: null,
         };
       }
-      const project = activeProjects()[tick.buildStage] as BuildProject;
+      const project = lifeDefNow
+        ? ({ key: lifeDefNow.key, name: lifeDefNow.name, emoji: lifeDefNow.emoji, desc: lifeDefNow.desc, spot: "plaza" } as BuildProject)
+        : (activeProjects()[tick.buildStage] as BuildProject);
       const done = await applyBuildProgress(ctx, db, 5, cast, tick.phase, tick.weather, args.localDate);
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      const st = await loadWorld(db);
       const stage = st?.buildStage ?? tick.buildStage;
-      const progress = st?.buildProgress ?? tick.buildProgress;
+      const progress = lifeDefNow
+        ? done
+          ? 100
+          : ((await loadKaitaku(db)).lifeCurrent?.progress ?? 0)
+        : (st?.buildProgress ?? tick.buildProgress);
       const worker = cast[Math.floor(Math.random() * cast.length)] as ResidentRow;
-      const out = await genDialogue(
-        ctx,
-        "あなたは小さな箱庭で暮らすちびキャラたちの会話を書く作家です。日本語で、キャラの口調と性格を厳密に守って、短い反応を1行だけ書いてください。",
-        `登場キャラ:\n${personaBlock([worker.id])}\n\n今の状態:\n${statLine(worker)}\n時間帯: ${PHASE_LABEL[tick.phase]}\n\n場面: 「${project.name}」の工事現場を、庭を見守るせんせいがタップして応援してくれた。${NAMES[worker.id as ResidentId]}の、嬉しくてやる気の出る一言を1行だけ。`,
-        { narration: "", lines: [{ speaker: worker.id, text: CHEER_FALLBACKS[worker.id as ResidentId] }] },
+      // The progress is already applied; only the throttled diary
+      // entry follows the line, so it is generated outside the world
+      // lock.
+      const out = await outsideWorldLock(ctx, () =>
+        genDialogue(
+          ctx,
+          "あなたは小さな箱庭で暮らすちびキャラたちの会話を書く作家です。日本語で、キャラの口調と性格を厳密に守って、短い反応を1行だけ書いてください。",
+          `登場キャラ:\n${personaBlock([worker.id])}\n\n今の状態:\n${statLine(worker)}\n時間帯: ${PHASE_LABEL[tick.phase]}\n\n場面: 「${project.name}」の工事現場を、庭を見守るせんせいがタップして応援してくれた。${NAMES[worker.id as ResidentId]}の、嬉しくてやる気の出る一言を1行だけ。`,
+          { narration: "", lines: [{ speaker: worker.id, text: pickLine(CHEER_FALLBACKS[worker.id as ResidentId]) }] },
+        ),
       );
       const line = out.lines.find((l) => l.speaker === worker.id) ?? out.lines[0];
-      const text = line?.text ?? CHEER_FALLBACKS[worker.id as ResidentId];
+      const text = line?.text ?? pickLine(CHEER_FALLBACKS[worker.id as ResidentId]);
       if (!done && Date.now() - lastCheerLogAt > 30_000) {
         lastCheerLogAt = Date.now();
         await addLog(db, "building", `応援：${project.name}の工事`, "", [{ speaker: worker.id, text }], [worker.id]);
       }
       ctx.invalidateQueries();
       return { ok: true as const, line: text, speaker: worker.id, stage, progress, completedName: done?.name ?? null };
+    },
+  }),
+
+  // おうちボタン (せんせい, 2026-12-11): one press sends ONE
+  // resident home — みんなじゃなくて一人ずつ. The named resident, if
+  // up, suddenly wants to go home and walks in themselves (an
+  // indoors span, awake under the roof — the enter machinery); if
+  // asleep or collapsed wherever they are, they are carried home
+  // still asleep, by an awake friend when one is up (the carry
+  // machinery: sleepSpots rewritten / napShelter span / collapse
+  // span gains its carrier), and by せんせい's own hands when
+  // nobody is up to carry them (carriedBy "sensei" on a collapse
+  // span). Only the named resident changes where they live: a
+  // friend who carries them in is a helper, not a second
+  // homecoming — their own place (outside, or already under the
+  // roof) is untouched, and the client stages them returning to it
+  // after the delivery. The destination follows the carry rule:
+  // the house once it stands, the tent before it, and with no roof
+  // standing there is nowhere to go home to. A resident already
+  // home stays home (an awake one's stay is extended), and one
+  // away gathering with a work crew cannot come back until the job
+  // is done — the reply says so honestly instead of teleporting
+  // them.
+  goHome: defineAction({
+    description: "The おうち button for ONE named resident (characterId): that resident alone goes home. If awake, they want to go home and walk in themselves (an indoors span, staying awake under the roof — the house once it stands, the tent before it); if asleep or collapsed, they are carried home still asleep by an awake friend when one is up (the friend only helps and keeps their own place), otherwise by せんせい. A resident already home stays (an awake stay is extended), one away gathering stays out until its job ends, and with no roof standing nobody moves. The move is claimed in state before the diary entry is written, and the response lists who walked, who was carried (and by whom), who was already home and who is away, so the client can stage the homecoming.",
+    request: z.object({
+      characterId: z.enum(RESIDENT_IDS),
+      localHour: z.number().int().min(0).max(23),
+      localDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      dest: z.enum(["indoor", "tent"]).nullable(),
+      destName: z.string(),
+      walked: z.array(z.string()),
+      carried: z.array(z.object({ id: z.string(), by: z.string() })),
+      alreadyHome: z.array(z.string()),
+      away: z.array(z.string()),
+      message: z.string(),
+    }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      ctx = withHandlerInferenceTimeout(ctx);
+      const db = ctx.db<typeof schema>();
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const dest: SleepSpot | null = buildUnlocked(tick.buildStage, "house")
+        ? "indoor"
+        : buildUnlocked(tick.buildStage, "bonfire")
+          ? "tent"
+          : null;
+      const destName =
+        dest === "indoor"
+          ? "おうち"
+          : dest === "tent"
+            ? tentTierOf(tick.kaitaku) === 0 && tick.kaitaku.cycle > 0
+              ? "仮小屋"
+              : "テント"
+            : "";
+      const destBed =
+        dest === "indoor" ? "おうちのベッド" : destName === "仮小屋" ? "仮小屋の寝袋" : "テントの寝袋";
+      if (!dest) {
+        return {
+          ok: true as const,
+          dest: null,
+          destName,
+          walked: [],
+          carried: [],
+          alreadyHome: [],
+          away: [],
+          message: "まだおうちもテントもないから、帰る先がないよ。まずは焚き火とテントを作ろうね。",
+        };
+      }
+      const st = await loadWorld(db);
+      const misc = parseMisc(st?.miscState);
+      const nowMs = Date.now();
+      const crew = misc.workJob && misc.workJob.dueAt > nowMs ? misc.workJob.crew : [];
+      const rowOf = (id: string) => tick.residents.find((r) => r.id === id) as ResidentRow;
+      const targetId = args.characterId;
+      const targetName = NAMES[targetId];
+      // Classify everyone from the finished tick, the same state the
+      // scenes render: collapsed / napping / resting / in tonight's
+      // bed are the sleepers who get carried; everyone else who is
+      // up (night owls and the startled included) walks in awake.
+      // Only the named resident is sent home, though — the rest of
+      // the classification exists to find them a carrier.
+      type SleeperKind = "collapsed" | "nap" | "bed" | "rest";
+      const kindOf = new Map<string, SleeperKind | null>();
+      const locOf = new Map<string, string>();
+      const awakeIds: string[] = [];
+      for (const r of tick.residents) {
+        locOf.set(r.id, tickLocOf(tick, args.localDate, r.id));
+        if (crew.includes(r.id)) {
+          kindOf.set(r.id, null);
+          continue;
+        }
+        const collapsed = tick.collapsed.some((c) => c.id === r.id);
+        const inBed =
+          !collapsed &&
+          ((tick.phase === "night" && !tick.owls.includes(r.id)) ||
+            tick.morningSleepers.includes(r.id));
+        const kind: SleeperKind | null = collapsed
+          ? "collapsed"
+          : tick.napping.includes(r.id)
+            ? "nap"
+            : tick.resting.includes(r.id)
+              ? "rest"
+              : inBed && !tick.startled.includes(r.id)
+                ? "bed"
+                : null;
+        kindOf.set(r.id, kind);
+        if (!kind) awakeIds.push(r.id);
+      }
+      const targetKind = kindOf.get(targetId) ?? null;
+      const walked: string[] = [];
+      const sleepers: { id: string; kind: SleeperKind }[] = [];
+      const alreadyHome: string[] = [];
+      const away: string[] = [];
+      if (crew.includes(targetId)) {
+        away.push(targetId);
+      } else if (locOf.get(targetId) === dest) {
+        alreadyHome.push(targetId);
+      } else if (targetKind) {
+        sleepers.push({ id: targetId, kind: targetKind });
+      } else {
+        walked.push(targetId);
+      }
+      // Carrier: one awake friend — the ones already outside before
+      // anyone who would have to come out of the house, steadier
+      // residents before the crying or the book-absorbed, then by
+      // energy. A friend under the OTHER roof (in the tent while
+      // home is the house, or the reverse) is not dragged across:
+      // helping must not relocate the helper, so without an outside
+      // or already-home friend, せんせい carries them.
+      const carrierPool = awakeIds
+        .filter(
+          (id) =>
+            id !== targetId &&
+            (locOf.get(id) === "outdoor" || locOf.get(id) === dest),
+        )
+        .sort((a, b) => {
+          const score = (id: string) =>
+            (locOf.get(id) === "outdoor" ? 0 : 100) +
+            (tick.crying.some((c) => c.id === id) ? 40 : 0) +
+            (tick.giftFx.reading.includes(id) ? 20 : 0) -
+            rowOf(id).energy / 10;
+          return score(a) - score(b);
+        });
+      const carried = sleepers.map((s) => ({
+        ...s,
+        by: carrierPool.length > 0 ? (carrierPool[0] as string) : "sensei",
+      }));
+      // Claim the homecoming in state NOW, before the diary entry
+      // and memories below (the carry rule): every later read
+      // already places the named resident under the roof. The
+      // carrier's own spans are deliberately untouched.
+      const spots = parseJson<Record<string, SleepSpot>>(st?.sleepSpots ?? "{}", {});
+      let spotsChanged = false;
+      for (const id of walked) {
+        enterRoof(misc, id, nowMs);
+        // A startled walker was sitting up in tonight's bed outside:
+        // tonight's bed moves under the roof with them, so the
+        // sleeper-side reads agree once the startled span lapses.
+        if (tick.phase === "night" && tick.startled.includes(id)) {
+          spots[id] = dest;
+          spotsChanged = true;
+        }
+      }
+      for (const id of alreadyHome) {
+        // Already home and up: the stay stretches a little longer.
+        if (awakeIds.includes(id)) enterRoof(misc, id, nowMs);
+      }
+      for (const c of carried) {
+        // せんせい's button outranks a thrown-out / outing span on
+        // the sleeper: both end here, so no later read puts them
+        // back outside.
+        misc.thrownOut = misc.thrownOut.filter((o) => o.id !== c.id);
+        misc.outings = misc.outings.filter((o) => o.id !== c.id);
+        if (c.kind === "collapsed") {
+          const span = misc.collapses.find(
+            (s) => s.id === c.id && s.fromMs <= nowMs && nowMs < s.untilMs,
+          );
+          if (span) {
+            span.carriedBy = c.by;
+            span.carriedSpot = dest;
+          }
+        } else if (c.kind === "nap") {
+          misc.napShelter = misc.napShelter.filter((s) => s.id !== c.id);
+          misc.napShelter.push({ id: c.id, untilMs: Math.max(misc.napUntil, nowMs) });
+        } else if (c.kind === "bed") {
+          spots[c.id] = dest;
+          spotsChanged = true;
+        }
+        // "rest": a resting resident put out in the garden is under
+        // the roof again the moment the thrown-out span above ends
+        // (locateResident's resting rule) — nothing more to claim.
+      }
+      await patchWorld(db, {
+        misc,
+        ...(spotsChanged ? { sleepSpots: JSON.stringify(spots) } : {}),
+      });
+      // Small effects, each resident saved once: going home is cosy
+      // (+2 mood for the walkers), carrying a friend is its own
+      // reward (+3, and −5 energy when the carrier was already
+      // running low — the carry strain rule), and being carried
+      // home by せんせい is remembered with a little more trust.
+      const touched = new Set<string>();
+      for (const id of walked) {
+        const r = rowOf(id);
+        r.mood = clamp(r.mood + 2);
+        touched.add(id);
+      }
+      const carrierIds = [...new Set(carried.map((c) => c.by).filter((by) => by !== "sensei"))];
+      for (const id of carrierIds) {
+        const r = rowOf(id);
+        if (r.energy < 20) r.energy = clamp(r.energy - 5);
+        r.mood = clamp(r.mood + 3);
+        touched.add(id);
+      }
+      for (const c of carried) {
+        if (c.by === "sensei") {
+          const r = rowOf(c.id);
+          r.bond = clamp(r.bond + 1);
+          touched.add(c.id);
+        }
+      }
+      for (const id of touched) await saveResident(db, rowOf(id));
+      for (const c of carried) {
+        if (c.by !== "sensei") await bumpAffinity(db, c.by, c.id, 4);
+        await remember(db, c.id, {
+          actor: c.by,
+          text:
+            c.by === "sensei"
+              ? `眠っている間に、せんせいにそっと抱えて${destBed}まで運んでもらった`
+              : `おうちボタンの合図で、${NAMES[c.by as ResidentId]}に背負って${destBed}まで運んでもらった`,
+          feeling: "ありがたい",
+          strength: c.kind === "collapsed" ? 3 : 2,
+        });
+      }
+      const goHomeLine = (id: string): string =>
+        ({
+          mekabu: `ぼく、${destName}に帰りたくなった！てくてく帰るじゃん！`,
+          mozuku: `もづく、${destName}に帰りたくなったー！ただいまーってするねー！`,
+          rakasha: `私、${destName}に帰りたくなりました。ゆっくり帰りますね。`,
+          mitora: `あたし、${destName}に帰りたくなった！星の本の続き、読むんだー！`,
+          nox: `…${destName}に帰ろう。静かな場所が、恋しくなった。`,
+        })[id as ResidentId] ?? `${destName}に帰ろう。`;
+      // One resident, one sentence: the diary entry is about the
+      // named resident alone (plus their carrier, when a friend
+      // helped). Nobody else moved, so nobody else is mentioned.
+      let narration = "";
+      if (walked.length > 0) {
+        narration = `${targetName}は急に${destName}に行きたくなって、てくてく帰っていった。`;
+      } else if (carried.length > 0) {
+        const c = carried[0] as (typeof carried)[number];
+        const downWord = c.kind === "collapsed" ? "気絶している" : "眠っている";
+        narration =
+          c.by === "sensei"
+            ? `${downWord}${targetName}は、せんせいがそっと抱えて${destBed}まで運んで寝かせた。`
+            : `${NAMES[c.by as ResidentId]}が、${downWord}${targetName}を起こさないようにそっと背負って、${destBed}まで運んで寝かせた。`;
+      }
+      if (walked.length > 0 || carried.length > 0) {
+        const lines = [
+          ...walked.map((id) => ({ speaker: id, text: goHomeLine(id) })),
+          ...carrierIds.map((id) => ({
+            speaker: id,
+            text: pickLine(CARRY_FALLBACKS[id as ResidentId]),
+          })),
+          ...carried.map((c) => ({
+            speaker: c.id,
+            text: pickLine(NAP_FALLBACKS[c.id as ResidentId]),
+          })),
+        ].slice(0, 8);
+        await addLog(
+          db,
+          "shelter",
+          `${targetName}、${destName}へ`,
+          narration,
+          lines,
+          [...walked, ...carried.map((c) => c.id), ...carrierIds],
+        );
+      }
+      const message =
+        walked.length === 0 && carried.length === 0
+          ? away.length > 0
+            ? `${targetName}は作業で出かけていて、まだ帰ってこられないよ。`
+            : `${targetName}はもう${destName}の中にいるよ。`
+          : `🏠 ${narration}`;
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        dest,
+        destName,
+        walked,
+        carried: carried.map((c) => ({ id: c.id, by: c.by })),
+        alreadyHome,
+        away,
+        message,
+      };
     },
   }),
 
@@ -15339,9 +23897,7 @@ export const Actions = {
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
       await ensureSeeded(db);
-      await db.update(schema.worldState)
-        .set({ weatherOverride: args.weather })
-        .where(eq(schema.worldState.id, 1));
+      await patchWorld(db, { weatherOverride: args.weather });
       await debugLog(db, args.weather ? `天気を「${WEATHER_LABEL[args.weather]}」に上書きした。` : "天気の上書きを解除して、自動（カレンダー判定）に戻した。");
       ctx.invalidateQueries();
       return { ok: true as const };
@@ -15357,9 +23913,7 @@ export const Actions = {
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
       await ensureSeeded(db);
-      await db.update(schema.worldState)
-        .set({ phaseOverride: args.phase })
-        .where(eq(schema.worldState.id, 1));
+      await patchWorld(db, { phaseOverride: args.phase });
       await debugLog(db, args.phase ? `時間帯を「${PHASE_LABEL[args.phase]}」に上書きした。` : "時間帯の上書きを解除して、自動（実際の時計）に戻した。");
       ctx.invalidateQueries();
       return { ok: true as const };
@@ -15381,12 +23935,16 @@ export const Actions = {
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
       await ensureSeeded(db);
+      // 体温 is not this debug setter's business: keep the current
+      // value (it only ever moves through the tick's drift).
+      const [curRow] = await db.select().from(schema.residents).where(eq(schema.residents.id, args.characterId)).limit(1);
       await saveResident(db, {
         id: args.characterId,
         hunger: args.hunger,
         energy: args.energy,
         mood: args.mood,
         bond: args.bond,
+        temp: clampTemp(curRow?.temperature ?? TEMP_BASE),
       });
       await debugLog(
         db,
@@ -15458,9 +24016,9 @@ export const Actions = {
   }),
 
   debugForceEvent: defineAction({
-    description: "Debug: force one autonomous event to fire right now (conversation / cooking / fight / reconcile / party / fishing with a guaranteed big catch / hide-and-seek / tag / snowman / farm care / building / companion visit / afternoon nap / puddle play / shooting star, and on a frontier land: logging / forage / cave / smithing / preserve / boar / raw meal before the camp / twig hut / もづく's craft / らかしゃ's cloth / みとら's exploring / ノクス's fortune). Reports honestly when the event's own conditions prevent it.",
+    description: "Debug: force one autonomous event to fire right now (conversation / cooking / fight / reconcile / party / fishing with a guaranteed big catch / hide-and-seek / tag / snowman / farm care / building / companion visit / afternoon nap / puddle play / water play / shooting star, and on a frontier land: logging / forage / cave / smithing / preserve / boar / raw meal before the camp / twig hut / もづく's craft / らかしゃ's cloth / みとら's exploring / ノクス's fortune). Reports honestly when the event's own conditions prevent it.",
     request: z.object({
-      kind: z.enum(["conversation", "cooking", "fight", "reconcile", "party", "fishing", "hideandseek", "tag", "snowman", "farm", "building", "companion", "nap", "puddle", "shootingstar", "pickup", "peergift", "traveler", "shop", "birthday", "logging", "forage", "cave", "smithing", "preserve", "boar", "meal", "hut", "craft", "weave", "spin", "explore", "fortune"]),
+      kind: z.enum(["conversation", "cooking", "fight", "reconcile", "party", "fishing", "hideandseek", "tag", "snowman", "farm", "building", "companion", "nap", "puddle", "waterplay", "shootingstar", "pickup", "peergift", "traveler", "shop", "birthday", "logging", "forage", "cave", "smithing", "preserve", "boar", "meal", "hut", "craft", "weave", "spin", "brew", "cheers", "explore", "fortune"]),
       localHour: z.number().int().min(0).max(23),
       localDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
     }),
@@ -15469,7 +24027,7 @@ export const Actions = {
       requireOwner(ctx);
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
-      const tick = await runTick(ctx, db, {
+      const tick = await runTickLocked(ctx, db, {
         localHour: args.localHour,
         localDate: args.localDate,
         forceKind: args.kind,
@@ -15478,17 +24036,18 @@ export const Actions = {
         conversation: "日常会話", cooking: "自炊", fight: "喧嘩", reconcile: "仲直り",
         party: "どんちゃん騒ぎ", fishing: "釣り（大物確定）", hideandseek: "かくれんぼ",
         tag: "おにごっこ", snowman: "雪だるま", farm: "畑のお世話", building: "建築工事",
-        companion: "相棒の訪問", nap: "お昼寝", puddle: "水たまり遊び", shootingstar: "流れ星",
+        companion: "相棒の訪問", nap: "お昼寝", puddle: "水たまり遊び", waterplay: "水遊び", shootingstar: "流れ星",
         pickup: "拾い物", peergift: "住民同士のプレゼント", traveler: "旅人の訪問",
         shop: "お店屋さん", birthday: "誕生日",
         logging: "伐採", forage: "採集", cave: "洞窟探検（遺物確定・最深部のみ）", smithing: "鍛冶（道具の進化）",
         preserve: "保存食づくり", boar: "畑荒らし（畑と柵の工事中のみ）",
         meal: "そのまま食べる（焚き火の前のみ）", hut: "枝の簡易小屋（焚き火の前のみ）", craft: "もづくの工作",
         weave: "らかしゃの布づくり（作業台のあと）", spin: "らかしゃの糸紡ぎ（作業台のあと）",
+        brew: "醸造（樽づくり・仕込み）", cheers: "乾杯（夕方・飲み物があれば）",
         explore: "みとらの探検", fortune: "ノクスの占い",
       };
       // Some forced kinds file under a different diary kind.
-      const diaryKind = args.kind === "peergift" ? "gift" : args.kind === "birthday" ? "party" : args.kind === "spin" ? "weave" : args.kind;
+      const diaryKind = args.kind === "peergift" ? "gift" : args.kind === "birthday" ? "party" : args.kind === "spin" ? "weave" : args.kind === "cheers" ? "brew" : args.kind;
       const entry = tick.newEvents.find((e) => e.kind === diaryKind) ?? null;
       const fired = !!entry;
       await debugLog(db, `イベント「${labels[args.kind]}」を強制発火した${fired ? "" : "（条件が合わず、発火しなかった）"}。`);
@@ -15513,7 +24072,7 @@ export const Actions = {
       await ensureSeeded(db);
       const residents = await loadResidents(db);
       const sleepers = RESIDENT_IDS as readonly string[];
-      const [st0] = await db.select().from(schema.worldState).limit(1);
+      const st0 = await loadWorld(db);
       const buildStage0 = st0?.buildStage ?? 0;
       const houseBuilt = buildUnlocked(buildStage0, "house");
       const tentBuilt = buildUnlocked(buildStage0, "bonfire");
@@ -15556,14 +24115,12 @@ export const Actions = {
         }
       }
       const nk = nightKeyFor(args.localDate, args.localHour);
-      await db.update(schema.worldState)
-        .set({
-          phaseOverride: "night",
-          nightOwls: "[]",
-          sleepSpots: JSON.stringify(spots),
-          ...(nk ? { nightKey: nk } : {}),
-        })
-        .where(eq(schema.worldState.id, 1));
+      await patchWorld(db, {
+        phaseOverride: "night",
+        nightOwls: "[]",
+        sleepSpots: JSON.stringify(spots),
+        ...(nk ? { nightKey: nk } : {}),
+      });
       const residentOf = (id: string) => residents.find((r) => r.id === id) as ResidentRow;
       const shelterNarration = houseBuilt
         ? wet
@@ -15651,10 +24208,10 @@ export const Actions = {
   }),
 
   debugStatusFx: defineAction({
-    description: "Debug: grant or clear a timed buff / debuff (focus / inspiration / warm / refreshed / fragrant / sleepy / tummy / sulky / crash) on one resident, so status-effect behaviour can be verified.",
+    description: "Debug: grant or clear a timed buff / debuff (focus / inspiration / warm / refreshed / fragrant / tipsy / drunk / sleepy / tummy / sulky / crash) on one resident, so status-effect behaviour can be verified.",
     request: z.object({
       characterId: z.enum(RESIDENT_IDS),
-      key: z.enum(["focus", "inspiration", "warm", "refreshed", "fragrant", "sleepy", "tummy", "sulky", "crash", "chilly"]),
+      key: z.enum(["focus", "inspiration", "warm", "refreshed", "fragrant", "tipsy", "drunk", "sleepy", "tummy", "sulky", "crash", "chilly"]),
       mode: z.enum(["add", "remove"]),
     }),
     response: okResponse,
@@ -15663,13 +24220,11 @@ export const Actions = {
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
       await ensureSeeded(db);
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      const st = await loadWorld(db);
       const misc = parseMisc(st?.miscState);
       if (args.mode === "add") grantStatusFx(misc, args.characterId, args.key, 3, "デバッグ");
       else removeStatusFx(misc, args.characterId, args.key);
-      await db.update(schema.worldState)
-        .set({ miscState: JSON.stringify(misc) })
-        .where(eq(schema.worldState.id, 1));
+      await patchWorld(db, { misc });
       await debugLog(
         db,
         `${NAMES[args.characterId]}の状態効果「${STATUS_FX_DEFS[args.key]?.label ?? args.key}」を${args.mode === "add" ? "付与" : "解除"}した。`,
@@ -15694,14 +24249,12 @@ export const Actions = {
         me.energy = 0;
         await saveResident(db, me);
       }
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      const st = await loadWorld(db);
       const misc = parseMisc(st?.miscState);
       misc.collapseZeroSince[args.characterId] = Date.now() - COLLAPSE_SUSTAIN_MS - 60_000;
       delete misc.collapseGraceUntil[args.characterId];
       misc.collapseLastAt = 0; // the garden-wide spacing gate must not swallow a primed fall
-      await db.update(schema.worldState)
-        .set({ miscState: JSON.stringify(misc) })
-        .where(eq(schema.worldState.id, 1));
+      await patchWorld(db, { misc });
       await debugLog(
         db,
         `${NAMES[args.characterId]}の元気を0にして、気絶の下準備をした（次の表示更新で、その場に眠り落ちる）。`,
@@ -15730,14 +24283,15 @@ export const Actions = {
       requireOwner(ctx);
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
-      const tick = await runTick(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
       const me = tick.residents.find((r) => r.id === args.characterId) as ResidentRow;
       const collapsed = tick.collapsed.some((c) => c.id === args.characterId);
       const sleeping =
         collapsed ||
         (tick.phase === "night" && !tick.owls.includes(args.characterId) && !tick.startled.includes(args.characterId)) ||
         tick.morningSleepers.includes(args.characterId) ||
-        tick.napping.includes(args.characterId);
+        tick.napping.includes(args.characterId) ||
+        tick.resting.includes(args.characterId);
       if (sleeping) {
         return { ok: true as const, line: "", speaker: args.characterId, tantrum: null };
       }
@@ -15748,13 +24302,11 @@ export const Actions = {
       // stomp stands at tier 2; a rampage reached tier 3 and vented
       // straight back to tier 2 (the ぷんぷん badge burns off with
       // the fury), so both end with the streak standing at 2.
-      const [stRow] = await db.select().from(schema.worldState).limit(1);
+      const stRow = await loadWorld(db);
       if (stRow) {
         const misc = parseMisc(stRow.miscState);
         misc.roughStreak[args.characterId] = { count: 2, lastMs: nowMs };
-        await db.update(schema.worldState)
-          .set({ miscState: JSON.stringify(misc) })
-          .where(eq(schema.worldState.id, 1));
+        await patchWorld(db, { misc });
       }
       // --- the outburst tires the body, same cost as the real one.
       me.energy = clamp(me.energy - TANTRUM_ENERGY[tantrum]);
@@ -15779,7 +24331,7 @@ export const Actions = {
         strength: 2,
       });
       // --- the outburst line, generated like the touch path's.
-      const fallbackText = tantrum === "rampage" ? TANTRUM_FALLBACKS[args.characterId] : STOMP_FALLBACKS[args.characterId];
+      const fallbackText = tantrum === "rampage" ? pickLine(TANTRUM_FALLBACKS[args.characterId]) : pickLine(STOMP_FALLBACKS[args.characterId]);
       const streakNote =
         tantrum === "rampage"
           ? "（せんせいには短い間に何度も乱暴に扱われて、とうとうすねてぷんぷんしている。強めに抗議するけれど、根は可愛い小さな怒り方で）"
@@ -15811,6 +24363,87 @@ export const Actions = {
     },
   }),
 
+  debugPropFx: defineAction({
+    description: "Debug: play a prop gag on one resident — balloon (they float up and drift on the wind), magnet (they stick fast and cannot move), or bucket (a bucket lands on their head and they blunder around blind). Returns the resident's generated reaction line and the prop kind so the client plays the scene; the moment is diary-logged as a debug operation and kept as a small memory. A resident who is asleep or collapsed cannot be pranked: the response then carries prop null and nothing changes.",
+    request: z.object({
+      characterId: z.enum(RESIDENT_IDS),
+      kind: z.enum(["balloon", "magnet", "bucket"]),
+      localHour: z.number().int().min(0).max(23),
+      localDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      line: z.string(),
+      speaker: z.enum(RESIDENT_IDS),
+      prop: z.enum(["balloon", "magnet", "bucket"]).nullable(),
+    }),
+    async handler(ctx, args): Promise<{ ok: true; line: string; speaker: ResidentId; prop: "balloon" | "magnet" | "bucket" | null }> {
+      requireOwner(ctx);
+      ctx = withHandlerInferenceTimeout(ctx);
+      const db = getDb(ctx);
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const me = tick.residents.find((r) => r.id === args.characterId) as ResidentRow;
+      const collapsed = tick.collapsed.some((c) => c.id === args.characterId);
+      const sleeping =
+        collapsed ||
+        (tick.phase === "night" && !tick.owls.includes(args.characterId) && !tick.startled.includes(args.characterId)) ||
+        tick.morningSleepers.includes(args.characterId) ||
+        tick.napping.includes(args.characterId) ||
+        tick.resting.includes(args.characterId);
+      if (sleeping) {
+        return { ok: true as const, line: "", speaker: args.characterId, prop: null };
+      }
+      const name = NAMES[args.characterId];
+      const prop = args.kind;
+      const PROP_META = {
+        balloon: {
+          label: "風船",
+          title: `${name}、風船でふわり`,
+          situation: "たくさんの風船を結んでもらったら、体がふわりと浮き上がって、風に流され始めた場面。驚きと楽しさと、少しの不安が混ざった一言にすること。",
+          memory: "せんせいの風船でふわりと浮いて、風に流された",
+        },
+        magnet: {
+          label: "磁石",
+          title: `${name}、磁石にペタッ`,
+          situation: "大きな磁石にペタッとくっついてしまい、体がはがれなくなった場面。あわてて抗議する、困り果てた一言にすること。",
+          memory: "せんせいの磁石にペタッとくっついて、しばらく動けなかった",
+        },
+        bucket: {
+          label: "バケツ",
+          title: `${name}、バケツをかぶる`,
+          situation: "頭にバケツがスポッとはまって、前がまったく見えなくなった場面。真っ暗な中であわてふためく一言にすること。",
+          memory: "せんせいにバケツをかぶせられて、前が見えないまま歩き回った",
+        },
+      } as const;
+      const meta = PROP_META[prop];
+      const fallbackText = pickLine(PROP_FX_FALLBACKS[prop][args.characterId]);
+      const out = await outsideWorldLock(ctx, () =>
+        genDialogue(
+          ctx,
+          "あなたは小さな箱庭で暮らすちびキャラたちの会話を書く作家です。日本語で、キャラの口調と性格を厳密に守って、短い反応を1行だけ書いてください。",
+          `登場キャラ:\n${personaBlock([args.characterId])}\n\n今の状態:\n${statLine(me)}\n時間帯: ${PHASE_LABEL[tick.phase]}・天気: ${WEATHER_LABEL[tick.weather]}\n\n場面: ${meta.situation}\n${name}の反応を1行だけ書いてください。speakerにはキャラのidを使ってください。`,
+          { narration: "", lines: [{ speaker: args.characterId, text: fallbackText }] },
+        ),
+      );
+      const line = out.lines.find((l) => l.speaker === args.characterId) ?? out.lines[0];
+      const text = line?.text ?? fallbackText;
+      // The gag is fun, not a punishment: a small mood lift, and the
+      // resident keeps it as a funny little memory.
+      me.mood = clamp(me.mood + 3);
+      await saveResident(db, me);
+      await remember(db, args.characterId, {
+        actor: "sensei",
+        text: meta.memory,
+        feeling: prop === "magnet" ? "びっくり" : "たのしい",
+        strength: 1,
+      });
+      await addLog(db, "debug", meta.title, "", [{ speaker: args.characterId, text }], [args.characterId]);
+      await debugLog(db, `${name}に小道具「${meta.label}」をデバッグで出した。`);
+      ctx.invalidateQueries();
+      return { ok: true as const, line: text, speaker: args.characterId, prop };
+    },
+  }),
+
   debugNightOwl: defineAction({
     description: "Debug: force one resident's night-owl event — overrides the phase to night, keeps only that resident awake with their signature night activity, everyone else asleep in bed, and logs the generated night-owl moment.",
     request: z.object({
@@ -15827,7 +24460,7 @@ export const Actions = {
       const residents = await loadResidents(db);
       const residentOf = (id: string) => residents.find((r) => r.id === id) as ResidentRow;
       const sleepers = RESIDENT_IDS.filter((id) => id !== args.characterId);
-      const [stN] = await db.select().from(schema.worldState).limit(1);
+      const stN = await loadWorld(db);
       const shelteredN: SleepSpot = buildUnlocked(stN?.buildStage ?? 0, "house")
         ? "indoor"
         : buildUnlocked(stN?.buildStage ?? 0, "bonfire")
@@ -15835,15 +24468,13 @@ export const Actions = {
           : "outdoor";
       const spots = Object.fromEntries(sleepers.map((id) => [id, shelteredN]));
       const nk = nightKeyFor(args.localDate, args.localHour);
-      await db.update(schema.worldState)
-        .set({
-          phaseOverride: "night",
-          nightOwls: JSON.stringify([args.characterId]),
-          sleepSpots: JSON.stringify(spots),
-          ...(nk ? { nightKey: nk } : {}),
-        })
-        .where(eq(schema.worldState.id, 1));
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      await patchWorld(db, {
+        phaseOverride: "night",
+        nightOwls: JSON.stringify([args.characterId]),
+        sleepSpots: JSON.stringify(spots),
+        ...(nk ? { nightKey: nk } : {}),
+      });
+      const st = await loadWorld(db);
       const weather: Weather =
         st?.weatherOverride && ["sunny", "rain", "snow"].includes(st.weatherOverride)
           ? (st.weatherOverride as Weather)
@@ -15894,9 +24525,7 @@ export const Actions = {
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
       await ensureSeeded(db);
-      await db.update(schema.worldState)
-        .set({ phaseOverride: "morning" })
-        .where(eq(schema.worldState.id, 1));
+      await patchWorld(db, { phaseOverride: "morning" });
       await debugLog(db, "全員を起こした（時間帯を朝に上書き）。");
       ctx.invalidateQueries();
       return { ok: true as const };
@@ -15926,7 +24555,7 @@ export const Actions = {
       requireOwner(ctx);
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
-      const tick = await runTick(ctx, db, {
+      const tick = await runTickLocked(ctx, db, {
         localHour: args.localHour,
         localMinute: args.localMinute,
         localDate: args.localDate,
@@ -15964,18 +24593,23 @@ export const Actions = {
       let title = args.view === "indoor" ? "おうちのひとこま" : args.view === "tent" ? "テントのひとこま" : "庭のひとこま";
       let caption = latest?.lines[0]?.text ?? "みんなでのんびり過ごしていた。";
       try {
-        const out = await ctx.inference.complete(
-          [
-            `小さな箱庭の観察記録。せんせいが今の場面を写真に撮った。`,
-            `場所: ${args.view === "indoor" ? "おうちの中" : args.view === "tent" ? "テントの中" : "庭"}`,
-            `時間帯: ${PHASE_LABEL[tick.phase]} / 天気: ${WEATHER_LABEL[tick.weather]}`,
-            `写っている子: ${namesInFrame || "（誰もいない静かな場面）"}`,
-            latest ? `直近のできごと: ${latest.title}` : "",
-            `この写真の短いタイトル（10文字ほど）と、その場の様子を伝える一言キャプション（40文字ほど）を書いてください。キャプションは眺める人の感想ではなく、場面の描写にしてください。`,
-          ]
-            .filter(Boolean)
-            .join("\n"),
-          { schema: photoSchema },
+        // The frame is already taken from the tick; only the album
+        // card is written after the caption, so the captioning runs
+        // outside the world lock.
+        const out = await outsideWorldLock(ctx, () =>
+          ctx.inference.complete(
+            [
+              `小さな箱庭の観察記録。せんせいが今の場面を写真に撮った。`,
+              `場所: ${args.view === "indoor" ? "おうちの中" : args.view === "tent" ? "テントの中" : "庭"}`,
+              `時間帯: ${PHASE_LABEL[tick.phase]} / 天気: ${WEATHER_LABEL[tick.weather]}`,
+              `写っている子: ${namesInFrame || "（誰もいない静かな場面）"}`,
+              latest ? `直近のできごと: ${latest.title}` : "",
+              `この写真の短いタイトル（10文字ほど）と、その場の様子を伝える一言キャプション（40文字ほど）を書いてください。キャプションは眺める人の感想ではなく、場面の描写にしてください。`,
+            ]
+              .filter(Boolean)
+              .join("\n"),
+            { schema: photoSchema },
+          ),
         );
         if (out.title.trim()) title = out.title.trim().slice(0, 30);
         if (out.caption.trim()) caption = out.caption.trim().slice(0, 120);
@@ -16013,6 +24647,222 @@ export const Actions = {
     },
   }),
 
+  illustrateScene: defineAction({
+    description: "File an illustration request for the scene currently on screen: the client sends the displayed figures (the same snapshot as takePhoto); the server records the moment in the diary (world_log kind \"illustrate\") — view, who is in frame and in what pose, each resident's real status spelled out as an explicit label from the tick state (collapsed = 気絶， status effects, naps, rests), phase, weather and the latest event — so もづく can draw the picture outside the app with the canon reference sheets in hand. Nothing is generated in-app. A repeat tap within 30 seconds returns the just-filed request instead of filing a second one.",
+    request: z.object({
+      localHour: z.number().int().min(0).max(23),
+      localMinute: z.number().int().min(0).max(59).optional(),
+      localDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      view: z.enum(["garden", "indoor", "tent"]),
+      scene: z
+        .array(
+          z.object({
+            id: z.string().min(1).max(20),
+            x: z.number().min(0).max(100),
+            y: z.number().min(0).max(100),
+            state: z.string().min(1).max(20),
+          }),
+        )
+        .max(8),
+    }),
+    response: z.object({ ok: z.literal(true), entry: logEntrySchema, already: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: true; entry: LogEntryOut; already: boolean }> {
+      requireOwner(ctx);
+      ctx = withHandlerInferenceTimeout(ctx);
+      const db = getDb(ctx);
+      const tick = await runTickLocked(ctx, db, {
+        localHour: args.localHour,
+        localMinute: args.localMinute,
+        localDate: args.localDate,
+      });
+      // Double-tap guard: filing a request is cheap, but a second
+      // tap (or a second device) must not file a duplicate request
+      // for the same moment. A request filed seconds ago is
+      // returned as-is.
+      const [recentReq] = await db
+        .select()
+        .from(schema.worldLog)
+        .where(eq(schema.worldLog.kind, "illustrate"))
+        .orderBy(desc(schema.worldLog.id))
+        .limit(1);
+      if (recentReq && Date.now() - recentReq.createdAt.getTime() < 30_000) {
+        return { ok: true as const, entry: toLogOut(recentReq), already: true };
+      }
+      // The frame to record: exactly what the client is showing
+      // (same filtering and fallback as takePhoto).
+      const known = new Set<string>([...RESIDENT_IDS, "kuroneko", "tsukurobot"]);
+      let figures: SnapFigure[] = args.scene
+        .filter((f) => known.has(f.id))
+        .map((f) => ({ id: f.id, x: Math.round(f.x * 10) / 10, y: Math.round(f.y * 10) / 10, state: f.state }));
+      if (figures.length === 0) {
+        const world = await buildWorld(db, tick, args.localDate);
+        const inView = world.residents.filter((r) =>
+          args.view === "indoor" ? r.location === "indoor" : args.view === "tent" ? r.location === "tent" : r.location === "outdoor",
+        );
+        figures = snapScene(
+          inView.map((r, i) => ({
+            id: r.id,
+            spot: args.view === "indoor" ? "house" : i % 2 === 0 ? "plaza" : "meadow",
+            state: r.state === "asleep" ? "sleep" : "idle",
+            dx: (i - 1.5) * 6,
+            dy: (i % 2) * 3,
+          })),
+        );
+      }
+      // The latest event: this tick's newest if it produced one,
+      // otherwise the newest diary entry overall.
+      let latestTitle = tick.newEvents[0]?.title ?? "";
+      let latestLine = tick.newEvents[0]?.lines[0]?.text ?? "";
+      if (!latestTitle) {
+        const [lastRow] = await db.select().from(schema.worldLog).orderBy(desc(schema.worldLog.id)).limit(1);
+        if (lastRow) {
+          latestTitle = lastRow.title;
+          latestLine = parseJson<Line[]>(lastRow.lines, [])[0]?.text ?? "";
+        }
+      }
+      const viewJa = args.view === "indoor" ? "おうちの中" : args.view === "tent" ? "テントの中" : "庭";
+      // Each resident's REAL status, spelled out as an explicit
+      // label beside their pose. The sprite pose alone misleads the
+      // illustrator: a collapsed （気絶） resident's pose is just a
+      // child lying down, and worded loosely it was read as a
+      // peaceful nap — the delivered picture showed a serene
+      // sleeping face for a child who had fainted from exhaustion
+      // and been carried into the tent. So the label comes from the
+      // same tick state the status panel shows — the live collapse
+      // spans, the unified statusFx view (ほろ酔い／べろべろ／
+      // 風邪気味／さむい／すねた／あったか…), big-cries, afternoon
+      // naps and at-home rests — never from the sprite state alone.
+      // A collapsed resident's entry IS the status label (the pose
+      // word never stands alone for them); anyone else keeps their
+      // pose / activity wording, with any live status appended.
+      // Ordinary sleep stays 「眠っている」 and ordinary activity
+      // keeps its action name, exactly as before.
+      const figureStatus = (id: string): { faintText: string; labels: string[] } => {
+        const none = { faintText: "", labels: [] as string[] };
+        if (!(RESIDENT_IDS as readonly string[]).includes(id)) return none;
+        const collapsedEntry = tick.collapsed.find((c) => c.id === id);
+        if (collapsedEntry) {
+          const carried = collapsedEntry.carriedBy
+            ? `${collapsedEntry.carriedBy === "sensei" ? "せんせい" : (NAMES[collapsedEntry.carriedBy as ResidentId] ?? "友だち")}に運ばれてきた`
+            : "その場に倒れたまま";
+          return {
+            faintText: `気絶して眠っている：元気切れで倒れ、${carried}。安らかな寝顔ではなく、苦しそうな表情で`,
+            labels: [],
+          };
+        }
+        const labels: string[] = [];
+        if (tick.crying.some((c) => c.id === id)) labels.push("大泣きしている");
+        if (tick.napping.includes(id)) labels.push("お昼寝中");
+        if (tick.resting.includes(id)) labels.push("疲れておうちで休憩中");
+        for (const fx of tick.statusFx[id] ?? []) {
+          if (!labels.includes(fx.label)) labels.push(fx.label);
+        }
+        // 🌡️ 体温: an out-of-comfort body temperature is spelled
+        // out too, so the drawing shows it — cold in the same terms
+        // as the 🥶さむい status (skipped when that status already
+        // says it), hot as flushed and spaced out.
+        const tempRow = tick.residents.find((r) => r.id === id);
+        if (tempRow) {
+          if (tempRow.temp <= TEMP_DRAIN_COLD_SEVERE) {
+            labels.push("体が冷えきってふらふらしている（危険な冷え）");
+          } else if (tempRow.temp <= TEMP_COLD && !(tick.statusFx[id] ?? []).some((fx) => fx.key === "chilly")) {
+            labels.push("体が冷えている（さむい）");
+          } else if (tempRow.temp >= TEMP_DRAIN_HOT_SEVERE) {
+            labels.push("暑さでぐったりしてふらふらしている（危険な暑さ）");
+          } else if (tempRow.temp >= TEMP_HOT) {
+            labels.push("熱っぽくぼーっとしている（あつい）");
+          }
+        }
+        return { faintText: "", labels };
+      };
+      const figureText =
+        figures.length === 0
+          ? "誰もいない静かな場面"
+          : figures
+              .map((f) => {
+                const name =
+                  f.id === "kuroneko" ? "くろねこ" : f.id === "tsukurobot" ? "つくろボット" : NAMES[f.id as ResidentId] ?? f.id;
+                const side = f.x < 36 ? "画面の左寄り" : f.x > 64 ? "画面の右寄り" : "画面の中央";
+                const { faintText, labels } = figureStatus(f.id);
+                if (faintText) return `${name}（${faintText}、${side}）`;
+                const pose = SCENE_POSE_JA[f.state] ?? "立っている";
+                return `${name}（${pose}、${side}${labels.length > 0 ? `。状態：${labels.join("・")}` : ""}）`;
+              })
+              .join("、");
+      const narration = [
+        "せんせいが今の場面のイラストをもづくに頼んだ。",
+        `場所：${viewJa}／時間帯：${PHASE_LABEL[tick.phase]}／天気：${WEATHER_LABEL[tick.weather]}。`,
+        `場面にいる子：${figureText}。`,
+        latestTitle ? `直近のできごと：「${latestTitle}」${latestLine ? `（${latestLine}）` : ""}。` : "",
+        "絵はもづくが正本の参照つきで別途描く。",
+      ]
+        .filter(Boolean)
+        .join("");
+      const participants = figures.map((f) => f.id).filter((id) => (RESIDENT_IDS as readonly string[]).includes(id));
+      const entry = await addLog(db, "illustrate", `イラスト依頼：${viewJa}のひとこま`, narration, [
+        { speaker: "mozuku", text: "まかせて！正本を見ながら描くね！" },
+      ], participants);
+      ctx.invalidateQueries();
+      return { ok: true as const, entry, already: false };
+    },
+  }),
+
+  // Paging reads for the diary and the album （記録・アルバムの続き）.
+  // getWorld sends only the first page of each; these return the rest
+  // when the page is opened further. Read-only: no tick runs, nothing
+  // is written, no inference is called. Ungated like getWorld, because
+  // they return nothing a getWorld visitor could not already see — the
+  // same LOG_MAX diary window and the same retained album cards,
+  // resolved by the same code (owner gating of every write is unchanged).
+  getLogEntries: defineAction({
+    description: "Read-only: returns full diary entries for the given ids, limited to the newest 40 diary entries that getWorld indexes (logIndex). Used to page the diary beyond the first page getWorld sends. Runs no simulation tick and changes nothing.",
+    request: z.object({ ids: z.array(z.number().int().positive()).max(LOG_MAX) }),
+    response: z.object({ entries: z.array(logEntrySchema) }),
+    async handler(ctx, args) {
+      const db = getDb(ctx);
+      if (args.ids.length === 0) return { entries: [] };
+      const rows = await db.select().from(schema.worldLog).orderBy(desc(schema.worldLog.id)).limit(LOG_MAX);
+      const want = new Set(args.ids);
+      return { entries: rows.filter((r) => want.has(r.id)).map(toLogOut) };
+    },
+  }),
+
+  getAlbumCards: defineAction({
+    description: "Read-only: returns full memory-album cards for the given ids (only cards currently in the album, resolved exactly as getWorld resolves its first page). Used to page the album beyond the first page. Runs no simulation tick and changes nothing.",
+    request: z.object({ ids: z.array(z.number().int().positive()).max(ALBUM_MAX) }),
+    response: z.object({ cards: z.array(memorySchema) }),
+    async handler(ctx, args) {
+      const db = getDb(ctx);
+      if (args.ids.length === 0) return { cards: [] };
+      const st = await loadWorld(db);
+      const misc = parseMisc(st?.miscState);
+      const buildStage = st?.buildStage ?? 0;
+      const blobUrlCache = new Map<string, Promise<string>>();
+      const want = new Set(args.ids);
+      const album = await loadAlbum(db, {
+        bg: parseBgState(st?.buildBg),
+        ibg: parseInteriorBg(st?.interiorBg),
+        // The same furnishing levels the last tick reported
+        // (TickResult.furnish is computed from the stored state).
+        furnish: {
+          tent: furnishLevelFor(misc, buildStage, "tent"),
+          house: furnishLevelFor(misc, buildStage, "house"),
+        },
+        blobs: true,
+        blobUrl: (key) => {
+          let p = blobUrlCache.get(key);
+          if (!p) {
+            p = ctx.blobs.getUrl(key);
+            blobUrlCache.set(key, p);
+          }
+          return p;
+        },
+        pick: (ids) => ids.filter((id) => want.has(id)),
+      });
+      return { cards: album.cards };
+    },
+  }),
+
   deleteMemory: defineAction({
     description: "Delete one memory-album entry (the user taps delete on an album card and confirms). Only that memories row is removed — the diary (world_log) and every other memory are untouched.",
     request: z.object({ id: z.number().int().positive() }),
@@ -16039,8 +24889,8 @@ export const Actions = {
       requireOwner(ctx);
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
-      const tick = await runTick(ctx, db, { localHour: args.localHour, localDate: args.localDate });
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const st = await loadWorld(db);
       const misc = parseMisc(st?.miscState);
       const residents = await loadResidents(db);
       if (args.kind === "bye") {
@@ -16049,9 +24899,7 @@ export const Actions = {
           misc.visitorKind = "";
           misc.visitorUntil = 0;
           misc.visitorPlayed = false;
-          await db.update(schema.worldState)
-            .set({ miscState: JSON.stringify(misc) })
-            .where(eq(schema.worldState.id, 1));
+          await patchWorld(db, { misc });
           await logCompanionGoodbye(ctx, db, ended, residents, tick.phase, tick.weather);
           await debugLog(db, `相棒「${COMPANIONS[ended].name}」を帰らせた（デバッグ）。`);
         } else {
@@ -16064,9 +24912,7 @@ export const Actions = {
       misc.visitorKind = kind;
       misc.visitorUntil = Date.now() + VISIT_MINUTES * 60_000;
       misc.visitorPlayed = false;
-      await db.update(schema.worldState)
-        .set({ miscState: JSON.stringify(misc) })
-        .where(eq(schema.worldState.id, 1));
+      await patchWorld(db, { misc });
       await logCompanionArrival(ctx, db, kind, residents, tick.phase, tick.weather);
       await debugLog(db, `相棒「${COMPANIONS[kind].name}」を呼んだ（デバッグ）。`);
       ctx.invalidateQueries();
@@ -16088,7 +24934,7 @@ export const Actions = {
       await ensureSeeded(db);
       const residents = await loadResidents(db);
       const residentOf = (id: string) => residents.find((r) => r.id === id) as ResidentRow;
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      const st = await loadWorld(db);
       const health = parseHealth(st?.healthState);
       if (health.coldDay === args.localDate && health.coldIds.includes(args.characterId)) {
         await debugLog(db, `${NAMES[args.characterId]}は今日すでに風邪気味（デバッグで再確認）。`);
@@ -16102,9 +24948,7 @@ export const Actions = {
       }
       health.coldIds = [...new Set([...health.coldIds, args.characterId])];
       delete health.care[args.characterId];
-      await db.update(schema.worldState)
-        .set({ healthState: JSON.stringify(health) })
-        .where(eq(schema.worldState.id, 1));
+      await patchWorld(db, { healthState: JSON.stringify(health) });
       const sickId = args.characterId as ResidentId;
       const watcher = RESIDENT_IDS.find((id) => id !== sickId && !health.coldIds.includes(id));
       const coldParts = [residentOf(sickId), ...(watcher ? [residentOf(watcher)] : [])];
@@ -16116,8 +24960,8 @@ export const Actions = {
         fallback: {
           narration: `${NAMES[sickId]}がくしゃみをした。風邪をひいてしまったみたい。`,
           lines: [
-            { speaker: sickId, text: SNEEZE_FALLBACKS[sickId] },
-            ...(watcher ? [{ speaker: watcher, text: WORRY_FALLBACKS[watcher as ResidentId] }] : []),
+            { speaker: sickId, text: pickLine(SNEEZE_FALLBACKS[sickId]) },
+            ...(watcher ? [{ speaker: watcher, text: pickLine(WORRY_FALLBACKS[watcher as ResidentId]) }] : []),
           ],
         },
       });
@@ -16144,17 +24988,15 @@ export const Actions = {
       requireOwner(ctx);
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
-      const tick = await runTick(ctx, db, { localHour: args.localHour, localDate: args.localDate });
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const st = await loadWorld(db);
       const misc = parseMisc(st?.miscState);
       const letter = misc.letters.find((l) => l.id === args.letterId);
       if (!letter) throw new Error("その手紙が見つかりませんでした");
       if (letter.reply) throw new Error("その手紙にはもう返事を書きました");
       letter.reply = args.text;
       letter.replyDay = args.localDate;
-      await db.update(schema.worldState)
-        .set({ miscState: JSON.stringify(misc) })
-        .where(eq(schema.worldState.id, 1));
+      await patchWorld(db, { misc });
       const writer = tick.residents.find((r) => r.id === letter.from) as ResidentRow;
       writer.bond = clamp(writer.bond + 6);
       writer.mood = clamp(writer.mood + 4);
@@ -16181,15 +25023,13 @@ export const Actions = {
       requireOwner(ctx);
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
-      const tick = await runTick(ctx, db, { localHour: args.localHour, localDate: args.localDate });
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const st = await loadWorld(db);
       const misc = parseMisc(st?.miscState);
       const item = misc.lostItem;
       if (!item) throw new Error("いま庭に落とし物はないみたい");
       misc.lostItem = null;
-      await db.update(schema.worldState)
-        .set({ miscState: JSON.stringify(misc) })
-        .where(eq(schema.worldState.id, 1));
+      await patchWorld(db, { misc });
       if (item.category === "food") {
         await pantryAdd(db, item.itemName.replace(/^落とした/, "").replace(/^包みの/, ""), "crop");
       }
@@ -16205,19 +25045,24 @@ export const Actions = {
           await saveResident(db, ownerRow);
         }
       }
-      const out = await genEventDialogue(ctx, {
-        participants: [reactor],
-        situation:
-          item.category === "part"
-            ? `庭で光っていた落とし物「${item.itemName}」を、せんせいが拾って持ち主の${NAMES[item.ownerId as ResidentId]}に届けてくれた場面。近くにいた${NAMES[reactor.id as ResidentId]}の短い反応を1行。`
-            : `庭で光っていた落とし物「${item.itemName}」を、せんせいが拾った場面。近くにいた${NAMES[reactor.id as ResidentId]}の短い反応を1行。`,
-        phase: tick.phase,
-        weather: tick.weather,
-        fallback: {
-          narration: `せんせいが、庭で光っていた「${item.itemName}」を拾った。`,
-          lines: [{ speaker: reactor.id, text: LOST_FIND_FALLBACKS[reactor.id as ResidentId] }],
-        },
-      });
+      // The item is already picked up and delivered; only the diary
+      // entry follows, so the reaction is generated outside the
+      // world lock.
+      const out = await outsideWorldLock(ctx, () =>
+        genEventDialogue(ctx, {
+          participants: [reactor],
+          situation:
+            item.category === "part"
+              ? `庭で光っていた落とし物「${item.itemName}」を、せんせいが拾って持ち主の${NAMES[item.ownerId as ResidentId]}に届けてくれた場面。近くにいた${NAMES[reactor.id as ResidentId]}の短い反応を1行。`
+              : `庭で光っていた落とし物「${item.itemName}」を、せんせいが拾った場面。近くにいた${NAMES[reactor.id as ResidentId]}の短い反応を1行。`,
+          phase: tick.phase,
+          weather: tick.weather,
+          fallback: {
+            narration: `せんせいが、庭で光っていた「${item.itemName}」を拾った。`,
+            lines: [{ speaker: reactor.id, text: pickLine(LOST_FIND_FALLBACKS[reactor.id as ResidentId]) }],
+          },
+        }),
+      );
       await addLog(db, "lostitem", `落とし物：${item.itemName}`, out.narration, out.lines, [reactor.id]);
       const line = out.lines[0];
       ctx.invalidateQueries();
@@ -16249,7 +25094,7 @@ export const Actions = {
             : (RESIDENT_IDS.find((id) => id !== args.characterId) as ResidentId))
         : null;
       const dreamerIds = partner ? [args.characterId, partner] : [args.characterId];
-      const [st0] = await db.select().from(schema.worldState).limit(1);
+      const st0 = await loadWorld(db);
       const weather: Weather =
         st0?.weatherOverride && ["sunny", "rain", "snow"].includes(st0.weatherOverride)
           ? (st0.weatherOverride as Weather)
@@ -16295,15 +25140,13 @@ export const Actions = {
           ? "tent"
           : "outdoor";
       for (const id of dreamerIds) if (!sleepSpots[id]) sleepSpots[id] = shelteredDream;
-      await db.update(schema.worldState)
-        .set({
-          phaseOverride: "night",
-          nightKey: nk,
-          nightOwls: "[]",
-          sleepSpots: JSON.stringify(sleepSpots),
-          miscState: JSON.stringify(misc),
-        })
-        .where(eq(schema.worldState.id, 1));
+      await patchWorld(db, {
+        phaseOverride: "night",
+        nightKey: nk,
+        nightOwls: "[]",
+        sleepSpots: JSON.stringify(sleepSpots),
+        misc,
+      });
       await debugLog(
         db,
         shared
@@ -16314,6 +25157,24 @@ export const Actions = {
       );
       ctx.invalidateQueries();
       return { ok: true as const, entry };
+    },
+  }),
+
+  debugSleepover: defineAction({
+    description: "Debug: reserve a tent sleepover （お泊まり会） — the next clear night with the house and tent standing becomes a sleepover for sure (every sleeper in the tent, starry dreams, a brighter morning). The reservation waits out wet nights and is consumed when it fires.",
+    request: z.object({}),
+    response: okResponse,
+    async handler(ctx): Promise<z.infer<typeof okResponse>> {
+      requireOwner(ctx);
+      const db = getDb(ctx);
+      await ensureSeeded(db);
+      const st = await loadWorld(db);
+      const misc = parseMisc(st?.miscState);
+      misc.tentForced = true;
+      await patchWorld(db, { misc });
+      await debugLog(db, "次の晴れた夜にテントのお泊まり会を予約した（デバッグ）。");
+      ctx.invalidateQueries();
+      return { ok: true as const };
     },
   }),
 
@@ -16329,15 +25190,13 @@ export const Actions = {
       requireOwner(ctx);
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
-      const tick = await runTick(ctx, db, { localHour: args.localHour, localDate: args.localDate });
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const st = await loadWorld(db);
       const misc = parseMisc(st?.miscState);
       const writer = tick.residents.find((r) => r.id === args.characterId) as ResidentRow;
       const entry = await writeLetter(ctx, db, writer, tick.phase, tick.weather, misc, args.localDate);
       misc.letterDay = args.localDate;
-      await db.update(schema.worldState)
-        .set({ miscState: JSON.stringify(misc) })
-        .where(eq(schema.worldState.id, 1));
+      await patchWorld(db, { misc });
       await debugLog(db, `${NAMES[args.characterId]}に手紙を書かせた（デバッグ）。`);
       ctx.invalidateQueries();
       return { ok: true as const, entry };
@@ -16356,15 +25215,13 @@ export const Actions = {
       requireOwner(ctx);
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
-      const tick = await runTick(ctx, db, { localHour: args.localHour, localDate: args.localDate });
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const st = await loadWorld(db);
       const misc = parseMisc(st?.miscState);
       const writer = tick.residents.find((r) => r.id === args.characterId) as ResidentRow;
       const entry = await writeDiaryEntry(ctx, db, writer, tick.phase, tick.weather);
       misc.diaryDay = args.localDate;
-      await db.update(schema.worldState)
-        .set({ miscState: JSON.stringify(misc) })
-        .where(eq(schema.worldState.id, 1));
+      await patchWorld(db, { misc });
       await debugLog(db, `${NAMES[args.characterId]}に交換日記を書かせた（デバッグ）。`);
       ctx.invalidateQueries();
       return { ok: true as const, entry };
@@ -16382,8 +25239,8 @@ export const Actions = {
       requireOwner(ctx);
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
-      await runTick(ctx, db, { localHour: args.localHour, localDate: args.localDate });
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const st = await loadWorld(db);
       const misc = parseMisc(st?.miscState);
       const roll = Math.random();
       const spot = pick(["plaza", "tree", "flowers", "gate", "meadow", "bench"]);
@@ -16396,9 +25253,7 @@ export const Actions = {
         misc.lostItem = { itemName: pick(LOST_TRINKETS), category: "trinket", ownerId: "", spot, day: args.localDate };
       }
       misc.lostDay = args.localDate;
-      await db.update(schema.worldState)
-        .set({ miscState: JSON.stringify(misc) })
-        .where(eq(schema.worldState.id, 1));
+      await patchWorld(db, { misc });
       await addLog(db, "lostitem", "何か光っている…", `庭の片隅で、何か小さなものがキラッと光っていた。誰かの落とし物みたいだ。`, [], []);
       await debugLog(db, `落とし物「${misc.lostItem.itemName}」を庭に出現させた（デバッグ）。`);
       ctx.invalidateQueries();
@@ -16407,30 +25262,28 @@ export const Actions = {
   }),
 
   debugCreature: defineAction({
-    description: "Debug: call a small garden creature right now (butterfly / bird / pond frog — the frog needs the pond built). An outdoor resident reacts in character; the visit lasts about 20 minutes.",
+    description: "Debug: call a small garden creature right now (butterfly / bird / pond frog — the frog needs the pond built; gull / hermit crab / crab are the seaside cove's visitors; fennec / sand lizard / desert bird are the desert oasis's visitors). An outdoor resident reacts in character; the visit lasts about 20 minutes.",
     request: z.object({
-      kind: z.enum(["butterfly", "bird", "frog"]),
+      kind: z.enum(["butterfly", "bird", "frog", "gull", "hermit", "crab", "fennec", "lizard", "sandbird"]),
       localHour: z.number().int().min(0).max(23),
       localDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
     }),
-    response: z.object({ ok: z.literal(true), active: z.enum(["butterfly", "bird", "frog"]) }),
+    response: z.object({ ok: z.literal(true), active: z.enum(["butterfly", "bird", "frog", "gull", "hermit", "crab", "fennec", "lizard", "sandbird"]) }),
     async handler(ctx, args): Promise<{ ok: true; active: CreatureKind }> {
       requireOwner(ctx);
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
-      const tick = await runTick(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
       if (args.kind === "frog" && !buildUnlocked(tick.buildStage, "pond")) {
         throw new Error("カエルは池が完成してから来ます");
       }
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      const st = await loadWorld(db);
       const misc = parseMisc(st?.miscState);
       misc.creatureKind = args.kind;
       misc.creatureUntil = Date.now() + 20 * 60_000;
       misc.creatureReacted = false;
-      await db.update(schema.worldState)
-        .set({ miscState: JSON.stringify(misc) })
-        .where(eq(schema.worldState.id, 1));
-      await debugLog(db, `庭のいきもの「${CREATURES[args.kind].name}」を呼んだ（デバッグ）。`);
+      await patchWorld(db, { misc });
+      await debugLog(db, `庭のいきもの「${creatureDef(args.kind).name}」を呼んだ（デバッグ）。`);
       ctx.invalidateQueries();
       return { ok: true as const, active: args.kind };
     },
@@ -16448,7 +25301,7 @@ export const Actions = {
       requireOwner(ctx);
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
-      const tick = await runTick(ctx, db, {
+      const tick = await runTickLocked(ctx, db, {
         localHour: args.localHour,
         localDate: args.localDate,
         forceKind: `seasonal:${args.eventId}`,
@@ -16475,8 +25328,8 @@ export const Actions = {
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
       if (args.a === args.b) throw new Error("約束は二人でするものです");
-      const tick = await runTick(ctx, db, { localHour: args.localHour, localDate: args.localDate });
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const st = await loadWorld(db);
       const misc = parseMisc(st?.miscState);
       const acts = promiseActsFor(tick.buildStage);
       const act = pick(acts.length > 0 ? acts : PROMISE_ACTIVITIES);
@@ -16489,9 +25342,7 @@ export const Actions = {
         dueDay: args.localDate,
         status: "pending",
       });
-      await db.update(schema.worldState)
-        .set({ miscState: JSON.stringify(misc) })
-        .where(eq(schema.worldState.id, 1));
+      await patchWorld(db, { misc });
       await debugLog(db, `${NAMES[args.a]}と${NAMES[args.b]}の約束「${act.label}」を今日が期限として登録した（デバッグ）。`);
       ctx.invalidateQueries();
       return { ok: true as const };
@@ -16596,35 +25447,85 @@ export const Actions = {
       requireOwner(ctx);
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
-      const tick = await runTick(ctx, db, { localHour: args.localHour, localDate: args.localDate });
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const st = await loadWorld(db);
       const cur = parseDesignState(st?.buildDesign);
       if (!cur || cur.forStage !== gidOf(tick.buildStage) || !cur.proposals[args.index]) {
         return { ok: true as const, entry: null };
       }
       cur.adopted = args.index;
-      await db
-        .update(schema.worldState)
-        .set({ buildDesign: JSON.stringify(cur) })
-        .where(eq(schema.worldState.id, 1));
+      await patchWorld(db, { buildDesign: JSON.stringify(cur) });
       const chosen = cur.proposals[args.index] as DesignProposal;
       const project = activeProjects()[tick.buildStage] as BuildProject;
       const proposer = tick.residents.find((r) => r.id === chosen.proposer) ?? tick.residents[0] as ResidentRow;
       const friend = tick.residents.find((r) => r.id !== chosen.proposer) ?? proposer;
-      const out = await genEventDialogue(ctx, {
-        participants: [proposer, friend],
-        situation: `せんせいが「${project.name}」の設計案の中から、${NAMES[chosen.proposer as ResidentId]}案『${chosen.name}』（${chosen.desc}）を選んでくれた場面。提案者の嬉しそうな一言と、もう一人の応援の一言を短く。`,
-        phase: tick.phase,
-        weather: tick.weather,
-        fallback: {
-          narration: `せんせいが「${project.name}」の設計に、${NAMES[chosen.proposer as ResidentId]}案『${chosen.name}』を選んだ。${chosen.desc}`,
-          lines: [
-            { speaker: chosen.proposer, text: `選んでくれてありがとう！『${chosen.name}』、絶対いいものにするね！` },
-            { speaker: friend.id, text: "いい案だと思う！完成が楽しみだね。" },
-          ],
-        },
-      });
+      // The choice is already stored; only the diary entry follows,
+      // so the scene is generated outside the world lock.
+      const out = await outsideWorldLock(ctx, () =>
+        genEventDialogue(ctx, {
+          participants: [proposer, friend],
+          situation: `せんせいが「${project.name}」の設計案の中から、${NAMES[chosen.proposer as ResidentId]}案『${chosen.name}』（${chosen.desc}）を選んでくれた場面。提案者の嬉しそうな一言と、もう一人の応援の一言を短く。`,
+          phase: tick.phase,
+          weather: tick.weather,
+          fallback: {
+            narration: `せんせいが「${project.name}」の設計に、${NAMES[chosen.proposer as ResidentId]}案『${chosen.name}』を選んだ。${chosen.desc}`,
+            lines: [
+              { speaker: chosen.proposer, text: `選んでくれてありがとう！『${chosen.name}』、絶対いいものにするね！` },
+              { speaker: friend.id, text: "いい案だと思う！完成が楽しみだね。" },
+            ],
+          },
+        }),
+      );
       const entry = await addLog(db, "design", `${project.name}の設計が決まった`, out.narration, out.lines, [chosen.proposer, friend.id]);
+      ctx.invalidateQueries();
+      return { ok: true as const, entry };
+    },
+  }),
+
+  adoptLifeProposal: defineAction({
+    description: "Adopt one of the waiting 暮らしの工事 proposals on a completed land: it becomes the current life work and is built with gathered materials and resident labor until it stands on the land for good.",
+    request: z.object({
+      index: z.number().int().min(0).max(2),
+      localHour: z.number().int().min(0).max(23),
+      localDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    }),
+    response: z.object({ ok: z.literal(true), entry: logEntrySchema.nullable() }),
+    async handler(ctx, args): Promise<{ ok: true; entry: LogEntryOut | null }> {
+      requireOwner(ctx);
+      ctx = withHandlerInferenceTimeout(ctx);
+      const db = getDb(ctx);
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const kt = await loadKaitaku(db);
+      const key = kt.lifeProposals[args.index];
+      const def = key ? lifeDef(key) : undefined;
+      // One life work at a time; anything else is answered honestly
+      // with no entry rather than a fake adoption.
+      if (kt.cycle === 0 || tick.buildStage < KAITAKU_PROJECTS.length || !def || kt.lifeCurrent) {
+        return { ok: true as const, entry: null };
+      }
+      kt.lifeProposals = kt.lifeProposals.filter((k) => k !== def.key);
+      kt.lifeCurrent = { key: def.key, progress: 0 };
+      await saveKaitaku(db, kt);
+      const proposer = tick.residents.find((r) => r.id === def.proposer) ?? (tick.residents[0] as ResidentRow);
+      const friend = tick.residents.find((r) => r.id !== def.proposer) ?? proposer;
+      // The adoption is already stored; only the diary entry follows,
+      // so the scene is generated outside the world lock.
+      const out = await outsideWorldLock(ctx, () =>
+        genEventDialogue(ctx, {
+          participants: [proposer, friend],
+          situation: `せんせいが暮らしの工事の提案の中から、${NAMES[def.proposer as ResidentId]}案「${def.name}」を採用してくれた場面。${def.desc}。これから素材を集めて作り始める。提案者の嬉しそうな一言と、もう一人の応援の一言を短く。`,
+          phase: tick.phase,
+          weather: tick.weather,
+          fallback: {
+            narration: `せんせいが暮らしの工事に、${NAMES[def.proposer as ResidentId]}案「${def.name}」を選んだ。${def.desc}。`,
+            lines: [
+              { speaker: def.proposer, text: "やったー！選んでくれてありがとう！さっそく素材を集めよう！" },
+              { speaker: friend.id, text: pickLine(LIFE_FRIEND_LINES[friend.id] ?? "いいね！手伝うよ！") },
+            ],
+          },
+        }),
+      );
+      const entry = await addLog(db, "lifework", `暮らしの工事が決まった：${def.name}`, out.narration, out.lines, [proposer.id, friend.id]);
       ctx.invalidateQueries();
       return { ok: true as const, entry };
     },
@@ -16638,14 +25539,22 @@ export const Actions = {
       status: z.enum(["candidate", "none"]),
       stage: z.number().nullable(),
       url: z.string().nullable(),
+      // The candidate's blob key, echoed back to verifyStagePainting
+      // so the verdict is applied to the very image that was checked.
+      key: z.string().nullable().optional(),
       attempt: z.number(),
     }),
-    async handler(ctx): Promise<{ ok: true; status: "candidate" | "none"; stage: number | null; url: string | null; attempt: number }> {
-      requireOwner(ctx);
+    async handler(ctx): Promise<{ ok: true; status: "candidate" | "none"; stage: number | null; url: string | null; key?: string | null; attempt: number }> {
+      // Owner only; driven passively by every viewer's page while a
+      // painting is pending, so a non-owner gets "none" (no work, no
+      // write) rather than a thrown 500 — same shape as remeasureStageAnchors.
+      if (!isOwnerCtx(ctx)) {
+        return { ok: true as const, status: "none" as const, stage: null, url: null, attempt: 0 };
+      }
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
       await ensureSeeded(db);
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      const st = await loadWorld(db);
       const bg = parseBgState(st?.buildBg);
       if (bg.pending == null || bg.failed[String(bg.pending)]) {
         return { ok: true as const, status: "none" as const, stage: null, url: null, attempt: 0 };
@@ -16657,38 +25566,120 @@ export const Actions = {
           status: "candidate" as const,
           stage,
           url: await ctx.blobs.getUrl(bg.candidate.key),
+          key: bg.candidate.key,
           attempt: bg.candidate.attempt,
         };
+      }
+      // A gate-critical painting that just gave up sits out its
+      // cooldown instead of regenerating in a tight loop.
+      if ((bg.retryAfter[String(stage)] ?? 0) > Date.now()) {
+        return { ok: true as const, status: "none" as const, stage: null, url: null, attempt: 0 };
       }
       const designs = parseDesigns(st?.buildDesigns);
       const attempt = bg.retryMissing.length > 0 ? 2 : 1;
       const ktNow = parseKaitaku(st?.kaitakuState);
+      // A departure being prepared paints the NEXT land's bare
+      // stage: its own variant, untouched clearing, no shelter yet.
+      const dep = ktNow.departure;
+      const isDeparture = !!dep && stage === (ktNow.cycle + 1) * GID_STRIDE;
+      const stageLand = landOfGid(stage);
+      const stageTheme = themeForCycle(ktNow, stageLand.cycle);
+      // 地形の連続性: the land's fixed geography rides along as a
+      // prompt invariant, derived from its earliest adopted
+      // painting when not yet stored (for the seaside land that is
+      // its bare painting — the water on the right). A departure's
+      // bare painting has no predecessor to inherit from: the
+      // variant text alone describes its geography, and adopting
+      // it founds the template instead.
+      const terrain = stageLand.cycle > 0 ? deriveTerrainTemplate(bg, stageLand.cycle) : null;
+      const terrainText = terrain ? terrainInvariantText(terrain, stageTheme) : "";
       const prompt = stagePaintingPrompt(stage, designs, bg.retryMissing, {
-        variant: ktNow.variant,
-        cleared: ktNow.cleared,
-        tentTier: tentTierOf(ktNow),
+        variant: isDeparture && dep ? ktNow.cycle % variantsOfTheme(dep.theme).length : ktNow.variant,
+        cleared: isDeparture ? 0 : ktNow.cleared,
+        tentTier: isDeparture ? 1 : tentTierOf(ktNow),
+        // 描き直し: the viewer's note for this stage's repaint, if
+        // this pending job is one (it survives the retry round too).
+        note: bg.redraw && bg.redraw.gid === stage ? bg.redraw.note : undefined,
+        theme: stageTheme,
+        terrainText: terrainText || undefined,
+        // 暮らしの工事: a regeneration of the completed land's stage
+        // weaves in every life facility standing on it.
+        lifeScenes:
+          landOfGid(stage).cycle === ktNow.cycle && landOfGid(stage).stage >= KAITAKU_PROJECTS.length
+            ? ktNow.lifeDone.flatMap((k) => {
+                const d = lifeDef(k);
+                return d ? [d.scene] : [];
+              })
+            : undefined,
+        // おうちの段階開発: a (re)painting of the cabin slot's stage
+        // on a staged land draws the house at its current stage of
+        // growth. (The completion stage's own painting — one stage
+        // later — draws the finished house as a project landmark,
+        // not through here.)
+        houseScene: ((): string | undefined => {
+          if (stageLand.cycle !== ktNow.cycle || !houseStagedLand(ktNow)) return undefined;
+          if (stageLand.stage !== cabinIndexOf(stageTheme)) return undefined;
+          const hs = houseStageOf(ktNow, st?.buildStage ?? 0);
+          return hs >= 1 && hs <= HOUSE_STAGE_TOTAL ? houseSceneDesc(hs, stageTheme) : undefined;
+        })(),
       });
-      const media = await ctx.tool.generate_media(prompt, {
-        orientation: "landscape",
-        key: `stage-bg-${stage}-a${attempt}-${Date.now()}`,
-      });
-      bg.candidate = { stage, key: media.blobKey, attempt };
-      await db
-        .update(schema.worldState)
-        .set({ buildBg: JSON.stringify(bg) })
-        .where(eq(schema.worldState.id, 1));
+      // Painting takes minutes: it runs outside the world lock. The
+      // re-read below happens back inside it, so the re-check and the
+      // candidate write are one step.
+      const media = await outsideWorldLock(ctx, () =>
+        ctx.tool.generate_media(prompt, {
+          orientation: "landscape",
+          key: `stage-bg-${stage}-a${attempt}-${Date.now()}`,
+        }),
+      );
+      // Generation is slow: re-read before storing the candidate, so
+      // the stale snapshot read above can never be written back (it
+      // rewound `pending` to this stage when the next project had
+      // completed meanwhile, losing the new stage's painting for good,
+      // and dropped anchors a remeasure had stored). Defer to whatever
+      // state won: a closed / moved-on slot gets nothing, a candidate
+      // a racing call stored is reused.
+      const fresh = await loadWorld(db);
+      const cur = parseBgState(fresh?.buildBg);
+      if (cur.pending !== stage || cur.failed[String(stage)]) {
+        return { ok: true as const, status: "none" as const, stage: null, url: null, attempt: 0 };
+      }
+      if (cur.candidate && cur.candidate.stage === stage) {
+        return {
+          ok: true as const,
+          status: "candidate" as const,
+          stage,
+          url: await ctx.blobs.getUrl(cur.candidate.key),
+          key: cur.candidate.key,
+          attempt: cur.candidate.attempt,
+        };
+      }
+      // Fix the land's terrain template the first time it is
+      // derived, so every later stage inherits exactly this
+      // geography (the derivation itself is read-only and never
+      // touches the paintings or anchors it was measured from).
+      if (terrain && stageLand.cycle > 0 && !cur.terrain[String(stageLand.cycle)]) {
+        cur.terrain[String(stageLand.cycle)] = terrain;
+      }
+      cur.candidate = { stage, key: media.blobKey, attempt };
+      await patchWorld(db, { buildBg: JSON.stringify(cur) });
       ctx.invalidateQueries();
-      return { ok: true as const, status: "candidate" as const, stage, url: media.url, attempt };
+      return { ok: true as const, status: "candidate" as const, stage, url: media.url, key: media.blobKey, attempt };
     },
   }),
 
   verifyStagePainting: defineAction({
-    description: "Vision-check a candidate stage painting (sent by the client as a JPEG) against the landmarks that must still exist. Only a painting that passes is adopted as the stage's background; a failed candidate is retried once with the missing landmarks emphasized, then given up on — the built-in painting always survives a failed check.",
+    description: "Vision-check a candidate stage painting (sent by the client as a JPEG) against the landmarks that must still exist. Only a painting that passes is adopted as the stage's background; a failed candidate is retried once with the missing landmarks emphasized, then given up on — the built-in painting always survives a failed check. On a frontier land the check also covers position: the candidate's measured layout is compared with the previous stage's adopted painting (or the land's fixed terrain template), and a landmark that has moved — above all the water crossing to the other side of the picture — rejects the candidate through the same retry path.",
     request: z.object({
       // A global stage id: 1-10 in the original garden, cycle*100 + 0-10
       // on a frontier land (whose bare stage 0 is generated too).
       stage: z.number().int().min(0).max(99_999),
       image: z.object({ dataBase64: z.string().min(1), mimeType: z.string() }),
+      // The candidate's blob key the client actually checked (from
+      // generateStagePainting; optional for older pages): a candidate
+      // replaced in the meantime is never judged — or adopted — on
+      // another image's verdict.
+      key: z.string().min(1).optional(),
     }),
     response: z.object({
       ok: z.literal(true),
@@ -16700,97 +25691,294 @@ export const Actions = {
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
       await ensureSeeded(db);
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      const st = await loadWorld(db);
       const bg = parseBgState(st?.buildBg);
       if (!bg.candidate || bg.candidate.stage !== args.stage || bg.pending !== args.stage) {
+        return { ok: true as const, status: "none" as const, missing: [] };
+      }
+      const candidateKey = bg.candidate.key;
+      const candidateAttempt = bg.candidate.attempt;
+      if (args.key !== undefined && args.key !== candidateKey) {
         return { ok: true as const, status: "none" as const, missing: [] };
       }
       if (args.image.mimeType !== "image/jpeg" && args.image.mimeType !== "image/png") {
         return { ok: true as const, status: "rejected" as const, missing: [] };
       }
+      // Every terminal write re-reads first and applies its change to
+      // the FRESH state, only while this very candidate is still the
+      // pending one: the vision / measure calls are slow, and writing
+      // the snapshot read above back wholesale could resurrect a
+      // finished cycle or wipe anchors stored meanwhile.
+      const commit = async (apply: (cur: BuildBgState) => void): Promise<boolean> => {
+        const fresh = await loadWorld(db);
+        const cur = parseBgState(fresh?.buildBg);
+        if (!cur.candidate || cur.candidate.key !== candidateKey || cur.pending !== args.stage) return false;
+        apply(cur);
+        await patchWorld(db, { buildBg: JSON.stringify(cur) });
+        ctx.invalidateQueries();
+        return true;
+      };
       // The camp landmark follows the land's current tent tier: a
       // candidate drawn as a lean-to must not be checked for a canvas
       // tent (or the other way round after the first cloth).
       const ktVerify = parseKaitaku(st?.kaitakuState);
       const landVerify = landOfGid(args.stage);
+      // A painting a stage transition is waiting on （移行ゲート）
+      // is never given up on for good (see the give-up branch).
+      const criticalGid = gateCriticalGid(bg, ktVerify);
       const tierVerify: 0 | 1 =
         landVerify.cycle > 0 && landVerify.cycle === ktVerify.cycle ? tentTierOf(ktVerify) : 1;
-      const landmarks = stageLandmarks(args.stage, tierVerify);
+      // 暮らしの工事 facilities are checked too when the candidate
+      // depicts the land they stand on.
+      const lifeVerify =
+        landVerify.cycle > 0 && landVerify.cycle === ktVerify.cycle && landVerify.stage >= KAITAKU_PROJECTS.length
+          ? ktVerify.lifeDone
+          : [];
+      // おうちの段階開発: a candidate for the cabin slot's stage on
+      // the lived staged land is also checked for the house's
+      // current form (frame / walls / finished house).
+      const themeVerify = themeForCycle(ktVerify, landVerify.cycle);
+      const houseVerify =
+        landVerify.cycle > 0 && landVerify.cycle === ktVerify.cycle && houseStagedLand(ktVerify) &&
+        landVerify.stage === cabinIndexOf(themeVerify)
+          ? houseStageOf(ktVerify, st?.buildStage ?? 0)
+          : 0;
+      const landmarks = stageLandmarks(args.stage, tierVerify, lifeVerify, themeVerify, houseVerify);
       const checkSchema = z.object({
         checks: z.array(z.object({ key: z.string(), present: z.boolean() })),
       });
       let missing: string[] | null = null;
       try {
-        const out = await ctx.inference.complete(
-          [
-            `This is a watercolor illustration of a small ${landOfGid(args.stage).cycle > 0 ? "frontier clearing" : "garden"}. Check carefully whether each of these landmarks is clearly visible in the picture:`,
-            ...landmarks.map((l) => `- key "${l.key}": ${l.desc}`),
-            `Answer with one check per landmark key: present=true only when the landmark is actually drawn and recognizable, false when it is missing, deformed beyond recognition, or replaced by something else.`,
-          ].join("\n"),
-          {
-            schema: checkSchema,
-            images: [{ dataBase64: args.image.dataBase64, mimeType: args.image.mimeType as "image/jpeg" | "image/png", caption: "candidate garden painting" }],
-          },
+        // The vision check is slow and reads only the image: it runs
+        // outside the world lock (commit re-reads inside it).
+        const out = await outsideWorldLock(ctx, () =>
+          ctx.inference.complete(
+            [
+              `This is a watercolor illustration of a small ${landOfGid(args.stage).cycle > 0 ? "frontier clearing" : "garden"}. Check carefully whether each of these landmarks is clearly visible in the picture:`,
+              ...landmarks.map((l) => `- key "${l.key}": ${l.desc}`),
+              `Answer with one check per landmark key: present=true only when the landmark is actually drawn and recognizable, false when it is missing, deformed beyond recognition, or replaced by something else.`,
+            ].join("\n"),
+            {
+              schema: checkSchema,
+              images: [{ dataBase64: args.image.dataBase64, mimeType: args.image.mimeType as "image/jpeg" | "image/png", caption: "candidate garden painting" }],
+            },
+          ),
         );
         const present = new Map(out.checks.map((c) => [c.key, c.present]));
         missing = landmarks.filter((l) => present.get(l.key) !== true).map((l) => l.key);
-      } catch {
+      } catch (e) {
+        noteSilentFailure("verifyStagePainting", e);
         // Verification itself failed: never adopt an unverified
         // painting. Count it as a rejection without missing info.
         missing = null;
       }
+      let miss = missing ?? [];
       if (missing !== null && missing.length === 0) {
-        bg.keys[String(args.stage)] = bg.candidate.key;
-        if (landVerify.cycle > 0) {
-          bg.tentTiers[String(args.stage)] = tierVerify;
-          delete bg.tentFailedTier[String(args.stage)];
-        }
-        bg.candidate = null;
-        bg.pending = null;
-        bg.retryMissing = [];
+        const adoptedKey = candidateKey;
         // Measure this painting's own layout before it goes on
         // screen, so the garden's interactive anchors follow the
         // picture (a generated composition puts the farm, pond and
         // kitchen where it likes, not where the built-in paintings
-        // have them). Failure just leaves the built-in layout.
-        const layout = await measurePaintingLayout(
-          ctx,
-          {
-            dataBase64: args.image.dataBase64,
-            mimeType: args.image.mimeType as "image/jpeg" | "image/png",
-          },
-          landOfGid(args.stage).cycle > 0,
+        // have them). The anchors are bound to this painting's key.
+        // A failed measurement must not leave the REPLACED painting's
+        // anchors standing (they would place the farm chips where the
+        // old picture had its beds): they are dropped, and the client
+        // re-measures the painting on screen (bgMeasure).
+        const measured = await outsideWorldLock(ctx, () =>
+          measurePaintingLayout(
+            ctx,
+            {
+              dataBase64: args.image.dataBase64,
+              mimeType: args.image.mimeType as "image/jpeg" | "image/png",
+            },
+            landOfGid(args.stage).cycle > 0,
+            themeForCycle(ktVerify, landVerify.cycle),
+          ),
         );
-        if (layout) bg.anchors[String(args.stage)] = layout;
-        await db
-          .update(schema.worldState)
-          .set({ buildBg: JSON.stringify(bg) })
-          .where(eq(schema.worldState.id, 1));
-        ctx.invalidateQueries();
-        return { ok: true as const, status: "adopted" as const, missing: [] };
+        const layout = measured.anchors;
+        // 地形の連続性: existence is not enough — a candidate that
+        // MOVED the land's water, cave or facilities is a different
+        // place wearing the same names. Compare its measured
+        // layout against the reference painting's (the previous
+        // stage's adopted painting, this stage's own for a
+        // repaint, or the land's terrain template when the
+        // previous painting was never measured). A moved landmark
+        // rejects the candidate through the ordinary retry path
+        // below, reported in `missing` like a missing one. The
+        // original garden (cycle 0) keeps its existence-only
+        // check, exactly as before; a candidate whose layout could
+        // not be measured, or a land with no reference yet, is
+        // likewise judged on existence alone.
+        const refAnchors = landVerify.cycle > 0 ? referenceAnchorsFor(bg, args.stage) : null;
+        const moved = layout && refAnchors ? movedLandmarks(landmarks, refAnchors, layout) : [];
+        if (moved.length === 0) {
+        const won = await commit((cur) => {
+          const sk = String(args.stage);
+          cur.keys[sk] = adoptedKey;
+          if (landVerify.cycle > 0) {
+            cur.tentTiers[sk] = tierVerify;
+            delete cur.tentFailedTier[sk];
+            // おうちの段階開発: record the house stage this painting
+            // was verified at, so the live garden can tell a frame
+            // painting from a walls one (see buildWorld's filter).
+            if (houseStagedLand(ktVerify) && landVerify.stage === cabinIndexOf(themeVerify)) {
+              cur.houseStages[sk] = houseVerify;
+              delete cur.houseFailedStage[sk];
+            }
+          }
+          // A redraw that made it here is done: its note must not
+          // leak into the next ordinary generation for this stage.
+          if (cur.redraw && cur.redraw.gid === args.stage) cur.redraw = null;
+          if (cur.redrawFailed === args.stage) cur.redrawFailed = null;
+          cur.candidate = null;
+          cur.pending = null;
+          cur.retryMissing = [];
+          delete cur.anchorTries[sk];
+          // A new painting starts with a clean recovery slate: any
+          // record here belongs to the painting it replaces.
+          delete cur.anchorRecovery[sk];
+          if (layout) {
+            cur.anchors[sk] = layout;
+            cur.anchorKeys[sk] = adoptedKey;
+            delete cur.anchorFailures[sk];
+          } else {
+            delete cur.anchors[sk];
+            delete cur.anchorKeys[sk];
+            // Say why this painting starts life on the built-in
+            // layout (the debug panel shows it) instead of letting
+            // the failed measurement pass silently.
+            if (measured.failReason) {
+              cur.anchorFailures[sk] = {
+                key: adoptedKey,
+                reason: measured.failReason,
+                at: Date.now(),
+                ...(measured.failDetail ? { detail: measured.failDetail } : {}),
+              };
+            }
+          }
+          // 地形テンプレート: the first adoption on a land under
+          // this rule fixes the land's geography — derived from
+          // its earliest measured painting when one exists (the
+          // seaside land's bare painting), otherwise from this
+          // painting itself (a new land's bare stage founds it).
+          if (landVerify.cycle > 0 && !cur.terrain[String(landVerify.cycle)]) {
+            const derived = deriveTerrainTemplate(cur, landVerify.cycle);
+            if (derived) {
+              cur.terrain[String(landVerify.cycle)] = derived;
+            } else if (layout) {
+              const t = terrainFromAnchors(layout, args.stage);
+              if (t) cur.terrain[String(landVerify.cycle)] = t;
+            }
+          }
+        });
+        return { ok: true as const, status: won ? ("adopted" as const) : ("none" as const), missing: [] };
+        }
+        // The candidate MOVED part of the land: reject it with
+        // the moved keys as its `missing`, so it takes the
+        // ordinary emphasized-retry / give-up path below and the
+        // painting currently on screen stays untouched.
+        miss = moved;
       }
-      const miss = missing ?? [];
-      if (bg.candidate.attempt >= 2) {
-        bg.failed[String(args.stage)] = true;
-        if (landVerify.cycle > 0) bg.tentFailedTier[String(args.stage)] = tierVerify;
-        bg.candidate = null;
-        bg.pending = null;
-        bg.retryMissing = [];
-        await db
-          .update(schema.worldState)
-          .set({ buildBg: JSON.stringify(bg) })
-          .where(eq(schema.worldState.id, 1));
-        ctx.invalidateQueries();
-        return { ok: true as const, status: "failed" as const, missing: miss };
+      if (candidateAttempt >= 2) {
+        // 描き直し: a redraw that fails its retry simply ends — the
+        // current painting (keys / anchors untouched) stays, no
+        // generic `failed` mark is left on the stage (that would
+        // block unrelated repaints), and redrawFailed lets the
+        // panel say the repaint was set aside.
+        if (bg.redraw && bg.redraw.gid === args.stage) {
+          const won = await commit((cur) => {
+            if (cur.redraw && cur.redraw.gid === args.stage) cur.redraw = null;
+            cur.redrawFailed = args.stage;
+            cur.candidate = null;
+            cur.pending = null;
+            cur.retryMissing = [];
+          });
+          return { ok: true as const, status: won ? ("failed" as const) : ("none" as const), missing: miss };
+        }
+        if (criticalGid === args.stage) {
+          // 移行ゲート: a transition is waiting on this painting, so
+          // giving up is a cooldown, not a dead end — the job stays
+          // pending and generation retries once the cooldown passes
+          // (processStageGates also re-queues it). The garden keeps
+          // living on the previous stage meanwhile.
+          const won = await commit((cur) => {
+            cur.candidate = null;
+            cur.retryMissing = [];
+            cur.retryAfter[String(args.stage)] = Date.now() + GATE_RETRY_MS;
+          });
+          return { ok: true as const, status: won ? ("failed" as const) : ("none" as const), missing: miss };
+        }
+        const won = await commit((cur) => {
+          cur.failed[String(args.stage)] = true;
+          if (landVerify.cycle > 0) cur.tentFailedTier[String(args.stage)] = tierVerify;
+          if (landVerify.cycle > 0 && houseStagedLand(ktVerify) && landVerify.stage === cabinIndexOf(themeVerify)) {
+            cur.houseFailedStage[String(args.stage)] = houseVerify;
+          }
+          cur.candidate = null;
+          cur.pending = null;
+          cur.retryMissing = [];
+        });
+        return { ok: true as const, status: won ? ("failed" as const) : ("none" as const), missing: miss };
       }
-      bg.retryMissing = miss;
+      const won = await commit((cur) => {
+        cur.retryMissing = miss;
+        cur.candidate = null;
+      });
+      return { ok: true as const, status: won ? ("rejected" as const) : ("none" as const), missing: miss };
+    },
+  }),
+
+  requestStageRepaint: defineAction({
+    description: "Queue a user-requested repaint （描き直し） of the current stage's background painting, with an optional one-line note (e.g. 水の面積を狭く) woven into the generation prompt. The current painting stays on screen until the new candidate is generated, vision-verified, adopted and anchor-measured — the same gate as a stage transition; a failed repaint leaves the current painting untouched. Only the painting state changes: no resident, diary, album or world data is touched.",
+    request: z.object({
+      note: z.string().max(120).optional(),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      status: z.enum(["queued", "busy", "already"]),
+      gid: z.number().nullable(),
+      note: z.string().nullable(),
+    }),
+    async handler(ctx, args): Promise<{ ok: true; status: "queued" | "busy" | "already"; gid: number | null; note: string | null }> {
+      requireOwner(ctx);
+      const db = getDb(ctx);
+      await ensureSeeded(db);
+      const st = await loadWorld(db);
+      if (!st) return { ok: true as const, status: "busy" as const, gid: null, note: null };
+      const kt = parseKaitaku(st.kaitakuState);
+      setActiveLand(kt);
+      const gid = gidOf(st.buildStage ?? 0);
+      const bg = parseBgState(st.buildBg);
+      // A transition is being prepared or waited on: its painting
+      // owns the single pending slot, and the lived stage is about
+      // to change anyway — the repaint waits for a calmer moment.
+      if (bg.gate || kt.departure) {
+        return { ok: true as const, status: "busy" as const, gid, note: null };
+      }
+      if (bg.pending != null) {
+        if (bg.redraw && bg.pending === gid && bg.redraw.gid === gid) {
+          return { ok: true as const, status: "already" as const, gid, note: bg.redraw.note || null };
+        }
+        return { ok: true as const, status: "busy" as const, gid: bg.pending, note: null };
+      }
+      const note = (args.note ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
+      const sk = String(gid);
+      // Queue the repaint of the CURRENT stage. The adopted painting
+      // and its anchors are deliberately NOT touched: they keep
+      // being served until verifyStagePainting adopts the new
+      // candidate (which also re-measures its anchors).
+      delete bg.failed[sk];
+      delete bg.tentFailedTier[sk];
+      delete bg.houseFailedStage[sk];
+      delete bg.retryAfter[sk];
+      bg.pending = gid;
       bg.candidate = null;
-      await db
-        .update(schema.worldState)
-        .set({ buildBg: JSON.stringify(bg) })
-        .where(eq(schema.worldState.id, 1));
+      bg.retryMissing = [];
+      bg.redraw = { gid, note };
+      bg.redrawFailed = null;
+      await patchWorld(db, { buildBg: JSON.stringify(bg) });
       ctx.invalidateQueries();
-      return { ok: true as const, status: "rejected" as const, missing: miss };
+      return { ok: true as const, status: "queued" as const, gid, note: note || null };
     },
   }),
 
@@ -16803,24 +25991,193 @@ export const Actions = {
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
       await ensureSeeded(db);
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      const st = await loadWorld(db);
       const bg = parseBgState(st?.buildBg);
       let seeded = 0;
       for (const [stageKey, blobKey] of Object.entries(bg.keys)) {
         const known = KNOWN_BG_ANCHORS[blobKey];
         if (known && !bg.anchors[stageKey]) {
           bg.anchors[stageKey] = known;
+          bg.anchorKeys[stageKey] = blobKey;
           seeded++;
         }
       }
       if (seeded > 0) {
-        await db
-          .update(schema.worldState)
-          .set({ buildBg: JSON.stringify(bg) })
-          .where(eq(schema.worldState.id, 1));
+        await patchWorld(db, { buildBg: JSON.stringify(bg) });
         ctx.invalidateQueries();
       }
       return { ok: true as const, seeded };
+    },
+  }),
+
+  remeasureStageAnchors: defineAction({
+    description: "Re-derive the facility layout (anchors) of an already adopted stage painting that the garden is showing, from the painting itself (sent by the client as a JPEG): used when the stored anchors were never measured on this painting (measurement failed at adoption, or they were left over from a painting it replaced) or lack the farm beds the painting should show. The anchors are bound to the painting's blob key; the automatic (page-load) driver gets a few attempts per painting at most. A manual request (the owner's explicit press in the debug panel) resets that attempt budget for the painting first, so a spent cap never locks the owner out of fixing a mis-measured painting; a failed pass records why (inference error vs unusable answer) for the debug panel. A recovery request (the automatic driver's slow retry for a painting whose attempt budget is spent but whose anchors are still unbound) is gated server-side by a 30-minute cooldown and a per-day cap, recorded before the vision call so parallel pages cannot stampede it.",
+    request: z.object({
+      // A global stage id (cycle * 100 + local stage).
+      stage: z.number().int().min(0).max(99_999),
+      // The painting URL the client measured, so a painting swapped
+      // in the meantime is never measured under the wrong key.
+      url: z.string().min(1),
+      image: z.object({ dataBase64: z.string().min(1), mimeType: z.string() }),
+      // True only for the owner's explicit re-measure press in the
+      // debug panel: resets the per-painting attempt budget before
+      // measuring. The automatic driver never sets it, so its cap
+      // (runaway protection) is unchanged.
+      manual: z.boolean().optional(),
+      // True only for the automatic driver's slow recovery attempt
+      // on a painting whose ordinary attempt budget is spent but
+      // whose anchors are still unbound. Gated by the recovery
+      // cooldown / daily cap (anchorRecoveryDue); never set by the
+      // manual press or the ordinary driver.
+      recovery: z.boolean().optional(),
+      // The viewer's local date (YYYY-MM-DD): the recovery daily
+      // cap counts attempts per this date, like every other day
+      // roll in the garden. Only read for recovery requests.
+      localDate: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/)
+        .optional(),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      status: z.enum(["measured", "failed", "skipped"]),
+      // Why a "failed" pass failed: the vision call errored, or it
+      // answered but nothing usable came back. Null otherwise.
+      reason: z.enum(["inference", "unusable"]).nullable(),
+      // For an "inference" failure, the exception's safe
+      // classification ("schema" | "timeout" | "budget" | "cap" |
+      // an error type name) so the panel can tell a validation
+      // failure from a timeout. Null otherwise.
+      detail: z.string().nullable(),
+    }),
+    async handler(ctx, args): Promise<{ ok: true; status: "measured" | "failed" | "skipped"; reason: "inference" | "unusable" | null; detail: string | null }> {
+      // Owner only — but every viewer's page drives this passively on
+      // load (and a public-link viewer has no viewer context client-side
+      // to gate on), so a non-owner gets the ordinary "skipped" answer
+      // instead of a thrown 500. Nothing is read, measured or written.
+      if (!isOwnerCtx(ctx)) return { ok: true as const, status: "skipped" as const, reason: null, detail: null };
+      ctx = withHandlerInferenceTimeout(ctx);
+      const db = getDb(ctx);
+      await ensureSeeded(db);
+      if (args.image.mimeType !== "image/jpeg" && args.image.mimeType !== "image/png") {
+        return { ok: true as const, status: "skipped" as const, reason: null, detail: null };
+      }
+      const stageKey = String(args.stage);
+      const land = landOfGid(args.stage);
+      const st0 = await loadWorld(db);
+      const bg0 = parseBgState(st0?.buildBg);
+      const key = bg0.keys[stageKey];
+      if (!key) {
+        return { ok: true as const, status: "skipped" as const, reason: null, detail: null };
+      }
+      const manual = args.manual === true;
+      const recovery = !manual && args.recovery === true;
+      const localDate = args.localDate ?? new Date().toISOString().slice(0, 10);
+      if (manual) {
+        // The owner's explicit press: a painting whose layout is
+        // already measured on it (and complete — farm beds included
+        // where the farm stands) has nothing to redo; anything else
+        // is re-measured even when the automatic attempt budget for
+        // this painting is spent, by resetting that budget below.
+        const a0 = bg0.anchors[stageKey];
+        const complete =
+          anchorsBound(bg0, stageKey) &&
+          !(buildUnlocked(land.stage, "farm") && (a0?.farmPlots.length ?? 0) === 0);
+        if (complete) {
+          return { ok: true as const, status: "skipped" as const, reason: null, detail: null };
+        }
+      } else if (recovery) {
+        // The slow automatic recovery: only a painting whose
+        // ordinary budget is spent, still unbound, past its recovery
+        // cooldown and inside today's recovery cap may proceed —
+        // anything else is not due, whatever the caller claims.
+        if (!anchorRecoveryDue(bg0, stageKey, localDate, Date.now())) {
+          return { ok: true as const, status: "skipped" as const, reason: null, detail: null };
+        }
+      } else if (!anchorsNeedMeasure(bg0, stageKey, land.stage)) {
+        return { ok: true as const, status: "skipped" as const, reason: null, detail: null };
+      }
+      if ((await ctx.blobs.getUrl(key)) !== args.url) {
+        return { ok: true as const, status: "skipped" as const, reason: null, detail: null };
+      }
+      // Count the attempt before the slow vision call, so parallel
+      // tabs cannot run the cap over. A manual press restarts the
+      // count for this painting (the reset the cap exists to gate
+      // for the automatic driver, lifted for the owner's own hand).
+      // A recovery attempt leaves the ordinary count untouched (the
+      // cap stays reached — the gate's "proceed on the built-in
+      // layout" ruling stands) and instead books itself into the
+      // recovery record: today's count +1 and the next due time a
+      // full cooldown out, written now for the same reason.
+      if (recovery) {
+        const prevRec = bg0.anchorRecovery[stageKey];
+        bg0.anchorRecovery[stageKey] = {
+          key,
+          day: localDate,
+          count: prevRec && prevRec.key === key && prevRec.day === localDate ? prevRec.count + 1 : 1,
+          nextAt: Date.now() + ANCHOR_RECOVERY_COOLDOWN_MS,
+        };
+      } else {
+        const prev = bg0.anchorTries[stageKey];
+        bg0.anchorTries[stageKey] = {
+          key,
+          n: !manual && prev && prev.key === key ? prev.n + 1 : 1,
+        };
+      }
+      await patchWorld(db, { buildBg: JSON.stringify(bg0) });
+      // The attempt is booked; the slow measurement runs outside the
+      // world lock, and the re-read below happens back inside it.
+      const measured = await outsideWorldLock(ctx, () =>
+        measurePaintingLayout(
+          ctx,
+          {
+            dataBase64: args.image.dataBase64,
+            mimeType: args.image.mimeType as "image/jpeg" | "image/png",
+          },
+          land.cycle > 0,
+          themeForCycle(parseKaitaku(st0?.kaitakuState), land.cycle),
+        ),
+      );
+      const layout = measured.anchors;
+      // Re-read: the painting may have been replaced while measuring.
+      const st = await loadWorld(db);
+      const bg = parseBgState(st?.buildBg);
+      if (bg.keys[stageKey] !== key) return { ok: true as const, status: "skipped" as const, reason: null, detail: null };
+      // A failed pass keeps whatever was stored (the cap ends retries);
+      // a pass without farm beds never replaces a record that has them.
+      const keepOld =
+        !layout ||
+        (layout.farmPlots.length === 0 &&
+          anchorsBound(bg, stageKey) &&
+          (bg.anchors[stageKey]?.farmPlots.length ?? 0) > 0);
+      if (keepOld) {
+        // Record why the measurement failed, bound to this painting,
+        // so the debug panel can show "measurement failed — built-in
+        // layout in use" with the reason instead of staying silent.
+        // (The farm-guard keepOld above is not a failure: the pass
+        // answered fine, it just had nothing better to offer.)
+        if (!layout && measured.failReason) {
+          bg.anchorFailures[stageKey] = {
+            key,
+            reason: measured.failReason,
+            at: Date.now(),
+            ...(measured.failDetail ? { detail: measured.failDetail } : {}),
+          };
+          await patchWorld(db, { buildBg: JSON.stringify(bg) });
+          ctx.invalidateQueries();
+        }
+        return { ok: true as const, status: "failed" as const, reason: !layout ? measured.failReason : null, detail: !layout ? measured.failDetail : null };
+      }
+      bg.anchors[stageKey] = layout;
+      bg.anchorKeys[stageKey] = key;
+      delete bg.anchorFailures[stageKey];
+      // The painting is measured now: any recovery bookkeeping for
+      // it is done (a leftover record would be inert — recovery is
+      // only due while unbound — but there is nothing to recover).
+      delete bg.anchorRecovery[stageKey];
+      await patchWorld(db, { buildBg: JSON.stringify(bg) });
+      ctx.invalidateQueries();
+      return { ok: true as const, status: "measured" as const, reason: null, detail: null };
     },
   }),
 
@@ -16835,11 +26192,15 @@ export const Actions = {
       attempt: z.number(),
     }),
     async handler(ctx): Promise<{ ok: true; status: "candidate" | "none"; slot: string | null; url: string | null; attempt: number }> {
-      requireOwner(ctx);
+      // Owner only; passively driven by every viewer's page (see
+      // generateStagePainting) — a non-owner gets "none", not a 500.
+      if (!isOwnerCtx(ctx)) {
+        return { ok: true as const, status: "none" as const, slot: null, url: null, attempt: 0 };
+      }
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
       await ensureSeeded(db);
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      const st = await loadWorld(db);
       const bg = parseInteriorBg(st?.interiorBg);
       if (bg.pending == null || bg.failed[bg.pending]) {
         return { ok: true as const, status: "none" as const, slot: null, url: null, attempt: 0 };
@@ -16856,12 +26217,16 @@ export const Actions = {
       }
       const attempt = bg.retryMissing.length > 0 ? 2 : 1;
       const found = interiorDesignFor(bg, slot);
-      const media = await ctx.tool.generate_media(
-        interiorPaintingPrompt(slot, bg.retryMissing, found?.design ?? null, found?.inherited ?? false),
-        {
-          orientation: "landscape",
-          key: `interior-bg-${slot}-a${attempt}-${Date.now()}`,
-        },
+      // Painting takes minutes: it runs outside the world lock; the
+      // compare-and-swap below runs back inside it.
+      const media = await outsideWorldLock(ctx, () =>
+        ctx.tool.generate_media(
+          interiorPaintingPrompt(slot, bg.retryMissing, found?.design ?? null, found?.inherited ?? false),
+          {
+            orientation: "landscape",
+            key: `interior-bg-${slot}-a${attempt}-${Date.now()}`,
+          },
+        ),
       );
       // Store the candidate with a compare-and-swap on the raw
       // interior_bg string, re-checking fresh state each round:
@@ -16872,7 +26237,7 @@ export const Actions = {
       // its completion be celebrated a second time. On a lost race,
       // defer to whatever state won.
       for (let i = 0; i < 3; i++) {
-        const [fresh] = await db.select().from(schema.worldState).limit(1);
+        const fresh = await loadWorld(db);
         const raw = fresh?.interiorBg ?? null;
         const cur = parseInteriorBg(raw);
         if (cur.pending !== slot || cur.failed[slot]) {
@@ -16890,16 +26255,11 @@ export const Actions = {
         cur.candidate = { slot, key: media.blobKey, attempt };
         const next = JSON.stringify(cur);
         if (raw == null) {
-          await db.update(schema.worldState).set({ interiorBg: next }).where(eq(schema.worldState.id, 1));
+          await patchWorld(db, { interiorBg: next });
           ctx.invalidateQueries();
           return { ok: true as const, status: "candidate" as const, slot, url: media.url, attempt };
         }
-        const rows = await db
-          .update(schema.worldState)
-          .set({ interiorBg: next })
-          .where(and(eq(schema.worldState.id, 1), eq(schema.worldState.interiorBg, raw)))
-          .returning({ id: schema.worldState.id });
-        if (rows.length > 0) {
+        if (await patchWorld(db, { interiorBg: next }, { onlyIf: eq(schema.worldState.interiorBg, raw) })) {
           ctx.invalidateQueries();
           return { ok: true as const, status: "candidate" as const, slot, url: media.url, attempt };
         }
@@ -16928,7 +26288,7 @@ export const Actions = {
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
       await ensureSeeded(db);
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      const st = await loadWorld(db);
       const bg = parseInteriorBg(st?.interiorBg);
       if (!bg.candidate || bg.candidate.slot !== args.slot || bg.pending !== args.slot) {
         return { ok: true as const, status: "none" as const, missing: [] };
@@ -16956,7 +26316,7 @@ export const Actions = {
         | { won: false; alreadyAdopted: boolean };
       const claimTransition = async (mutate: (cur: InteriorBgState) => void): Promise<TerminalClaim> => {
         for (let i = 0; i < 3; i++) {
-          const [fresh] = await db.select().from(schema.worldState).limit(1);
+          const fresh = await loadWorld(db);
           const raw = fresh?.interiorBg ?? null;
           const cur = parseInteriorBg(raw);
           if (!cur.candidate || cur.candidate.slot !== args.slot || cur.pending !== args.slot || cur.candidate.key !== candidateKey) {
@@ -16965,19 +26325,16 @@ export const Actions = {
           mutate(cur);
           const next = JSON.stringify(cur);
           if (raw == null) {
-            await db.update(schema.worldState).set({ interiorBg: next }).where(eq(schema.worldState.id, 1));
+            await patchWorld(db, { interiorBg: next });
             return { won: true };
           }
-          const rows = await db
-            .update(schema.worldState)
-            .set({ interiorBg: next })
-            .where(and(eq(schema.worldState.id, 1), eq(schema.worldState.interiorBg, raw)))
-            .returning({ id: schema.worldState.id });
-          if (rows.length > 0) return { won: true };
+          if (await patchWorld(db, { interiorBg: next }, { onlyIf: eq(schema.worldState.interiorBg, raw) })) {
+            return { won: true };
+          }
           // Lost the write race to a concurrent interior_bg update;
           // loop to re-read and re-check the gate on fresh state.
         }
-        const [fresh] = await db.select().from(schema.worldState).limit(1);
+        const fresh = await loadWorld(db);
         const cur = parseInteriorBg(fresh?.interiorBg);
         return { won: false, alreadyAdopted: cur.keys[args.slot] === candidateKey };
       };
@@ -16987,20 +26344,25 @@ export const Actions = {
       });
       let missing: string[] | null = null;
       try {
-        const out = await ctx.inference.complete(
-          [
-            `This is a watercolor illustration of a small interior. Check carefully whether each of these furnishings is clearly visible in the picture:`,
-            ...landmarks.map((l) => `- key "${l.key}": ${l.desc}`),
-            `Answer with one check per landmark key: present=true only when the furnishing is actually drawn and recognizable.`,
-          ].join("\n"),
-          {
-            schema: checkSchema,
-            images: [{ dataBase64: args.image.dataBase64, mimeType: args.image.mimeType as "image/jpeg" | "image/png", caption: "candidate interior painting" }],
-          },
+        // The vision check is slow and reads only the image: it runs
+        // outside the world lock (claimTransition re-reads inside it).
+        const out = await outsideWorldLock(ctx, () =>
+          ctx.inference.complete(
+            [
+              `This is a watercolor illustration of a small interior. Check carefully whether each of these furnishings is clearly visible in the picture:`,
+              ...landmarks.map((l) => `- key "${l.key}": ${l.desc}`),
+              `Answer with one check per landmark key: present=true only when the furnishing is actually drawn and recognizable.`,
+            ].join("\n"),
+            {
+              schema: checkSchema,
+              images: [{ dataBase64: args.image.dataBase64, mimeType: args.image.mimeType as "image/jpeg" | "image/png", caption: "candidate interior painting" }],
+            },
+          ),
         );
         const present = new Map(out.checks.map((c) => [c.key, c.present]));
         missing = landmarks.filter((l) => present.get(l.key) !== true).map((l) => l.key);
-      } catch {
+      } catch (e) {
+        noteSilentFailure("verifyInteriorPainting", e);
         missing = null;
       }
       if (missing !== null && missing.length === 0) {
@@ -17008,10 +26370,12 @@ export const Actions = {
         // screen, so beds / sleeping bags in the adopted picture —
         // not the built-in paintings' — decide where sleepers lie.
         // Failure just leaves the built-in per-level layout.
-        const layout = await measureInteriorLayout(ctx, {
-          dataBase64: args.image.dataBase64,
-          mimeType: args.image.mimeType as "image/jpeg" | "image/png",
-        }, args.slot);
+        const layout = await outsideWorldLock(ctx, () =>
+          measureInteriorLayout(ctx, {
+            dataBase64: args.image.dataBase64,
+            mimeType: args.image.mimeType as "image/jpeg" | "image/png",
+          }, args.slot),
+        );
         // A remodel completion is celebrated like a garden project's:
         // generated lines, a diary entry and an album memory. A plain
         // level-up adoption stays silent, as before. The celebration
@@ -17031,7 +26395,12 @@ export const Actions = {
           if (cur.remodelSlot === args.slot) cur.remodelSlot = null;
           outcome.celebrate = outcome.design != null && cur.remodelCelebratedKey !== candidateKey;
           if (outcome.design != null) cur.remodelCelebratedKey = candidateKey;
+          // Anchors belong to the painting they were measured on: a
+          // failed measurement drops the replaced painting's layout
+          // (the built-in one applies), exactly as the stage pipeline
+          // does — a remodel otherwise kept the old picture's beds.
           if (layout) cur.anchors[args.slot] = layout;
+          else delete cur.anchors[args.slot];
         });
         if (!claim.won) {
           // A racing invocation already adopted this very candidate
@@ -17054,19 +26423,24 @@ export const Actions = {
             const isTent = args.slot.startsWith("tent");
             const roomName = isTent ? "テントの中" : "おうちの中";
             const proposerName = NAMES[remodelDesign.proposer as ResidentId] ?? remodelDesign.proposer;
-            const out = await genEventDialogue(ctx, {
-              participants: cast,
-              situation: `${roomName}の模様替えが完成した場面。新しい内装は${proposerName}案『${remodelDesign.name}』（${remodelDesign.desc}）。備品は全部そのままに、色や雰囲気が生まれ変わった。新しい部屋への喜びのお祝いの会話を2〜3行。`,
-              phase,
-              weather,
-              fallback: {
-                narration: `せんせいが選んだ${proposerName}案『${remodelDesign.name}』で、${roomName}の模様替えが完成した。備品はそのままに、部屋の雰囲気が生まれ変わった。`,
-                lines: [
-                  { speaker: remodelDesign.proposer, text: `見て見て！『${remodelDesign.name}』、完成だよ！思った通りの部屋になった！` },
-                  { speaker: cast[1]?.id ?? "mozuku", text: "わぁ、新しい部屋みたい！落ち着くね。" },
-                ],
-              },
-            });
+            // The adoption (and its once-only celebration claim) is
+            // already written; the celebration is generated outside
+            // the world lock and filed on the way back in.
+            const out = await generateOutsideWorldLock(ctx, db, residents, () =>
+              genEventDialogue(ctx, {
+                participants: cast,
+                situation: `${roomName}の模様替えが完成した場面。新しい内装は${proposerName}案『${remodelDesign.name}』（${remodelDesign.desc}）。備品は全部そのままに、色や雰囲気が生まれ変わった。新しい部屋への喜びのお祝いの会話を2〜3行。`,
+                phase,
+                weather,
+                fallback: {
+                  narration: `せんせいが選んだ${proposerName}案『${remodelDesign.name}』で、${roomName}の模様替えが完成した。備品はそのままに、部屋の雰囲気が生まれ変わった。`,
+                  lines: [
+                    { speaker: remodelDesign.proposer, text: `見て見て！『${remodelDesign.name}』、完成だよ！思った通りの部屋になった！` },
+                    { speaker: cast[1]?.id ?? "mozuku", text: "わぁ、新しい部屋みたい！落ち着くね。" },
+                  ],
+                },
+              }),
+            );
             await addLog(db, "remodel", `🎉 ${roomName}の模様替えが完成！`, out.narration, out.lines, cast.map((r) => r.id));
             await addMemory(
               db, "remodel", `${proposerName}案の${roomName}の模様替えが完成！`,
@@ -17151,14 +26525,14 @@ export const Actions = {
       requireOwner(ctx);
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
-      const tick = await runTick(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
       const built = args.which === "house" ? buildUnlocked(tick.buildStage, "house") : tick.buildStage >= 1;
       if (!built) {
         return { ok: true as const, status: "notBuilt" as const, proposals: [], adopted: null };
       }
       const level = tick.furnish[args.which];
       const slot = `${args.which}-${level}`;
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      const st = await loadWorld(db);
       const bg = parseInteriorBg(st?.interiorBg);
       const standing = bg.remodel && bg.remodel.forSlot === slot ? bg.remodel : null;
       if (bg.remodelDay === args.localDate) {
@@ -17198,10 +26572,10 @@ export const Actions = {
       requireOwner(ctx);
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
-      const tick = await runTick(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
       const level = tick.furnish[args.which];
       const slot = `${args.which}-${level}`;
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      const st = await loadWorld(db);
       const bg = parseInteriorBg(st?.interiorBg);
       const meeting = bg.remodel;
       if (!meeting || meeting.forSlot !== slot || !meeting.proposals[args.index]) {
@@ -17228,23 +26602,27 @@ export const Actions = {
         bg.retryMissing = [];
       }
       delete bg.failed[slot];
-      await db.update(schema.worldState).set({ interiorBg: JSON.stringify(bg) }).where(eq(schema.worldState.id, 1));
+      await patchWorld(db, { interiorBg: JSON.stringify(bg) });
       const roomName = args.which === "house" ? "おうちの中" : "テントの中";
       const proposer = tick.residents.find((r) => r.id === chosen.proposer) ?? tick.residents[0] as ResidentRow;
       const friend = tick.residents.find((r) => r.id !== chosen.proposer) ?? proposer;
-      const out = await genEventDialogue(ctx, {
-        participants: [proposer, friend],
-        situation: `せんせいが${roomName}の模様替えの案の中から、${NAMES[chosen.proposer as ResidentId]}案『${chosen.name}』（${chosen.desc}）を選んでくれた場面。提案者の嬉しそうな一言と、もう一人の応援の一言を短く。`,
-        phase: tick.phase,
-        weather: tick.weather,
-        fallback: {
-          narration: `せんせいが${roomName}の模様替えに、${NAMES[chosen.proposer as ResidentId]}案『${chosen.name}』を選んだ。${chosen.desc}これから絵に描き直して、新しい部屋に生まれ変わる。`,
-          lines: [
-            { speaker: chosen.proposer, text: `選んでくれてありがとう！『${chosen.name}』、絶対いい部屋にするね！` },
-            { speaker: friend.id, text: "いい案だと思う！生まれ変わるの、楽しみだね。" },
-          ],
-        },
-      });
+      // The adoption is already stored; only the diary entry follows,
+      // so the scene is generated outside the world lock.
+      const out = await outsideWorldLock(ctx, () =>
+        genEventDialogue(ctx, {
+          participants: [proposer, friend],
+          situation: `せんせいが${roomName}の模様替えの案の中から、${NAMES[chosen.proposer as ResidentId]}案『${chosen.name}』（${chosen.desc}）を選んでくれた場面。提案者の嬉しそうな一言と、もう一人の応援の一言を短く。`,
+          phase: tick.phase,
+          weather: tick.weather,
+          fallback: {
+            narration: `せんせいが${roomName}の模様替えに、${NAMES[chosen.proposer as ResidentId]}案『${chosen.name}』を選んだ。${chosen.desc}これから絵に描き直して、新しい部屋に生まれ変わる。`,
+            lines: [
+              { speaker: chosen.proposer, text: `選んでくれてありがとう！『${chosen.name}』、絶対いい部屋にするね！` },
+              { speaker: friend.id, text: "いい案だと思う！生まれ変わるの、楽しみだね。" },
+            ],
+          },
+        }),
+      );
       const entry = await addLog(db, "design", `${roomName}の模様替えが決まった`, out.narration, out.lines, [chosen.proposer, friend.id]);
       ctx.invalidateQueries();
       return { ok: true as const, status: "adopted" as const, entry };
@@ -17263,14 +26641,14 @@ export const Actions = {
       requireOwner(ctx);
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
-      const tick = await runTick(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
       const built = args.which === "house" ? buildUnlocked(tick.buildStage, "house") : tick.buildStage >= 1;
       if (!built) return { ok: true as const, proposals: 0 };
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      const st = await loadWorld(db);
       const bg = parseInteriorBg(st?.interiorBg);
       bg.remodel = null;
       bg.remodelDay = null;
-      await db.update(schema.worldState).set({ interiorBg: JSON.stringify(bg) }).where(eq(schema.worldState.id, 1));
+      await patchWorld(db, { interiorBg: JSON.stringify(bg) });
       const proposals = await holdInteriorRemodelMeeting(ctx, db, {
         which: args.which,
         level: tick.furnish[args.which],
@@ -17297,10 +26675,10 @@ export const Actions = {
       requireOwner(ctx);
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
-      const tick = await runTick(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
       const awake = tick.residents.filter((r) => !(tick.phase === "night" && !tick.owls.includes(r.id) && !tick.startled.includes(r.id)) && !tick.collapsed.some((c) => c.id === r.id));
       const done = await applyBuildProgress(ctx, db, 10, awake.length > 0 ? awake : tick.residents, tick.phase, tick.weather, args.localDate);
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      const st = await loadWorld(db);
       await debugLog(db, done ? `建築進捗を+10%して「${done.name}」が完成した。` : "建築進捗を+10%した。");
       ctx.invalidateQueries();
       return { ok: true as const, stage: st?.buildStage ?? 0, progress: st?.buildProgress ?? 0, completedName: done?.name ?? null };
@@ -17318,13 +26696,13 @@ export const Actions = {
       requireOwner(ctx);
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
-      const tick = await runTick(ctx, db, { localHour: args.localHour, localDate: args.localDate });
-      if (tick.buildStage >= activeProjects().length) {
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      if (tick.buildStage >= activeProjects().length && !tick.kaitaku.lifeCurrent) {
         return { ok: true as const, stage: tick.buildStage, progress: 0, completedName: null };
       }
       const awake = tick.residents.filter((r) => !(tick.phase === "night" && !tick.owls.includes(r.id) && !tick.startled.includes(r.id)) && !tick.collapsed.some((c) => c.id === r.id));
-      const done = await applyBuildProgress(ctx, db, 100 - tick.buildProgress, awake.length > 0 ? awake : tick.residents, tick.phase, tick.weather, args.localDate);
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      const done = await applyBuildProgress(ctx, db, tick.kaitaku.lifeCurrent ? 100 - tick.kaitaku.lifeCurrent.progress : 100 - tick.buildProgress, awake.length > 0 ? awake : tick.residents, tick.phase, tick.weather, args.localDate);
+      const st = await loadWorld(db);
       await debugLog(db, done ? `建築プロジェクト「${done.name}」を即完成させた。` : "建築の即完成はできなかった。");
       ctx.invalidateQueries();
       return { ok: true as const, stage: st?.buildStage ?? 0, progress: st?.buildProgress ?? 0, completedName: done?.name ?? null };
@@ -17342,7 +26720,7 @@ export const Actions = {
       await ensureSeeded(db);
       const kt = await loadKaitaku(db);
       if (kt.cycle > 0) {
-        const [st] = await db.select().from(schema.worldState).limit(1);
+        const st = await loadWorld(db);
         const base = gidOf(0);
         const inLand = (k: string) => {
           const n = Number(k);
@@ -17351,25 +26729,35 @@ export const Actions = {
         const bg = parseBgState(st?.buildBg);
         for (const k of Object.keys(bg.keys)) if (inLand(k)) delete bg.keys[k];
         for (const k of Object.keys(bg.anchors)) if (inLand(k)) delete bg.anchors[k];
+        for (const k of Object.keys(bg.anchorKeys)) if (inLand(k)) delete bg.anchorKeys[k];
+        for (const k of Object.keys(bg.anchorTries)) if (inLand(k)) delete bg.anchorTries[k];
+        for (const k of Object.keys(bg.anchorFailures)) if (inLand(k)) delete bg.anchorFailures[k];
+        for (const k of Object.keys(bg.anchorRecovery)) if (inLand(k)) delete bg.anchorRecovery[k];
         for (const k of Object.keys(bg.failed)) if (inLand(k)) delete bg.failed[k];
         if (bg.pending != null && bg.pending !== base) {
           bg.pending = null;
           bg.candidate = null;
           bg.retryMissing = [];
         }
+        bg.redraw = null; // a reset supersedes any queued repaint
+        bg.redrawFailed = null;
+        bg.gate = null; // a reset supersedes any gated transition
         const designs = parseDesigns(st?.buildDesigns);
         for (const k of Object.keys(designs)) if (inLand(k) || Number(k) === base) delete designs[k];
         kt.completedDay = "";
-        await db.update(schema.worldState)
-          .set({
-            buildStage: 0, buildProgress: 0, buildInitialized: 1, buildDesign: null,
-            buildDesigns: JSON.stringify(designs), buildBg: JSON.stringify(bg), kaitakuState: JSON.stringify(kt),
-          })
-          .where(eq(schema.worldState.id, 1));
+        // 暮らしの工事も荒野に戻る: 提案・工事中・完成施設はこの土地の
+        // ものなので、再スタートで消える（記録とアルバムは残る）。
+        kt.lifeProposals = [];
+        kt.lifeCurrent = null;
+        kt.lifeDone = [];
+        kt.lifeNextAt = 0;
+        kt.lifeCursor = 0;
+        await patchWorld(db, {
+          buildStage: 0, buildProgress: 0, buildInitialized: 1, buildDesign: null,
+          buildDesigns: JSON.stringify(designs), buildBg: JSON.stringify(bg), kaitakuState: JSON.stringify(kt),
+        });
       } else {
-        await db.update(schema.worldState)
-          .set({ buildStage: 0, buildProgress: 0, buildInitialized: 1, buildDesign: null, buildDesigns: null, buildBg: null })
-          .where(eq(schema.worldState.id, 1));
+        await patchWorld(db, { buildStage: 0, buildProgress: 0, buildInitialized: 1, buildDesign: null, buildDesigns: null, buildBg: null });
       }
       await db.delete(schema.farmPlots);
       await ensureFarm(db);
@@ -17389,132 +26777,127 @@ export const Actions = {
 
   // ------------------------------------------------------- 開拓編
   startKaitaku: defineAction({
-    description: "Set out for new land （開拓に出る / 次の土地へ旅立つ）. Only ever runs when the user explicitly confirms it (confirm: true) AND the current land's ten projects are all complete (or the debug unlock flag is on) — there is no automatic departure. Residents, stats, affinities, bonds, the touch zukan, the album, the diary, the item box, the field guides and skill levels all come along; construction progress, facilities and the pantry start over, and the frontier's materials start at zero. Files the arrival ceremony (diary kind \"kaitaku\" + an album memory) and keeps the previous land's final painting in the album as 「前の庭」.",
+    description: "Set out for new land （開拓に出る / 次の土地へ旅立つ）, choosing the destination theme: 森の土地 (forest), 海辺の入江 (seaside) or 砂漠とオアシスの土地 (desert). Only ever runs when the user explicitly confirms it (confirm: true) AND the current land's ten projects are all complete (or the debug unlock flag is on) — there is no automatic departure. The confirmation only RECORDS the departure (departing: true): the actual move waits at the transition gate until the new land's bare-stage painting has been generated, vision-verified, adopted and anchor-measured; processStageGates then performs the move and files the arrival ceremony. Until then everyone keeps living on the current land. Residents, stats, affinities, bonds, the touch zukan, the album, the diary, the item box, the field guides and skill levels all come along; construction progress, facilities and the pantry start over, the frontier's materials start at zero, and the brewing barrels + fermenting batches stay behind (bottled drinks are already in the item box and travel with it). Cloth blankets also stay behind and do not travel: the new land starts with no blankets, and the blanket sleep bonus only returns once fresh blankets are woven there (fiber → thread → cloth → blanket).",
     request: z.object({
       confirm: z.literal(true),
+      theme: z.enum(["forest", "seaside", "desert"]).default("forest"),
       localHour: z.number().int().min(0).max(23),
       localDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
     }),
-    response: z.object({ ok: z.literal(true), started: z.boolean(), cycle: z.number(), entry: logEntrySchema.nullable() }),
-    async handler(ctx, args): Promise<{ ok: true; started: boolean; cycle: number; entry: LogEntryOut | null }> {
+    response: z.object({ ok: z.literal(true), started: z.boolean(), departing: z.boolean(), cycle: z.number(), theme: z.enum(["forest", "seaside", "desert"]), entry: logEntrySchema.nullable() }),
+    async handler(ctx, args): Promise<{ ok: true; started: boolean; departing: boolean; cycle: number; theme: LandTheme; entry: LogEntryOut | null }> {
       requireOwner(ctx);
       ctx = withHandlerInferenceTimeout(ctx);
       const db = getDb(ctx);
-      const tick = await runTick(ctx, db, { localHour: args.localHour, localDate: args.localDate });
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const st = await loadWorld(db);
       const kt = parseKaitaku(st?.kaitakuState);
-      ACTIVE_CYCLE = kt.cycle;
+      setActiveLand(kt);
+      // A departure already being prepared: the move lands when
+      // the new land's painting is ready (processStageGates).
+      if (kt.departure) {
+        return { ok: true as const, started: false, departing: true, cycle: kt.cycle, theme: kt.departure.theme, entry: null };
+      }
       if (!kaitakuUnlocked(kt, tick.buildStage)) {
-        return { ok: true as const, started: false, cycle: kt.cycle, entry: null };
+        return { ok: true as const, started: false, departing: false, cycle: kt.cycle, theme: kt.theme, entry: null };
       }
-      const prevCycle = kt.cycle;
-      const prevGid = gidOf(tick.buildStage, prevCycle);
-      const all = tick.residents;
-
-      // 「前の庭」: the land being left, as it finally stood, kept in the
-      // album for good (the painting resolves from the stored keys, which
-      // the departure never touches).
-      await addMemory(
-        db, "prevgarden",
-        prevCycle === 0 ? "前の庭" : `前の土地（開拓${prevCycle}つ目）`,
-        prevCycle === 0
-          ? "みんなで一から作った庭。旅立つ前に、最後にもう一度ながめた。"
-          : "荒野から暮らせる場所にした土地。旅立つ前に、最後にもう一度ながめた。",
-        snapScene(all.map((r, i) => ({ id: r.id, spot: "plaza", state: "happy", dx: (i - 2) * 6 }))),
-        tick.weather, tick.phase,
-        { stage: prevGid, location: "outdoor" },
-      );
-
-      // The interiors' furnishings travel with them: freeze the levels
-      // so the frontier's (empty) stage count can't re-derive them.
-      const misc = parseMisc(st?.miscState);
-      for (const which of ["tent", "house"] as const) {
-        if (misc.furnish[which] < 0) misc.furnish[which] = furnishLevelFor(misc, tick.buildStage, which);
-      }
-      misc.fxPlanted = null; // the old farm's gift seed stays behind
-
-      const cycle = prevCycle + 1;
-      const next: KaitakuState = {
-        ...kt,
-        cycle,
-        unlockForce: null,
-        arrivedDay: args.localDate,
-        variant: (cycle - 1) % LAND_VARIANTS.length,
-        materials: emptyMaterials(),
-        tools: { axe: 1, pick: 1, rod: 1 },
-        // Every new land starts by hand: もづく makes the first stone
-        // tools again from what the land provides.
-        made: { axe: "", pick: "", rod: "" },
-        hut: "",
-        hutNight: "",
-        fortune: null,
-        fiber: 0,
-        thread: 0,
-        cloth: 0,
-        gadgets: [],
-        explored: [],
-        mekabuCheerDay: "",
-        fireWarmDay: "",
-        cleared: 0,
-        deepest: 0,
-        milestones: {},
-        fireKeeper: null,
-        floodLogDay: "",
-        boarDay: "",
-        completedDay: "",
-        relicReact: [],
-        prevGid,
-        history: [...kt.history, { cycle, arrivedDay: args.localDate, completedDay: "" }],
-      };
+      const theme = args.theme;
+      // 移行ゲート: the confirmation only records the departure.
+      // The new land's bare-stage painting is queued now; the move
+      // itself happens in processStageGates once that painting has
+      // been generated, verified, adopted and anchor-measured.
+      // Until then everyone keeps living on the current land.
+      const destGid = gidOf(0, kt.cycle + 1);
       const bg = parseBgState(st?.buildBg);
-      bg.pending = gidOf(0, cycle); // the new land's wild painting
-      bg.candidate = null;
-      bg.retryMissing = [];
-      await db.update(schema.worldState)
-        .set({
-          buildStage: 0,
-          buildProgress: 0,
-          buildInitialized: 1,
-          buildDesign: null,
-          buildBg: JSON.stringify(bg),
-          miscState: JSON.stringify(misc),
-          kaitakuState: JSON.stringify(next),
-        })
-        .where(eq(schema.worldState.id, 1));
-      // The pantry starts from zero; the new land's field starts as seeds.
-      await db.delete(schema.pantry);
-      await db.delete(schema.farmPlots);
-      await ensureFarm(db);
-      ACTIVE_CYCLE = cycle;
-
-      const v = LAND_VARIANTS[next.variant] as { ja: string };
-      const out = await genEventDialogue(ctx, {
-        participants: all,
-        situation: `${prevCycle === 0 ? "みんなで作り上げた庭" : "開拓を終えた土地"}をあとにして、新しい土地に到着した開拓1日目。そこは${v.ja}。家も畑もまだ何もない、食べ物も持ってきていない。けれど川には魚がいて、森には木の実がある。不安よりワクワクが勝つ、5人それぞれの第一声を1行ずつ。`,
-        phase: tick.phase,
-        weather: tick.weather,
-        fallback: {
-          narration: `5人は${prevCycle === 0 ? "完成した庭" : "前の土地"}をあとにして、新しい土地にたどり着いた。${v.ja}。何もないところから、また始まる。`,
-          lines: [
-            { speaker: "mitora", text: "着いたー！見て見て、川がある！洞窟もある！探検しがいがありそう！" },
-            { speaker: "mekabu", text: "ぼく、まずは小枝集めからだね！いっぱい集めて、焚き火と野営地つくるよ！" },
-            { speaker: "mozuku", text: "なんにもないー！…ってことは、またぜんぶ作れるってことだよね！" },
-            { speaker: "rakasha", text: "食べ物もゼロからですね…。まずは木の実と魚から。日誌、新しいページにしますね。" },
-            { speaker: "nox", text: "作り終えたものと、これから作るもの。どちらも、ちゃんと持ってきた。" },
-          ],
-        },
-      });
-      const entry = await addLog(db, "kaitaku", "🏕️ 新しい土地に到着", out.narration, out.lines, [...RESIDENT_IDS]);
-      await addMemory(
-        db, "kaitaku", prevCycle === 0 ? "開拓地に到着" : `${cycle}つ目の土地に到着`,
-        out.lines[0]?.text ?? "新しい土地に着いた日。",
-        snapScene(all.map((r, i) => ({ id: r.id, spot: "meadow", state: i % 2 === 0 ? "happy" : "celebrate", dx: (i - 2) * 6 }))),
-        tick.weather, tick.phase,
-        { stage: gidOf(0, cycle), location: "outdoor" },
+      queueGatePainting(bg, destGid);
+      kt.departure = { theme };
+      await patchWorld(db, { buildBg: JSON.stringify(bg), kaitakuState: JSON.stringify(kt) });
+      const sea = theme === "seaside";
+      const entry = await addLog(
+        db, "kaitaku", "🧭 旅立ちの支度",
+        sea
+          ? "次の土地は海辺の入江に決まった。新しい土地の様子がはっきりしたら、みんなで旅立つ。それまでは、いつも通りの暮らしが続く。"
+          : theme === "desert"
+            ? "次の土地は砂漠とオアシスの土地に決まった。新しい土地の様子がはっきりしたら、みんなで旅立つ。それまでは、いつも通りの暮らしが続く。"
+            : "次の土地への旅立ちが決まった。新しい土地の様子がはっきりしたら、みんなで出発する。それまでは、いつも通りの暮らしが続く。",
+        [], [...RESIDENT_IDS],
       );
-      await writeKaitakuJournal(ctx, db, next, args.localDate, "到着", `${v.ja}に着いた。食べ物も家もゼロから。`, tick.phase, tick.weather);
       ctx.invalidateQueries();
-      return { ok: true as const, started: true, cycle, entry };
+      return { ok: true as const, started: false, departing: true, cycle: kt.cycle, theme, entry };
+    },
+  }),
+
+  repairArrivalState: defineAction({
+    description: "One-time repair for a world that moved to a frontier land before the transition gate existed: the brewing barrels + fermenting batches that wrongly traveled with the move are reset (bottled drinks are already rows in the item box and stay there), and the lived land's bare-stage painting — stuck on a give-up record, leaving the flat placeholder backdrop up — is queued again through the normal generate → verify → anchor-measure flow. Idempotent: it only acts while the carried-over state is still present, and only while the land's workbench does not stand yet (so no brewing built on this land can ever be touched).",
+    request: z.object({}),
+    response: z.object({ ok: z.literal(true), brewingReset: z.boolean(), paintingRequeued: z.boolean() }),
+    async handler(ctx): Promise<{ ok: true; brewingReset: boolean; paintingRequeued: boolean }> {
+      if (!isOwnerOrSystemCtx(ctx)) return { ok: true as const, brewingReset: false, paintingRequeued: false };
+      const db = getDb(ctx);
+      await ensureSeeded(db);
+      const st = await loadWorld(db);
+      if (!st) return { ok: true as const, brewingReset: false, paintingRequeued: false };
+      const kt = parseKaitaku(st.kaitakuState);
+      setActiveLand(kt);
+      let brewingReset = false;
+      let paintingRequeued = false;
+      if (kt.cycle > 0 && !buildUnlocked(st.buildStage ?? 0, "workbench")) {
+        if (kt.brewBarrels > 0 || kt.brews.length > 0 || kt.brewTotal > 0) {
+          kt.brewBarrels = 0;
+          kt.brews = [];
+          kt.brewTotal = 0;
+          brewingReset = true;
+        }
+        const bg = parseBgState(st.buildBg);
+        const gid0 = gidOf(0);
+        const sk = String(gid0);
+        if (!bg.keys[sk] && (bg.failed[sk] || bg.pending !== gid0)) {
+          delete bg.failed[sk];
+          delete bg.tentFailedTier[sk];
+          delete bg.retryAfter[sk];
+          if (bg.pending == null) {
+            bg.pending = gid0;
+            bg.candidate = null;
+            bg.retryMissing = [];
+          }
+          paintingRequeued = true;
+        }
+        if (brewingReset || paintingRequeued) {
+          await patchWorld(db, {
+            ...(brewingReset ? { kaitakuState: JSON.stringify(kt) } : {}),
+            ...(paintingRequeued ? { buildBg: JSON.stringify(bg) } : {}),
+          });
+          ctx.invalidateQueries();
+        }
+      }
+      return { ok: true as const, brewingReset, paintingRequeued };
+    },
+  }),
+
+  repairBlanketCarryover: defineAction({
+    description: "One-time repair (せんせい's decision 2026-12-07: blankets cannot be brought along on a kaitaku move, so they are treated as never having existed on the current land): clears the current land's cloth blankets (kaitaku.cloth.blankets) exactly once. A stamp in misc_state (blanketCarryoverRepairDone) makes it idempotent forever — blankets woven on this land after the repair are never touched. Residents' stats, memories, the diary (world_log), the item box and every other possession are untouched, and past log / memory wording about blankets is not rewritten. Fiber / thread / cloth counts keep their existing handling and are not changed by this repair.",
+    request: z.object({}),
+    response: z.object({ ok: z.literal(true), cleared: z.boolean(), clearedCount: z.number() }),
+    async handler(ctx): Promise<{ ok: true; cleared: boolean; clearedCount: number }> {
+      if (!isOwnerOrSystemCtx(ctx)) return { ok: true as const, cleared: false, clearedCount: 0 };
+      const db = getDb(ctx);
+      await ensureSeeded(db);
+      const st = await loadWorld(db);
+      if (!st) return { ok: true as const, cleared: false, clearedCount: 0 };
+      const misc = parseMisc(st.miscState);
+      if (misc.blanketCarryoverRepairDone) return { ok: true as const, cleared: false, clearedCount: 0 };
+      const kt = parseKaitaku(st.kaitakuState);
+      setActiveLand(kt);
+      const clearedCount = kt.blankets.length;
+      const cleared = clearedCount > 0;
+      if (cleared) kt.blankets = [];
+      misc.blanketCarryoverRepairDone = true;
+      await patchWorld(db, {
+        misc,
+        ...(cleared ? { kaitakuState: JSON.stringify(kt) } : {}),
+      });
+      if (cleared) ctx.invalidateQueries();
+      return { ok: true as const, cleared, clearedCount };
     },
   }),
 
@@ -17592,21 +26975,28 @@ export const Actions = {
       await ensureSeeded(db);
       const kt = await loadKaitaku(db);
       if (kt.cycle === 0) return { ok: true as const, jumped: false };
-      const [st] = await db.select().from(schema.worldState).limit(1);
+      const st = await loadWorld(db);
       const bg = parseBgState(st?.buildBg);
       const gid = gidOf(args.stage);
+      bg.gate = null; // a debug jump supersedes any gated transition
       if (!bg.keys[String(gid)] && !bg.failed[String(gid)]) {
         bg.pending = gid;
         bg.candidate = null;
         bg.retryMissing = [];
       }
-      if (args.stage < KAITAKU_PROJECTS.length) kt.completedDay = "";
-      await db.update(schema.worldState)
-        .set({ buildStage: args.stage, buildProgress: 0, buildDesign: null, buildBg: JSON.stringify(bg), kaitakuState: JSON.stringify(kt) })
-        .where(eq(schema.worldState.id, 1));
+      if (args.stage < KAITAKU_PROJECTS.length) {
+        kt.completedDay = "";
+        // 暮らしの工事は完成した土地のもの: 段階を戻すと施設も戻る。
+        kt.lifeProposals = [];
+        kt.lifeCurrent = null;
+        kt.lifeDone = [];
+        kt.lifeNextAt = 0;
+        kt.lifeCursor = 0;
+      }
+      await patchWorld(db, { buildStage: args.stage, buildProgress: 0, buildDesign: null, buildBg: JSON.stringify(bg), kaitakuState: JSON.stringify(kt) });
       await debugLog(db, `開拓段階を ${args.stage}/10 にジャンプした。`);
       ctx.invalidateQueries();
       return { ok: true as const, jumped: true };
     },
   }),
-} satisfies ActionsModule;
+} satisfies ActionsModule);

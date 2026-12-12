@@ -4,7 +4,12 @@
     "narehate-garden-daily-moment"
   ],
   "name": "なれはての箱庭",
-  "platformVersion": 31,
+  "platformVersion": 33,
   "runtime": "typescript",
-  "slug": "narehatenoxiang-ting"
+  "slug": "narehatenoxiang-ting",
+  "targets": [
+    "mobile",
+    "desktop",
+    "widget"
+  ]
 }

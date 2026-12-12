@@ -1,4 +1,4 @@
-import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 // One row per resident: live simulation stats (0-100).
 export const residents = sqliteTable("residents", {
@@ -7,6 +7,12 @@ export const residents = sqliteTable("residents", {
   energy: integer("energy").notNull().default(80), // 100 = 元気いっぱい
   mood: integer("mood").notNull().default(65), // 100 = ごきげん
   bond: integer("bond").notNull().default(50), // なつき度: 100 = べったり懐いている
+  // 体温 (body temperature barometer): stored as hundredths of a
+  // degree (3650 = 36.50℃) so the slow per-tick drift (max
+  // 0.5℃/hour, 1.0℃/hour while resting at home) accumulates
+  // exactly in integer math; the API exposes
+  // it rounded to 0.1℃. Baseline 36.5℃, clamped to 34.0–38.5℃.
+  temperature: integer("temperature").notNull().default(3650),
 });
 
 // Pairwise affinity (仲の良さ), one row per unordered pair.
@@ -78,7 +84,11 @@ export const worldLog = sqliteTable("world_log", {
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
-});
+}, (t) => [
+  // Lookups by kind (the newest illustration request) no longer walk
+  // the whole diary.
+  index("world_log_kind_idx").on(t.kind),
+]);
 
 export const gifts = sqliteTable("gifts", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -166,4 +176,8 @@ export const memories = sqliteTable("memories", {
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
-});
+}, (t) => [
+  // The album reads its keepsake kinds (photo / illustration / kaitaku /
+  // prevgarden) by kind, in full.
+  index("memories_kind_idx").on(t.kind),
+]);

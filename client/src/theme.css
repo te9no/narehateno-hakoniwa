@@ -165,6 +165,48 @@
 .creature-hop { animation: dreamFloat 2.6s ease-in-out infinite; }
 .dizzy-star { animation: dizzyOrbit 1.8s steps(12) infinite; }
 
+/* Tipsy sway （ほろ酔い／べろべろ): a slow, happy rock pivoting at
+   the feet — gentle while ほろ酔い, wider and slower at べろべろ
+   (the 千鳥足 feel). Applied to the sprite wrapper while the
+   resident carries the beer status. */
+@keyframes tipsySway {
+  0%, 100% { transform: rotate(-2.5deg); }
+  50% { transform: rotate(2.5deg); }
+}
+@keyframes drunkSway {
+  0%, 100% { transform: rotate(-5deg); }
+  50% { transform: rotate(5deg); }
+}
+.tipsy-sway { transform-origin: 50% 100%; animation: tipsySway 2.4s ease-in-out infinite; }
+.drunk-sway { transform-origin: 50% 100%; animation: drunkSway 3.4s ease-in-out infinite; }
+
+/* Debug prop gags （風船／磁石／バケツ）: the balloon ride lifts the
+   whole sprite wrapper (balloons included) a full sprite height up,
+   bobs on the wind, and settles back down over the gag's 11 s; the
+   magnet pins the sprite with a small stuck shake; the bucket
+   wobbles on the head as its wearer blunders around. */
+@keyframes propFloat {
+  0% { transform: translateY(0); }
+  16% { transform: translateY(-112%); }
+  32% { transform: translateY(-103%); }
+  50% { transform: translateY(-114%); }
+  68% { transform: translateY(-105%); }
+  84% { transform: translateY(-110%); }
+  100% { transform: translateY(0); }
+}
+@keyframes propShake {
+  0%, 100% { transform: translateX(0) rotate(0deg); }
+  25% { transform: translateX(-1.5px) rotate(-2deg); }
+  75% { transform: translateX(1.5px) rotate(2deg); }
+}
+@keyframes propBucketWobble {
+  0%, 100% { transform: rotate(-7deg); }
+  50% { transform: rotate(5deg) translateY(1px); }
+}
+.prop-float { animation: propFloat 11s ease-in-out forwards; }
+.prop-shake { transform-origin: 50% 100%; animation: propShake 0.45s ease-in-out infinite; }
+.prop-bucket { transform-origin: 50% 20%; animation: propBucketWobble 1.5s ease-in-out infinite; }
+
 /* Weather layer: rain streaks fall fast and straight; snow drifts down
    slowly. Both start above the garden and loop. */
 @keyframes rainFall {
@@ -195,7 +237,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .zzz, .bubble-pop, .star-twinkle, .pond-ripple, .party-note, .heart-float, .dizzy-star, .rain-drop, .snow-flake, .dream-bubble, .sparkle-item, .creature-hop, .dust-puff, .crash-pop, .crash-star, .crash-squash {
+  .zzz, .bubble-pop, .star-twinkle, .pond-ripple, .party-note, .heart-float, .dizzy-star, .rain-drop, .snow-flake, .dream-bubble, .sparkle-item, .creature-hop, .dust-puff, .crash-pop, .crash-star, .crash-squash, .tipsy-sway, .drunk-sway, .prop-float, .prop-shake, .prop-bucket {
     animation: none;
   }
 }

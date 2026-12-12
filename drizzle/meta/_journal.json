@@ -85,6 +85,20 @@
       "when": 1796286088272,
       "tag": "0012_resident_episodic_memories",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1796655286512,
+      "tag": "0013_resident_body_temperature",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1796695854000,
+      "tag": "0014_album_kind_indexes",
+      "breakpoints": true
     }
   ]
 }

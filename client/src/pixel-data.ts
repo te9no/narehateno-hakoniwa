@@ -1,11 +1,19 @@
 // Pixel-art sprite state tables for ALL five residents.
 // Atlases are derived programmatically from each character's canon chibi
-// reference (downscaled to a 48x64 logical cell, palette-quantized), so the
-// designs cannot drift between frames or characters. One shared grid:
-// 20 cols x 32 rows; row order and frame counts match the atlas files
+// reference and state-specific animation keyframes. The v8 resident atlases use:
+// 20 cols x 35 rows (96x128 native cells); row order and frame counts match the atlas files
 // (<id>-pixel.webp). Display uses image-rendering: pixelated.
 
-export type PixelStateDef = { row: number; frames: number; frameMs: number };
+export type PixelStateDef = {
+  row: number;
+  frames: number;
+  frameMs: number;
+  // Frame the animation wraps back to after its first full pass
+  // (default 0). States whose opening frames are a one-time intro —
+  // the faint row's fall — set this so the intro plays once when the
+  // state begins and only the steady tail loops afterwards.
+  loopFrom?: number;
+};
 export type PixelAtlasDef = {
   cols: number;
   rows: number;
@@ -14,7 +22,7 @@ export type PixelAtlasDef = {
 
 const SHARED: PixelAtlasDef = {
   cols: 20,
-  rows: 32,
+  rows: 35,
   states: {
     idle: { row: 0, frames: 12, frameMs: 180 },
     runR: { row: 1, frames: 16, frameMs: 110 },
@@ -60,7 +68,12 @@ const SHARED: PixelAtlasDef = {
     // farm （水やり・収穫: watering can alternating with a hugged
     // harvest bundle), startled （びっくり: surprised + a red "!"),
     // faint （ぱたっ: the bedding-free sleep frames with dizzy stars
-    // instead of Zzz — the dedicated collapse pose), sorry （ごめんね:
+    // instead of Zzz — the dedicated collapse pose; frames 0-2 are
+    // the fall itself — standing, keeling over, hitting the ground —
+    // and frames 3-11 the body lying still, so loopFrom keeps the
+    // loop on the down frames only: the fall plays once when the
+    // resident goes down and they never pop back up until they
+    // actually wake), sorry （ごめんね:
     // a bowing dip for reconciliations), frolic （はしゃぐ: celebrate
     // frames with a jump arc, for parties and completion cheers).
     fishing: { row: 23, frames: 12, frameMs: 200 },
@@ -68,7 +81,7 @@ const SHARED: PixelAtlasDef = {
     build: { row: 25, frames: 12, frameMs: 150 },
     farm: { row: 26, frames: 12, frameMs: 220 },
     startled: { row: 27, frames: 12, frameMs: 160 },
-    faint: { row: 28, frames: 12, frameMs: 260 },
+    faint: { row: 28, frames: 12, frameMs: 260, loopFrom: 3 },
     sorry: { row: 29, frames: 12, frameMs: 200 },
     frolic: { row: 30, frames: 12, frameMs: 130 },
     // Row 31: cry （大泣き) — sitting down and sobbing, tears
@@ -76,6 +89,14 @@ const SHARED: PixelAtlasDef = {
     // rock bottom), until a friend — or せんせい — comforts them
     // or the fit is cried out.
     cry: { row: 31, frames: 12, frameMs: 180 },
+    // Row 32: held （つままれた) — the surprised frames with the
+    // leg band re-posed so the two legs alternate kicking
+    // （足をバタバタ). Shown while せんせい has the resident
+    // pinched up and is carrying them around (awake only: a
+    // sleeping resident stays in the sleep rows in the hand).
+    held: { row: 32, frames: 16, frameMs: 110 },
+    chilled: { row: 33, frames: 8, frameMs: 120 },
+    overheated: { row: 34, frames: 8, frameMs: 160 },
   },
 };
 

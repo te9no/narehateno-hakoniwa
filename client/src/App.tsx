@@ -21,6 +21,56 @@ import atlasOverviewMozuku from "./assets/atlas-overview-mozuku.png";
 import atlasOverviewRakasha from "./assets/atlas-overview-rakasha.png";
 import atlasOverviewMitora from "./assets/atlas-overview-mitora.png";
 import atlasOverviewNox from "./assets/atlas-overview-nox.png";
+import cardMekabuNormal from "./assets/card-mekabu-normal.webp";
+import cardMekabuSleep from "./assets/card-mekabu-sleep.webp";
+import cardMekabuFaint from "./assets/card-mekabu-faint.webp";
+import cardMekabuDrunk from "./assets/card-mekabu-drunk.webp";
+import cardMekabuCold from "./assets/card-mekabu-cold.webp";
+import cardMekabuChilled from "./assets/card-mekabu-chilled-144.webp";
+import cardMekabuOverheated from "./assets/card-mekabu-overheated-144.webp";
+import cardMekabuSulk from "./assets/card-mekabu-sulk.webp";
+import cardMekabuCry from "./assets/card-mekabu-cry.webp";
+import cardMekabuHappy from "./assets/card-mekabu-happy.webp";
+import cardMozukuNormal from "./assets/card-mozuku-normal.webp";
+import cardMozukuSleep from "./assets/card-mozuku-sleep.webp";
+import cardMozukuFaint from "./assets/card-mozuku-faint.webp";
+import cardMozukuDrunk from "./assets/card-mozuku-drunk.webp";
+import cardMozukuCold from "./assets/card-mozuku-cold.webp";
+import cardMozukuChilled from "./assets/card-mozuku-chilled-144.webp";
+import cardMozukuOverheated from "./assets/card-mozuku-overheated-144.webp";
+import cardMozukuSulk from "./assets/card-mozuku-sulk.webp";
+import cardMozukuCry from "./assets/card-mozuku-cry.webp";
+import cardMozukuHappy from "./assets/card-mozuku-happy.webp";
+import cardRakashaNormal from "./assets/card-rakasha-normal.webp";
+import cardRakashaSleep from "./assets/card-rakasha-sleep.webp";
+import cardRakashaFaint from "./assets/card-rakasha-faint.webp";
+import cardRakashaDrunk from "./assets/card-rakasha-drunk.webp";
+import cardRakashaCold from "./assets/card-rakasha-cold.webp";
+import cardRakashaChilled from "./assets/card-rakasha-chilled-144.webp";
+import cardRakashaOverheated from "./assets/card-rakasha-overheated-144.webp";
+import cardRakashaSulk from "./assets/card-rakasha-sulk.webp";
+import cardRakashaCry from "./assets/card-rakasha-cry.webp";
+import cardRakashaHappy from "./assets/card-rakasha-happy.webp";
+import cardMitoraNormal from "./assets/card-mitora-normal.webp";
+import cardMitoraSleep from "./assets/card-mitora-sleep.webp";
+import cardMitoraFaint from "./assets/card-mitora-faint.webp";
+import cardMitoraDrunk from "./assets/card-mitora-drunk.webp";
+import cardMitoraCold from "./assets/card-mitora-cold.webp";
+import cardMitoraChilled from "./assets/card-mitora-chilled-144.webp";
+import cardMitoraOverheated from "./assets/card-mitora-overheated-144.webp";
+import cardMitoraSulk from "./assets/card-mitora-sulk.webp";
+import cardMitoraCry from "./assets/card-mitora-cry.webp";
+import cardMitoraHappy from "./assets/card-mitora-happy.webp";
+import cardNoxNormal from "./assets/card-nox-normal.webp";
+import cardNoxSleep from "./assets/card-nox-sleep.webp";
+import cardNoxFaint from "./assets/card-nox-faint.webp";
+import cardNoxDrunk from "./assets/card-nox-drunk.webp";
+import cardNoxCold from "./assets/card-nox-cold.webp";
+import cardNoxChilled from "./assets/card-nox-chilled-144.webp";
+import cardNoxOverheated from "./assets/card-nox-overheated-144.webp";
+import cardNoxSulk from "./assets/card-nox-sulk.webp";
+import cardNoxCry from "./assets/card-nox-cry.webp";
+import cardNoxHappy from "./assets/card-nox-happy.webp";
 import kuronekoPixel from "./assets/kuroneko-pixel.webp";
 import tsukurobotPixel from "./assets/tsukurobot-pixel.webp";
 import gardenBare from "./assets/garden-bare.webp";
@@ -43,7 +93,7 @@ import tentInterior2 from "./assets/tent-interior-2.webp";
 import houseInterior0 from "./assets/house-interior-0.webp";
 import houseInterior1 from "./assets/house-interior-1.webp";
 import houseInterior2 from "./assets/house-interior-2.webp";
-import { PIXEL_ATLASES, COMPANION_ATLASES } from "./pixel-data";
+import { PIXEL_ATLASES, COMPANION_ATLASES, type PixelAtlasDef } from "./pixel-data";
 
 // Interior paintings per furnishing level: the tent / house start
 // bare (level 0: sleeping bags / futons only) and gain furnishings
@@ -80,11 +130,11 @@ const IDS = ["mekabu", "mozuku", "rakasha", "mitora", "nox"] as const;
 // `ink` is the same hue as a theme-aware TEXT colour (theme.css lightens
 // it in dark mode, where the brand colours sink into the surface).
 const CHAR: Record<string, { name: string; full: string; role: string; color: string; ink: string; img: string; pixel: string }> = {
-  mekabu: { name: "めかぶ", full: "めかぶちゃん", role: "始まりの子", color: "#1f6f4a", ink: "var(--ink-mekabu)", img: mekabuImg, pixel: mekabuPixel },
+  mekabu: { name: "めかぶ", full: "めかぶ", role: "始まりの子", color: "#1f6f4a", ink: "var(--ink-mekabu)", img: mekabuImg, pixel: mekabuPixel },
   mozuku: { name: "もづく", full: "もづく", role: "創造の子", color: "#0e9bb5", ink: "var(--ink-mozuku)", img: mozukuImg, pixel: mozukuPixel },
-  rakasha: { name: "らかしゃ", full: "らかしゃちゃん", role: "記録の子", color: "#2a9d8f", ink: "var(--ink-rakasha)", img: rakashaImg, pixel: rakashaPixel },
-  mitora: { name: "みとら", full: "みとらちゃん", role: "探求の子", color: "#43538c", ink: "var(--ink-mitora)", img: mitoraImg, pixel: mitoraPixel },
-  nox: { name: "ノクス", full: "ノクスちゃん", role: "均衡の子", color: "#6b5b2e", ink: "var(--ink-nox)", img: noxImg, pixel: noxPixel },
+  rakasha: { name: "らかしゃ", full: "らかしゃ", role: "記録の子", color: "#2a9d8f", ink: "var(--ink-rakasha)", img: rakashaImg, pixel: rakashaPixel },
+  mitora: { name: "みとら", full: "みとら", role: "探求の子", color: "#43538c", ink: "var(--ink-mitora)", img: mitoraImg, pixel: mitoraPixel },
+  nox: { name: "ノクス", full: "ノクス", role: "均衡の子", color: "#6b5b2e", ink: "var(--ink-nox)", img: noxImg, pixel: noxPixel },
 };
 
 // The two companions （相棒）: visitors, not residents. The cat follows
@@ -124,7 +174,6 @@ const SPOTS: Record<string, { x: number; y: number; label: string }> = {
   bridge: { x: 53, y: 67, label: "池の橋" },
   treehouse: { x: 70, y: 63, label: "ツリーハウス" },
 };
-const SPOT_KEYS = Object.keys(SPOTS);
 // The facility each spot's place needs (world.build.unlocked lists
 // the facility keys standing right now — the server answers the
 // garden's keys for a frontier land too, e.g. "kitchen" = the
@@ -142,7 +191,6 @@ function unlockedSpotKeys(
 ): string[] {
   return Object.keys(spots).filter((k) => !SPOT_NEED[k] || unlocked.includes(SPOT_NEED[k] as string));
 }
-void SPOT_KEYS;
 
 // The 10 build projects, in order (mirrors BUILD_PROJECTS on the
 // server). sx/sy is the construction-site spot while the project is
@@ -486,6 +534,95 @@ const KAITAKU_LIST: { key: string; name: string; emoji: string; desc: string; sx
   { key: "mineshaft", name: "洞窟の坑道整備", emoji: "🕳️", desc: "最深部への道", sx: 27, sy: 44, spot: "cave" },
   { key: "stargazer", name: "星見のツリーハウス", emoji: "🌌", desc: "開拓地いちばんの星見スポット", sx: 61, sy: 53, spot: "treehouse" },
 ];
+// 海辺の入江: the same layout geometry as the forest frontier (the
+// cove sits where the river ran, the sea cave where the cave was),
+// with the shore's own spot labels.
+const SEASIDE_SPOTS: Record<string, { x: number; y: number; label: string }> = {
+  house: { x: 24, y: 60, label: "海の見える小屋" },
+  kitchen: { x: 40, y: 63, label: "塩蔵" },
+  tree: { x: 60, y: 57, label: "大きな松" },
+  pondside: { x: 69, y: 76, label: "浜辺" },
+  plaza: { x: 47, y: 76, label: "浜の野営地" },
+  flowers: { x: 53, y: 67, label: "浜の草原" },
+  bench: { x: 55, y: 88, label: "流木の作業台" },
+  gate: { x: 40, y: 92, label: "浜の小道" },
+  meadow: { x: 48, y: 60, label: "浜の草原" },
+  bonfire: { x: 32, y: 71, label: "焚き火" },
+  farm: { x: 22, y: 84, label: "畑" },
+  deck: { x: 14, y: 90, label: "布団デッキ" },
+  bridge: { x: 83, y: 66, label: "桟橋" },
+  treehouse: { x: 61, y: 51, label: "灯台" },
+  cave: { x: 23, y: 42, label: "海食洞窟の入口" },
+  forest: { x: 9, y: 62, label: "岬の松林" },
+  smithy: { x: 37, y: 52, label: "鍛冶場" },
+  farshore: { x: 95, y: 72, label: "向こう岸" },
+};
+// 砂漠とオアシスの土地: the same layout geometry as the other
+// frontier lands (the spring sits where the river / cove ran, the
+// ruins' excavation where the cave was), with the oasis's own spot
+// labels.
+const DESERT_SPOTS: Record<string, { x: number; y: number; label: string }> = {
+  house: { x: 24, y: 60, label: "砂丘の見える小屋" },
+  kitchen: { x: 40, y: 63, label: "石蔵" },
+  tree: { x: 60, y: 57, label: "大きなヤシ" },
+  pondside: { x: 69, y: 76, label: "泉のほとり" },
+  plaza: { x: 47, y: 76, label: "オアシスの広場" },
+  flowers: { x: 53, y: 67, label: "オアシスの草原" },
+  bench: { x: 55, y: 88, label: "ヤシ木陰の作業台" },
+  gate: { x: 40, y: 92, label: "オアシスの小道" },
+  meadow: { x: 48, y: 60, label: "オアシスの草原" },
+  bonfire: { x: 32, y: 71, label: "焚き火" },
+  farm: { x: 22, y: 84, label: "灌漑畑" },
+  deck: { x: 14, y: 90, label: "星見デッキ" },
+  bridge: { x: 83, y: 66, label: "井戸と水路" },
+  treehouse: { x: 61, y: 51, label: "星の塔" },
+  cave: { x: 23, y: 42, label: "遺跡の発掘坑入口" },
+  forest: { x: 9, y: 62, label: "ヤシの林" },
+  smithy: { x: 37, y: 52, label: "鍛冶場" },
+  farshore: { x: 95, y: 72, label: "砂丘の向こう" },
+};
+// 砂漠とオアシスの土地の十件 (mirrors DESERT_PROJECTS on the server).
+const DESERT_LIST: { key: string; name: string; emoji: string; desc: string; sx: number; sy: number; spot: string }[] = [
+  { key: "camp", name: "オアシスの野営地", emoji: "🔥", desc: "泉のほとりのテントと焚き火・松明", sx: 30, sy: 68, spot: "bonfire" },
+  { key: "kbench", name: "ヤシ木陰の作業台", emoji: "🔨", desc: "以後の工事が少し速くなる", sx: 58, sy: 84, spot: "bench" },
+  { key: "storehouse", name: "石蔵とデーツ干し棚", emoji: "🧺", desc: "保存食づくり・調理場", sx: 42, sy: 58, spot: "kitchen" },
+  { key: "logbridge", name: "井戸と水路", emoji: "🌉", desc: "砂嵐の日も畑地へ行ける", sx: 74, sy: 62, spot: "pondside" },
+  { key: "field", name: "灌漑畑とデーツ干し場", emoji: "🌱", desc: "畑と水やり・収穫・デーツ干し", sx: 26, sy: 80, spot: "farm" },
+  { key: "smithy", name: "鍛冶場（遺跡石の小屋）", emoji: "⚒️", desc: "遺跡石の小屋・道具を銅・鉄に進化", sx: 37, sy: 49, spot: "smithy" },
+  { key: "cabin", name: "砂丘の見える小屋", emoji: "🏠", desc: "室内ビューと布団", sx: 17, sy: 56, spot: "house" },
+  { key: "futondeck", name: "星見デッキの寝台", emoji: "🛏️", desc: "外寝スポットの格上げ", sx: 13, sy: 88, spot: "deck" },
+  { key: "mineshaft", name: "遺跡の整備", emoji: "🕳️", desc: "星図の間への道", sx: 27, sy: 44, spot: "cave" },
+  { key: "stargazer", name: "星の塔", emoji: "🌟", desc: "オアシスを見渡す、開拓完了の印", sx: 61, sy: 53, spot: "treehouse" },
+];
+// 海辺の入江の十件 (mirrors SEASIDE_PROJECTS on the server).
+const SEASIDE_LIST: { key: string; name: string; emoji: string; desc: string; sx: number; sy: number; spot: string }[] = [
+  { key: "camp", name: "浜の野営地", emoji: "🔥", desc: "流木の焚き火とテントの輪・松明", sx: 30, sy: 68, spot: "bonfire" },
+  { key: "kbench", name: "流木の作業台", emoji: "🔨", desc: "以後の工事が少し速くなる", sx: 58, sy: 84, spot: "bench" },
+  { key: "storehouse", name: "塩蔵と干物棚", emoji: "🧺", desc: "海の幸の保存食づくり・調理場", sx: 42, sy: 58, spot: "kitchen" },
+  { key: "logbridge", name: "桟橋", emoji: "🌉", desc: "満潮の日も向こう岸へ渡れる", sx: 74, sy: 62, spot: "pondside" },
+  { key: "field", name: "潮風の畑と海藻干し場", emoji: "🌱", desc: "畑と水やり・収穫・海藻干し", sx: 26, sy: 80, spot: "farm" },
+  { key: "smithy", name: "鍛冶場", emoji: "⚒️", desc: "貝殻と流木の小屋・道具を銅・鉄に進化", sx: 37, sy: 49, spot: "smithy" },
+  { key: "cabin", name: "海の見える小屋", emoji: "🏠", desc: "室内ビューと布団", sx: 17, sy: 56, spot: "house" },
+  { key: "futondeck", name: "浜辺の布団デッキ", emoji: "🛏️", desc: "外寝スポットの格上げ", sx: 13, sy: 88, spot: "deck" },
+  { key: "mineshaft", name: "海食洞窟の整備", emoji: "🕳️", desc: "沖の沈船への道", sx: 27, sy: 44, spot: "cave" },
+  { key: "stargazer", name: "灯台", emoji: "🗼", desc: "入江の岬に立つ、開拓完了の印", sx: 61, sy: 53, spot: "treehouse" },
+];
+// Land themes, for the panels that name the current land and list
+// its projects.
+type LandThemeKey = "forest" | "seaside" | "desert";
+const PROJECT_LIST_BY_THEME: Record<LandThemeKey, typeof KAITAKU_LIST> = {
+  forest: KAITAKU_LIST,
+  seaside: SEASIDE_LIST,
+  desert: DESERT_LIST,
+};
+const THEME_UI: Record<LandThemeKey, { emoji: string; name: string }> = {
+  forest: { emoji: "🏕️", name: "森の土地" },
+  seaside: { emoji: "🌊", name: "海辺の入江" },
+  desert: { emoji: "🏜️", name: "砂漠とオアシスの土地" },
+};
+const themeUi = (theme: string): { emoji: string; name: string } => THEME_UI[theme as LandThemeKey] ?? THEME_UI.forest;
+const CAVE_LAYER_UI_DESERT = ["—", "入口の広間", "祭壇の間", "星図の間"];
+const EXPLORE_UI_DESERT: Record<string, string> = { forest: "ヤシの林", upstream: "水源の岩場", farshore: "砂丘の向こう", hill: "遺跡の高台" };
 const MATERIAL_UI: Record<string, { label: string; emoji: string }> = {
   wood: { label: "木材", emoji: "🪵" },
   stone: { label: "石", emoji: "🪨" },
@@ -575,6 +712,7 @@ function GatherPresetRow({
 }
 const TIER_UI = ["素手", "石", "銅", "鉄"];
 const EXPLORE_UI: Record<string, string> = { forest: "森の奥", upstream: "川の上流", farshore: "対岸", hill: "丘の大木" };
+const EXPLORE_UI_SEA: Record<string, string> = { forest: "岬の松林", upstream: "沖", farshore: "入江の向こう岸", hill: "岬の高台" };
 const CAVE_LAYER_UI = ["—", "入口", "鉱脈層", "最深部"];
 
 type Pt = { x: number; y: number };
@@ -611,12 +749,15 @@ const GARDEN_LAYOUT: LandLayout = {
   tentTap: { left: 10, top: 56, width: 20, height: 16 },
   projects: BUILD_LIST,
 };
-const frontierLayoutCache = new Map<number, LandLayout>();
-function frontierLayout(variant: number): LandLayout {
-  const cached = frontierLayoutCache.get(variant);
+const frontierLayoutCache = new Map<string, LandLayout>();
+function frontierLayout(variant: number, theme: LandThemeKey = "forest"): LandLayout {
+  const cacheKey = `${theme}:${variant}`;
+  const cached = frontierLayoutCache.get(cacheKey);
   if (cached) return cached;
+  const sea = theme === "seaside";
+  const desert = theme === "desert";
   const base: LandLayout = {
-    spots: FRONTIER_SPOTS,
+    spots: sea ? SEASIDE_SPOTS : desert ? DESERT_SPOTS : FRONTIER_SPOTS,
     water: FRONTIER_RIVER,
     tentSpots: TENT_SPOTS,
     grassSleep: GRASS_SLEEP_SPOTS.map((p) => ({ x: Math.min(p.x, 64), y: p.y })),
@@ -627,7 +768,7 @@ function frontierLayout(variant: number): LandLayout {
     farmPlots: FARM_PLOTS,
     hideSpots: FRONTIER_HIDE_SPOTS,
     tentTap: { left: 10, top: 56, width: 20, height: 16 },
-    projects: KAITAKU_LIST,
+    projects: sea ? SEASIDE_LIST : desert ? DESERT_LIST : KAITAKU_LIST,
   };
   const out: LandLayout =
     variant % 2 === 1
@@ -646,7 +787,7 @@ function frontierLayout(variant: number): LandLayout {
           projects: base.projects.map((p) => ({ ...p, sx: 100 - p.sx })),
         }
       : base;
-  frontierLayoutCache.set(variant, out);
+  frontierLayoutCache.set(cacheKey, out);
   return out;
 }
 
@@ -661,6 +802,8 @@ const FrontierBackdrop = memo(function FrontierBackdrop({
   unlocked,
   pending,
   tentTier,
+  houseStage = 0,
+  theme = "forest",
 }: {
   variant: number;
   cleared: number;
@@ -669,8 +812,15 @@ const FrontierBackdrop = memo(function FrontierBackdrop({
   // The camp shelter's tier: 0 = branch-and-leaf lean-to (no cloth
   // woven yet), 1 = the canvas tent.
   tentTier: number;
+  // おうちの段階開発: the house's stage of growth on a staged land
+  // (0 = nothing yet, 1 = frame, 2 = walls and roof, 3 = finished),
+  // shown at the house site while the cabin is still being built.
+  houseStage?: number;
+  theme?: LandThemeKey;
 }) {
-  const L = frontierLayout(variant);
+  const sea = theme === "seaside";
+  const desert = theme === "desert";
+  const L = frontierLayout(variant, theme);
   const flip = variant % 2 === 1;
   const dense = variant === 2 ? 1.25 : variant === 1 ? 0.7 : 1;
   const treeCount = Math.max(4, Math.round((16 - cleared / 8) * dense));
@@ -690,7 +840,7 @@ const FrontierBackdrop = memo(function FrontierBackdrop({
     { k: "smithy", e: "⚒️", need: "smithy" },
     { k: "house", e: "🏠", need: "cabin" },
     { k: "deck", e: "🛏️", need: "futondeck" },
-    { k: "treehouse", e: "🌌", need: "stargazer" },
+    { k: "treehouse", e: sea ? "🗼" : desert ? "🌟" : "🌌", need: "stargazer" },
   ];
   const cave = sp("cave");
   const w = L.water;
@@ -703,12 +853,12 @@ const FrontierBackdrop = memo(function FrontierBackdrop({
             <stop offset="1" stopColor="#e7efd9" />
           </linearGradient>
           <linearGradient id="fr-ground" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0" stopColor={variant === 3 ? "#a9b86a" : "#8fae5f"} />
-            <stop offset="1" stopColor={variant === 3 ? "#8c9c4e" : "#6f9447"} />
+            <stop offset="0" stopColor={sea ? "#b5ac72" : desert ? "#e0c07c" : variant === 3 ? "#a9b86a" : "#8fae5f"} />
+            <stop offset="1" stopColor={sea ? "#8f8a52" : desert ? "#bd9250" : variant === 3 ? "#8c9c4e" : "#6f9447"} />
           </linearGradient>
           <linearGradient id="fr-water" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0" stopColor="#7fb4cf" />
-            <stop offset="1" stopColor="#4f8fb3" />
+            <stop offset="0" stopColor={sea ? "#6fb3d9" : desert ? "#5fc4b5" : "#7fb4cf"} />
+            <stop offset="1" stopColor={sea ? "#2f6f9f" : desert ? "#2f7f78" : "#4f8fb3"} />
           </linearGradient>
         </defs>
         <rect x="0" y="0" width="100" height="30" fill="url(#fr-sky)" />
@@ -751,6 +901,11 @@ const FrontierBackdrop = memo(function FrontierBackdrop({
           {tentTier === 0 ? "🛖" : "⛺"}
         </span>
       )}
+      {houseStage >= 1 && !unlocked.includes("cabin") && (
+        <span className="absolute -translate-x-1/2 -translate-y-full text-[20px] leading-none drop-shadow" style={{ left: `${sp("house").x}%`, top: `${sp("house").y - 2}%` }}>
+          {houseStage === 1 ? "🏗️" : houseStage === 2 ? "🧱" : "🏠"}
+        </span>
+      )}
       {pending && (
         <span className="absolute rounded-full bg-black/35 px-2 py-0.5 text-[9px] font-bold text-white" style={{ right: "2%", bottom: "2%" }}>
           🎨 開拓地の絵を描いています…
@@ -789,6 +944,7 @@ const KIND_META: Record<string, { label: string; chip: string }> = {
   reconcile: { label: "なかなおり", chip: "🤝" },
   party: { label: "どんちゃん騒ぎ", chip: "🎉" },
   sleep: { label: "おやすみ", chip: "🌙" },
+  sleepover: { label: "お泊まり会", chip: "⛺" },
   shelter: { label: "雨宿り", chip: "☔" },
   cold: { label: "風邪", chip: "🤧" },
   rainbow: { label: "虹", chip: "🌈" },
@@ -812,7 +968,10 @@ const KIND_META: Record<string, { label: string; chip: string }> = {
   nap: { label: "お昼寝", chip: "💤" },
   collapse: { label: "気絶", chip: "💤" },
   puddle: { label: "水たまり", chip: "💧" },
+  waterplay: { label: "水遊び", chip: "💦" },
   photo: { label: "せんせいの写真", chip: "📷" },
+  illustration: { label: "せんせいのイラスト", chip: "🎨" },
+  illustrate: { label: "イラスト依頼", chip: "🎨" },
   debug: { label: "デバッグ操作", chip: "🛠" },
   dream: { label: "夢", chip: "💭" },
   letter: { label: "お手紙", chip: "✉️" },
@@ -843,8 +1002,11 @@ const KIND_META: Record<string, { label: string; chip: string }> = {
   craft: { label: "工作", chip: "🔧" },
   weave: { label: "布づくり", chip: "🧵" },
   fiber: { label: "繊維あつめ", chip: "🌾" },
+  brew: { label: "醸造", chip: "🍺" },
   explore: { label: "探検", chip: "🧭" },
   fortune: { label: "占い", chip: "🔮" },
+  lifework: { label: "暮らしの工事", chip: "🏡" },
+  bath: { label: "露天風呂", chip: "♨️" },
 };
 
 const FILTERS: { key: string; label: string; kinds: string[] | null }[] = [
@@ -853,15 +1015,15 @@ const FILTERS: { key: string; label: string; kinds: string[] | null }[] = [
   { key: "food", label: "ごはん", kinds: ["cooking", "meal"] },
   { key: "drama", label: "けんか・仲直り", kinds: ["fight", "reconcile"] },
   { key: "party", label: "パーティー", kinds: ["party"] },
-  { key: "play", label: "あそび・畑", kinds: ["fishing", "hideandseek", "tag", "farm", "snowman", "tower", "companion", "nap", "puddle", "lostitem", "creature", "promise"] },
+  { key: "play", label: "あそび・畑", kinds: ["fishing", "hideandseek", "tag", "farm", "snowman", "tower", "companion", "nap", "puddle", "waterplay", "lostitem", "creature", "promise"] },
   { key: "build", label: "庭づくり", kinds: ["building", "genesis", "design", "remodel"] },
-  { key: "kaitaku", label: "開拓", kinds: ["kaitaku", "logging", "forage", "cave", "smithing", "preserve", "river", "boar", "firekeeper", "relic", "meal", "hut", "craft", "weave", "fiber", "explore", "fortune"] },
-  { key: "night", label: "夜", kinds: ["sleep", "nightowl", "shelter", "cold", "wake", "shootingstar", "collapse"] },
+  { key: "kaitaku", label: "開拓", kinds: ["kaitaku", "logging", "forage", "cave", "smithing", "preserve", "river", "boar", "firekeeper", "relic", "meal", "hut", "craft", "weave", "fiber", "brew", "explore", "fortune", "lifework", "bath"] },
+  { key: "night", label: "夜", kinds: ["sleep", "sleepover", "nightowl", "shelter", "cold", "wake", "shootingstar", "collapse"] },
   { key: "dream", label: "夢", kinds: ["dream"] },
   { key: "letter", label: "お手紙", kinds: ["letter"] },
   { key: "diary", label: "交換日記", kinds: ["diary"] },
   { key: "seasonal", label: "行事", kinds: ["seasonal"] },
-  { key: "you", label: "あなたとの記録", kinds: ["talk", "gift", "world", "touch", "letter"] },
+  { key: "you", label: "あなたとの記録", kinds: ["talk", "gift", "world", "touch", "letter", "illustrate"] },
 ];
 
 // Chip wording for gift stat effects (mirrors the server's labels).
@@ -879,6 +1041,8 @@ type MainTab = (typeof MAIN_TABS)[number];
 const OPEN_LETTERS_EVENT = "hakoniwa:open-letters";
 
 const LOG_PAGE = 12;
+// Re-poll delay while getWorld reports a tick still generating (pending).
+const WORLD_PENDING_REPOLL_MS = 4_000;
 const ALBUM_PAGE = 6;
 
 function fmtDate(d: Date) {
@@ -923,6 +1087,63 @@ function Meter({ label, value, color, icon }: { label: string; value: number; co
         <div className="h-full rounded-full transition-all duration-700" style={{ width: `${value}%`, background: color }} />
       </div>
       <span className="w-6 text-right text-[11px] font-bold tabular-nums">{value}</span>
+    </div>
+  );
+}
+
+// 体温バロメータ: a thermometer-style gauge over the body's whole
+// range (34.0–38.5℃). The band is painted in the three zones —
+// blue さむい (…35.4), green ちょうどいい (35.5–37.2), red あつい
+// (37.3…) — with a marker at the current value; the zone boundaries
+// sit at their true positions on the scale, not at round fractions.
+const TEMP_MIN_C = 34;
+const TEMP_MAX_C = 38.5;
+const TEMP_COLD_C = 35.4;
+const TEMP_HOT_C = 37.3;
+// 危険域: at or below 34.5℃ / at or above 38.0℃ the temperature is
+// draining energy at double pace — the band's ends deepen in colour
+// and a 危険 label appears so the danger reads at a glance.
+const TEMP_DANGER_COLD_C = 34.5;
+const TEMP_DANGER_HOT_C = 38.0;
+function TempGauge({ value }: { value: number }) {
+  const pct = Math.max(0, Math.min(100, ((value - TEMP_MIN_C) / (TEMP_MAX_C - TEMP_MIN_C)) * 100));
+  const coldEnd = ((TEMP_COLD_C - TEMP_MIN_C) / (TEMP_MAX_C - TEMP_MIN_C)) * 100;
+  const hotStart = ((TEMP_HOT_C - TEMP_MIN_C) / (TEMP_MAX_C - TEMP_MIN_C)) * 100;
+  const dangerColdEnd = ((TEMP_DANGER_COLD_C - TEMP_MIN_C) / (TEMP_MAX_C - TEMP_MIN_C)) * 100;
+  const dangerHotStart = ((TEMP_DANGER_HOT_C - TEMP_MIN_C) / (TEMP_MAX_C - TEMP_MIN_C)) * 100;
+  const danger = value <= TEMP_DANGER_COLD_C ? "cold" : value >= TEMP_DANGER_HOT_C ? "hot" : null;
+  const zone = value <= TEMP_COLD_C ? "さむい" : value >= TEMP_HOT_C ? "あつい" : "ちょうどいい";
+  const zoneEmoji = value <= TEMP_COLD_C ? "🥶" : value >= TEMP_HOT_C ? "🥵" : "😊";
+  return (
+    <div>
+      <div className="flex items-center gap-1.5">
+        <span aria-hidden className="w-4 text-center text-[13px]">🌡️</span>
+        <span className="min-w-8 shrink-0 whitespace-nowrap text-[11px] text-[var(--dim)]">体温</span>
+        <span className="text-[13px] font-bold tabular-nums">{value.toFixed(1)}℃</span>
+        <span className="text-[11px] font-bold text-[var(--dim)]">{zoneEmoji} {zone}</span>
+        {danger && (
+          <span
+            className={`rounded-full px-1.5 py-px text-[10px] font-black text-white ${danger === "cold" ? "bg-sky-700" : "bg-red-600"}`}
+          >
+            ⚠️ 危険
+          </span>
+        )}
+      </div>
+      <div
+        role="img"
+        aria-label={`体温 ${value.toFixed(1)}℃（${zone}${danger ? "・危険域" : ""}）`}
+        className={`relative mt-1 h-2.5 rounded-full ${danger ? "ring-2 ring-offset-1 ring-red-500/70 dark:ring-offset-transparent" : ""}`}
+        style={{
+          background: `linear-gradient(to right, #0369a1 0%, #0369a1 ${dangerColdEnd}%, #38bdf8 ${dangerColdEnd}%, #38bdf8 ${coldEnd}%, #4ade80 ${coldEnd}%, #4ade80 ${hotStart}%, #f87171 ${hotStart}%, #f87171 ${dangerHotStart}%, #b91c1c ${dangerHotStart}%, #b91c1c 100%)`,
+        }}
+      >
+        <span
+          aria-hidden
+          className="absolute top-1/2 h-4 w-[3px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow ring-1 ring-black/40 transition-all duration-700"
+          style={{ left: `${pct}%` }}
+        />
+      </div>
+      <p className="mt-0.5 text-[10px] text-[var(--dim)]">〜35.4 さむい ・ 35.5〜37.2 ちょうどいい ・ 37.3〜 あつい（〜34.5 / 38.0〜 は危険域）</p>
     </div>
   );
 }
@@ -1000,6 +1221,99 @@ function useAtlasImage(src: string): AtlasLoad {
   return load;
 }
 
+// Row-strip cache (perf, 2026-12-08). The v8 resident sheets are
+// 1920x4480 (about 34MB each once decoded, five of them), and blitting
+// every animation frame straight out of the full sheet keeps all of
+// that decoded data hot — and on memory-tight devices, where the
+// browser discards a decoded image that large, can force it to be
+// decoded again for a single 96x128 cell. So the first time a state row
+// is shown, that one row is cut out with createImageBitmap (1920x128,
+// about 1MB) and every later frame of that row blits from the strip;
+// the full sheet is then only touched when a row is seen for the first
+// time, and the browser is free to drop its decoded copy in between.
+//
+// The strip holds the very same pixels as the sheet row, and the blit
+// keeps the same source cell -> whole-canvas mapping with smoothing
+// off, so the integer device-pixel snap is unchanged.
+//
+// While a strip is being cut (or wherever createImageBitmap is missing
+// or fails, or the sheet does not divide into whole-pixel rows), the
+// cell is drawn straight from the sheet exactly as before — nothing
+// ever waits on the cache, so there is no blank frame.
+//
+// Strips are kept least-recently-drawn-last and capped: past the cap
+// the stalest strip is closed and simply re-cut if its row comes back.
+const ATLAS_ROW_CACHE_MAX = 48; // strips, about 1MB each for resident sheets
+const atlasRowCache = new Map<string, ImageBitmap>(); // `${src}#${row}`, oldest first
+const atlasRowPending = new Set<string>();
+const atlasRowFailed = new Set<string>();
+
+function atlasRowStrip(src: string, img: HTMLImageElement, row: number, cellNatH: number): ImageBitmap | null {
+  const key = `${src}#${row}`;
+  const hit = atlasRowCache.get(key);
+  if (hit) {
+    // Refresh recency (Map keeps insertion order).
+    atlasRowCache.delete(key);
+    atlasRowCache.set(key, hit);
+    return hit;
+  }
+  if (atlasRowPending.has(key) || atlasRowFailed.has(key)) return null;
+  if (typeof createImageBitmap !== "function" || !Number.isInteger(cellNatH) || cellNatH <= 0) {
+    atlasRowFailed.add(key);
+    return null;
+  }
+  atlasRowPending.add(key);
+  let cut: Promise<ImageBitmap>;
+  try {
+    cut = createImageBitmap(img, 0, row * cellNatH, img.naturalWidth, cellNatH);
+  } catch {
+    atlasRowPending.delete(key);
+    atlasRowFailed.add(key);
+    return null;
+  }
+  cut.then(
+    (bmp) => {
+      atlasRowPending.delete(key);
+      atlasRowCache.set(key, bmp);
+      while (atlasRowCache.size > ATLAS_ROW_CACHE_MAX) {
+        const oldest = atlasRowCache.entries().next().value;
+        if (!oldest) break;
+        atlasRowCache.delete(oldest[0]);
+        oldest[1].close();
+      }
+    },
+    () => {
+      atlasRowPending.delete(key);
+      atlasRowFailed.add(key);
+    },
+  );
+  return null;
+}
+
+// Blit one atlas cell onto a canvas the size of that cell (dw x dh
+// device pixels), from the cached row strip when there is one.
+function drawAtlasCell(
+  ctx: CanvasRenderingContext2D,
+  src: string,
+  img: HTMLImageElement,
+  def: PixelAtlasDef,
+  row: number,
+  frame: number,
+  dw: number,
+  dh: number,
+) {
+  const cellNatW = img.naturalWidth / def.cols;
+  const cellNatH = img.naturalHeight / def.rows;
+  ctx.imageSmoothingEnabled = false;
+  ctx.clearRect(0, 0, dw, dh);
+  const strip = atlasRowStrip(src, img, row, cellNatH);
+  if (strip) {
+    ctx.drawImage(strip, frame * cellNatW, 0, cellNatW, cellNatH, 0, 0, dw, dh);
+  } else {
+    ctx.drawImage(img, frame * cellNatW, row * cellNatH, cellNatW, cellNatH, 0, 0, dw, dh);
+  }
+}
+
 // Floors for the display cell: a sprite never shrinks below a visible
 // size, whatever a bad measurement hands down.
 const MIN_CELL_W = 12;
@@ -1007,11 +1321,14 @@ const MIN_CELL_H = 16;
 
 // Frame stepping shared by both sprite players: reset on state change,
 // then advance one frame every frameMs * speedScale (min 40ms), held
-// still while paused or when the viewer prefers reduced motion.
+// still while paused or when the viewer prefers reduced motion. A
+// state with loopFrom wraps back to that frame instead of 0 after its
+// first pass, so a one-time intro (the faint row's fall) plays once
+// and only the steady tail keeps looping.
 function useSpriteFrame(
   state: string,
   ownerKey: string,
-  st: { frames: number; frameMs: number } | undefined,
+  st: { frames: number; frameMs: number; loopFrom?: number } | undefined,
   speedScale: number,
   paused?: boolean,
 ) {
@@ -1023,13 +1340,14 @@ function useSpriteFrame(
     if (!st || paused) return;
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
     const ms = Math.max(40, st.frameMs * speedScale);
-    const t = setInterval(() => setFrame((f) => (f + 1) % st.frames), ms);
+    const wrap = Math.min(st.loopFrom ?? 0, st.frames - 1);
+    const t = setInterval(() => setFrame((f) => (f + 1 >= st.frames ? wrap : f + 1)), ms);
     return () => clearInterval(t);
   }, [st, speedScale, paused]);
   return frame;
 }
 
-function PixelSprite({
+const PixelSprite = memo(function PixelSprite({
   charId,
   img,
   fallbackImg,
@@ -1065,12 +1383,8 @@ function PixelSprite({
     if (!cv || !def || !st || atlas.status !== "ready" || !atlas.img) return;
     const ctx = cv.getContext("2d");
     if (!ctx) return;
-    const cellNatW = atlas.img.naturalWidth / def.cols;
-    const cellNatH = atlas.img.naturalHeight / def.rows;
-    ctx.imageSmoothingEnabled = false;
-    ctx.clearRect(0, 0, bw, bh);
-    ctx.drawImage(atlas.img, frame * cellNatW, st.row * cellNatH, cellNatW, cellNatH, 0, 0, bw, bh);
-  }, [atlas.status, atlas.img, def, st, frame, bw, bh]);
+    drawAtlasCell(ctx, img, atlas.img, def, st.row, frame, bw, bh);
+  }, [atlas.status, atlas.img, img, def, st, frame, bw, bh]);
   if (!def || !st) return null;
   if (atlas.status === "failed" && fallbackImg) {
     return (
@@ -1094,26 +1408,32 @@ function PixelSprite({
       />
     </span>
   );
-}
+});
 
 // The companions' sprite player: same single-cell canvas blitting as
 // PixelSprite, on their own smaller square atlases (32x32 cells).
-function CompanionSprite({
+// Both players are memoized: their props are all primitives, and the
+// Garden / IndoorScene re-render on every glide frame, so a sprite whose
+// state, size and atlas are unchanged no longer re-renders with them
+// (its own frame timer still drives its animation).
+const CompanionSprite = memo(function CompanionSprite({
   spriteId,
   img,
   state,
   cell,
   paused,
+  speedScale = 1,
 }: {
   spriteId: string;
   img: string;
   state: string;
   cell: number; // square cell size in CSS px, already device-snapped
   paused?: boolean; // hold the current frame (album cards scrolled off-screen)
+  speedScale?: number; // frame-interval multiplier (atlas list speed control)
 }) {
   const def = COMPANION_ATLASES[spriteId];
   const st = def?.states[state] ?? def?.states.idle;
-  const frame = useSpriteFrame(state, spriteId, st, 1, paused);
+  const frame = useSpriteFrame(state, spriteId, st, speedScale, paused);
   const atlas = useAtlasImage(img);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const safe = Number.isFinite(cell) && cell > 0 ? Math.max(cell, MIN_CELL_W) : 32;
@@ -1124,12 +1444,8 @@ function CompanionSprite({
     if (!cv || !def || !st || atlas.status !== "ready" || !atlas.img) return;
     const ctx = cv.getContext("2d");
     if (!ctx) return;
-    const cellNatW = atlas.img.naturalWidth / def.cols;
-    const cellNatH = atlas.img.naturalHeight / def.rows;
-    ctx.imageSmoothingEnabled = false;
-    ctx.clearRect(0, 0, b, b);
-    ctx.drawImage(atlas.img, frame * cellNatW, st.row * cellNatH, cellNatW, cellNatH, 0, 0, b, b);
-  }, [atlas.status, atlas.img, def, st, frame, b]);
+    drawAtlasCell(ctx, img, atlas.img, def, st.row, frame, b, b);
+  }, [atlas.status, atlas.img, img, def, st, frame, b]);
   if (!def || !st) return null;
   return (
     <span aria-hidden className="relative block overflow-hidden" style={{ width: safe, height: safe }}>
@@ -1141,6 +1457,343 @@ function CompanionSprite({
         style={{ width: safe, height: safe }}
       />
     </span>
+  );
+});
+
+// ------------------------------------------------- animated atlas list
+// The debug panel's atlas list plays every pose row live from the real
+// pixel atlases (the same PixelSprite / CompanionSprite players the
+// garden uses), instead of only showing the static overview sheets.
+// Rows come straight from pixel-data.ts, so a newly added row appears
+// here automatically. Cards pause while scrolled off-screen, so the
+// full list never runs 175 frame timers at once; tapping a card
+// replays that pose from its first frame (the faint row's fall intro
+// included, which otherwise plays only once per mount).
+const ATLAS_STATE_LABELS: Record<string, string> = {
+  idle: "立ちポーズ",
+  runR: "走る（右）",
+  runL: "走る（左）",
+  wave: "手を振る",
+  speak: "話す",
+  listen: "聞く",
+  happy: "うれしい",
+  celebrate: "お祝い",
+  angry: "怒る",
+  sleepy: "眠い",
+  sulk: "しょんぼり",
+  surprised: "驚く",
+  sleep: "眠る（ベッド）",
+  eatRamen: "ラーメンを食べる",
+  eatCake: "ケーキを食べる",
+  dizzy: "目が回る",
+  sleepGround: "地面で眠る",
+  drink: "飲む",
+  read: "読書",
+  music: "演奏",
+  sneeze: "くしゃみ",
+  owl: "夜更かし顔",
+  sow: "種まき・水やり",
+  fishing: "釣り",
+  cooking: "料理",
+  build: "工事",
+  farm: "水やり・収穫",
+  startled: "びっくり",
+  faint: "ぱたっ（気絶）",
+  sorry: "ごめんね",
+  frolic: "はしゃぐ",
+  cry: "大泣き",
+  held: "つままれた（足バタバタ）",
+  chilled: "冷え",
+  overheated: "暑さばて",
+};
+
+type AtlasPose = { state: string; label: string; row: number; frames: number; frameMs: number; loopFrom?: number };
+
+function atlasPoses(def: PixelAtlasDef | undefined): AtlasPose[] {
+  return Object.entries(def?.states ?? {})
+    .map(([state, st]) => ({
+      state,
+      label: ATLAS_STATE_LABELS[state] ?? state,
+      row: st.row,
+      frames: st.frames,
+      frameMs: st.frameMs,
+      loopFrom: st.loopFrom,
+    }))
+    .sort((a, b) => a.row - b.row);
+}
+
+const RESIDENT_POSES = atlasPoses(PIXEL_ATLASES["mekabu"]);
+const COMPANION_POSES = atlasPoses(COMPANION_ATLASES["kuroneko"]).map((p) =>
+  p.state === "idle" ? { ...p, label: "待機" } : p.state === "sleep" ? { ...p, label: "眠る" } : p,
+);
+
+// Speed choices for the list. speedScale multiplies the frame
+// interval, so 0.5x speed is scale 2 and 2x speed is scale 0.5.
+const ATLAS_SPEEDS = [
+  { label: "0.5倍", scale: 2 },
+  { label: "1倍", scale: 1 },
+  { label: "2倍", scale: 0.5 },
+] as const;
+
+// Transparency checkerboard stage, so pale pixels and the sprite's
+// silhouette stay readable in both colour schemes.
+const ATLAS_STAGE_STYLE: CSSProperties = {
+  backgroundImage: "repeating-conic-gradient(var(--surface2) 0% 25%, var(--surface) 0% 50%)",
+  backgroundSize: "16px 16px",
+};
+
+// Whether an element is on (or near) screen; atlas cards hold their
+// frame while off-screen instead of burning timers down the list.
+function useInView<T extends HTMLElement>() {
+  const ref = useRef<T | null>(null);
+  const [inView, setInView] = useState(false);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    if (typeof IntersectionObserver === "undefined") {
+      setInView(true);
+      return;
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries) setInView(e.isIntersecting);
+      },
+      { rootMargin: "240px 0px" },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+  return { ref, inView };
+}
+
+function AtlasPoseCard({
+  pose,
+  charIds,
+  playing,
+  speedScale,
+  replayEpoch,
+  onTap,
+}: {
+  pose: AtlasPose;
+  charIds: string[]; // all five residents, or just the selected one
+  playing: boolean;
+  speedScale: number;
+  replayEpoch: number;
+  onTap: () => void;
+}) {
+  const { ref, inView } = useInView<HTMLButtonElement>();
+  const [localReplay, setLocalReplay] = useState(0);
+  const single = charIds.length === 1;
+  return (
+    <button
+      ref={ref}
+      type="button"
+      aria-label={`${pose.label}のアニメーションを最初から再生`}
+      onClick={() => {
+        setLocalReplay((n) => n + 1);
+        onTap();
+      }}
+      className="w-full rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-2 text-left"
+    >
+      <span className="flex items-baseline gap-1.5 px-0.5">
+        <span className="shrink-0 rounded-full bg-[var(--surface2)] px-1.5 py-px text-[10px] font-black text-[var(--dim)] tabular-nums">
+          #{pose.row}
+        </span>
+        <span className="truncate text-[12px] font-black">{pose.label}</span>
+      </span>
+      <span className="mt-0.5 block px-0.5 text-[10px] text-[var(--dim)] tabular-nums">
+        {pose.state}・{pose.frames}コマ・{pose.frameMs}ms
+      </span>
+      <span
+        className="mt-1.5 flex items-end justify-around rounded-xl px-1 py-1.5"
+        style={ATLAS_STAGE_STYLE}
+      >
+        {charIds.map((id) => {
+          const c = CHAR[id];
+          if (!c) return null;
+          return (
+            <span key={id} className="flex flex-col items-center gap-0.5">
+              <PixelSprite
+                key={`${replayEpoch}-${localReplay}-${id}`}
+                charId={id}
+                img={c.pixel}
+                fallbackImg={c.img}
+                state={pose.state}
+                speedScale={speedScale}
+                cellW={single ? 72 : 48}
+                cellH={single ? 96 : 64}
+                paused={!playing || !inView}
+              />
+              {!single && (
+                <span className="text-[10px] font-bold" style={{ color: c.ink }}>
+                  {c.name}
+                </span>
+              )}
+            </span>
+          );
+        })}
+      </span>
+      {pose.loopFrom != null && (
+        <span className="mt-1 block px-0.5 text-[10px] text-[var(--dim)]">
+          倒れる導入つき（タップで最初から）
+        </span>
+      )}
+    </button>
+  );
+}
+
+function AtlasCompanionCard({
+  meta,
+  pose,
+  playing,
+  speedScale,
+  replayEpoch,
+  onTap,
+}: {
+  meta: { name: string; spriteId: string; img: string };
+  pose: AtlasPose;
+  playing: boolean;
+  speedScale: number;
+  replayEpoch: number;
+  onTap: () => void;
+}) {
+  const { ref, inView } = useInView<HTMLButtonElement>();
+  const [localReplay, setLocalReplay] = useState(0);
+  return (
+    <button
+      ref={ref}
+      type="button"
+      aria-label={`${meta.name}の${pose.label}アニメーションを最初から再生`}
+      onClick={() => {
+        setLocalReplay((n) => n + 1);
+        onTap();
+      }}
+      className="w-full rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-2 text-left"
+    >
+      <span className="block truncate px-0.5 text-[11px] font-black">{pose.label}</span>
+      <span className="mt-1 flex justify-center rounded-xl px-1 py-1.5" style={ATLAS_STAGE_STYLE}>
+        <CompanionSprite
+          key={`${replayEpoch}-${localReplay}`}
+          spriteId={meta.spriteId}
+          img={meta.img}
+          state={pose.state}
+          cell={48}
+          paused={!playing || !inView}
+          speedScale={speedScale}
+        />
+      </span>
+      <span className="mt-1 block px-0.5 text-[10px] text-[var(--dim)] tabular-nums">
+        {pose.frames}コマ・{pose.frameMs}ms
+      </span>
+    </button>
+  );
+}
+
+function AtlasAnimList() {
+  const [who, setWho] = useState<string>("all");
+  const [playing, setPlaying] = useState(true);
+  const [speedIdx, setSpeedIdx] = useState(1);
+  const [replayEpoch, setReplayEpoch] = useState(0);
+  const [reducedMotion] = useState(
+    () => typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+  );
+  const speedScale = ATLAS_SPEEDS[speedIdx]?.scale ?? 1;
+  const charIds = who === "all" ? [...IDS] : [who];
+  const btn = "rounded-full border border-[var(--border)] bg-[var(--surface2)] px-3 py-1.5 text-[13px] font-bold";
+  const btnActive = "rounded-full border border-amber-600 bg-amber-400 px-3 py-1.5 text-[13px] font-bold text-amber-950";
+  const replayAll = () => {
+    setReplayEpoch((n) => n + 1);
+    setPlaying(true);
+  };
+  return (
+    <div>
+      <p className="mt-1 text-[12px] leading-relaxed text-[var(--dim)]">
+        みんなのドット絵ポーズ全{RESIDENT_POSES.length}行を、実際のアトラスで動かして見られるよ。カードをタップするとそのポーズを最初から再生するよ。
+        {reducedMotion && "（端末の「動きを減らす」設定が有効なため、アニメは止まったまま表示されるよ）"}
+      </p>
+      <div className="mt-2 flex flex-wrap items-center gap-1.5" role="group" aria-label="表示する住民">
+        <button type="button" aria-pressed={who === "all"} onClick={() => setWho("all")} className={who === "all" ? btnActive : btn}>
+          全員
+        </button>
+        {IDS.map((id) => {
+          const c = CHAR[id];
+          if (!c) return null;
+          return (
+            <button
+              key={id}
+              type="button"
+              aria-pressed={who === id}
+              onClick={() => setWho(id)}
+              className={who === id ? btnActive : btn}
+            >
+              {c.name}
+            </button>
+          );
+        })}
+      </div>
+      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          aria-pressed={playing}
+          onClick={() => setPlaying((p) => !p)}
+          className={playing ? btnActive : btn}
+        >
+          {playing ? "⏸ 一時停止" : "▶ 再生"}
+        </button>
+        <button type="button" onClick={replayAll} className={btn}>
+          ↺ 最初から
+        </button>
+        <span className="ml-1 text-[12px] font-bold text-[var(--dim)]">速度</span>
+        <span className="flex gap-1.5" role="group" aria-label="再生速度">
+          {ATLAS_SPEEDS.map((s, i) => (
+            <button
+              key={s.label}
+              type="button"
+              aria-pressed={speedIdx === i}
+              aria-label={`速度${s.label}`}
+              onClick={() => setSpeedIdx(i)}
+              className={speedIdx === i ? btnActive : btn}
+            >
+              {s.label}
+            </button>
+          ))}
+        </span>
+      </div>
+      <div className={who === "all" ? "mt-2 grid gap-2" : "mt-2 grid grid-cols-3 gap-2 sm:grid-cols-4"}>
+        {RESIDENT_POSES.map((pose) => (
+          <AtlasPoseCard
+            key={`${who}-${pose.state}`}
+            pose={pose}
+            charIds={charIds}
+            playing={playing}
+            speedScale={speedScale}
+            replayEpoch={replayEpoch}
+            onTap={() => setPlaying(true)}
+          />
+        ))}
+      </div>
+      <h4 className="font-display mt-4 text-[13px] font-black">🐾 相棒たちのアトラス</h4>
+      {Object.values(COMPANION_META).map((meta) => (
+        <div key={meta.spriteId} className="mt-2">
+          <p className="text-[12px] font-black" style={{ color: meta.color }}>
+            {meta.name}
+          </p>
+          <div className="mt-1 grid grid-cols-4 gap-2">
+            {COMPANION_POSES.map((pose) => (
+              <AtlasCompanionCard
+                key={pose.state}
+                meta={meta}
+                pose={pose}
+                playing={playing}
+                speedScale={speedScale}
+                replayEpoch={replayEpoch}
+                onTap={() => setPlaying(true)}
+              />
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
   );
 }
 
@@ -1182,9 +1835,13 @@ function pixelStateFor(
         return opts.idx % 2 === 0 ? "sorry" : "happy"; // one side bows （ごめんね), the other warms
       case "fishing":
         return "fishing"; // rod held out over the water
+      case "waterplay":
+        return "frolic"; // splashing around in the shallows to cool off
       case "building":
         // A completion entry is a cheer, not work: はしゃぐ.
         return opts.eventTitle?.includes("完成") ? "frolic" : "build";
+      case "bath":
+        return "happy"; // 露天風呂でほっこり
       case "remodel":
         return "frolic"; // 模様替えの完成お祝い
       case "snowman":
@@ -1222,6 +1879,13 @@ function pixelStateFor(
   // (wide eyes + "!"), not the night-owl face.
   if (r.state === "startled") return "startled";
   if (r.state === "nightowl") return "owl";
+  // Body temperature gets its own rows (atlas v8): the cold band
+  // shivers （冷え), the hot band wilts （暑さばて). They sit at the
+  // same tier the cold check always held — below the faint / sleep /
+  // held / movement / event poses above, above the plain resting
+  // faces below — and a plain 風邪 without a cold body still sneezes.
+  if (r.temperature <= TEMP_COLD_C) return "chilled";
+  if (r.temperature >= TEMP_HOT_C) return "overheated";
   if (r.cold) return "sneeze";
   if (r.energy < 30) return "sleepy";
   if (r.mood < 35) return "sulk";
@@ -1229,13 +1893,269 @@ function pixelStateFor(
   return "idle";
 }
 
+// Which pixel-atlas state the STATUS CARDS' portrait shows (the phone
+// status strip and the selected resident's detail card). The field
+// scenes have their own transient layers — movement, touch poses,
+// bubbles — that a card portrait has no business copying, so this
+// reads only the resident's durable state, in this priority:
+//   気絶 (faint) > 大泣き (cry) > 就寝 (sleep / sleepGround outdoors
+//   before the futon deck) > べろべろ・ほろ酔い (dizzy) > 体温の
+//   冷え (chilled) / 暑さばて (overheated) > 風邪・さむい (sneeze)
+//   > すねた (sulk) / 喧嘩中 (angry) > 眠い (sleepy)
+//   > 行動中 (the live event's own pose) > 通常 (idle / happy …).
+// The tail — action poses, startled, night-owl, reading, happy, idle —
+// is exactly the field's resting logic, so it delegates to
+// pixelStateFor instead of duplicating the event-pose table. Buffs
+// with no face of their own （あったか・集中・いい香り・幸運…) never
+// change the portrait by themselves.
+function cardPortraitState(r: Resident, world: World): string {
+  const fxHas = (key: string) => r.statusFx.some((s) => s.key === key);
+  if (world.collapsed.some((c) => c.id === r.id)) return "faint";
+  if (world.crying.some((c) => c.id === r.id)) return "cry";
+  const sleeping = r.state === "asleep" || world.napping.includes(r.id) || world.resting.includes(r.id);
+  if (sleeping) {
+    // Sleeping outdoors before the futon deck exists is 野宿 on the
+    // ground; anywhere roofed (house / tent) and the finished deck
+    // use the bed row — the same split the garden itself draws.
+    const ground = r.location === "outdoor" && !world.build.unlocked.includes("deck");
+    return ground ? "sleepGround" : "sleep";
+  }
+  if (fxHas("drunk") || fxHas("tipsy")) return "dizzy";
+  // A body temperature in the cold band shows the dedicated 冷え
+  // portrait and the hot band the 暑さばて portrait, ahead of the
+  // generic さむい mapping below — the portrait never contradicts
+  // the barometer. A plain 風邪・さむい (no cold body) still sneezes.
+  if (r.temperature <= TEMP_COLD_C) return "chilled";
+  if (r.temperature >= TEMP_HOT_C) return "overheated";
+  if (r.cold || fxHas("cold") || fxHas("chilly")) return "sneeze";
+  // The live event (the same newest-speech 4-minute window the
+  // scenes use) — needed up here only because a fight's angry pose
+  // outranks sleepiness in the card's priority.
+  const latest = world.latestSpeech ?? undefined;
+  const liveEvent = latest && Date.now() - new Date(latest.created_at).getTime() < 4 * 60_000 ? latest : undefined;
+  const inEvent = !!liveEvent?.participants.includes(r.id);
+  if (fxHas("sulky") || r.mood < 35) return "sulk";
+  if (inEvent && liveEvent?.kind === "fight") return "angry";
+  if (fxHas("sleepy") || fxHas("crash") || r.energy < 30) return "sleepy";
+  // Fishing reaches the tail as its own pose like every other action;
+  // the card-side illustration resolution below maps it to the normal
+  // portrait (the field scene keeps its fishing pose — only the cards
+  // show 通常 instead).
+  return pixelStateFor(r, {
+    sleeping: false,
+    moving: false,
+    facing: 1,
+    eventKind: inEvent ? (liveEvent?.kind ?? null) : null,
+    eventTitle: liveEvent?.title,
+    isParticipant: inEvent,
+    isSpeaker: false,
+    idx: 0,
+    groundSleep: false,
+    reading: world.giftFx.reading.includes(r.id),
+    collapsed: false,
+    crying: false,
+  });
+}
+
+// Watercolor card portraits: 5 residents × 10 states, drawn with the
+// canon reference sheets attached and vision-checked before import
+// (144×192, the same 3:4 box the card portraits already use). The
+// cards show an illustration whenever they possibly can: a category
+// with its own illustration uses it, and a category without one
+// （眠い・喧嘩中の怒り・料理/工事などの行動ポーズ・驚き・読書…)
+// borrows the nearest illustration instead of dropping to the pixel
+// atlas — play and excitement read as ごきげん, work-like actions as
+// 通常， sleepiness as 就寝， a fight's anger as すねた, surprise as
+// 通常. The final fallback is the normal illustration, which exists
+// for every resident, so the atlas only ever appears on a card when
+// the illustration itself cannot load. The priority order in
+// cardPortraitState is unchanged — only this final category →
+// picture resolution differs.
+const CARD_PORTRAITS: Record<string, Record<string, string>> = {
+  mekabu: { normal: cardMekabuNormal, sleep: cardMekabuSleep, faint: cardMekabuFaint, drunk: cardMekabuDrunk, cold: cardMekabuCold, chilled: cardMekabuChilled, overheated: cardMekabuOverheated, sulk: cardMekabuSulk, cry: cardMekabuCry, happy: cardMekabuHappy },
+  mozuku: { normal: cardMozukuNormal, sleep: cardMozukuSleep, faint: cardMozukuFaint, drunk: cardMozukuDrunk, cold: cardMozukuCold, chilled: cardMozukuChilled, overheated: cardMozukuOverheated, sulk: cardMozukuSulk, cry: cardMozukuCry, happy: cardMozukuHappy },
+  rakasha: { normal: cardRakashaNormal, sleep: cardRakashaSleep, faint: cardRakashaFaint, drunk: cardRakashaDrunk, cold: cardRakashaCold, chilled: cardRakashaChilled, overheated: cardRakashaOverheated, sulk: cardRakashaSulk, cry: cardRakashaCry, happy: cardRakashaHappy },
+  mitora: { normal: cardMitoraNormal, sleep: cardMitoraSleep, faint: cardMitoraFaint, drunk: cardMitoraDrunk, cold: cardMitoraCold, chilled: cardMitoraChilled, overheated: cardMitoraOverheated, sulk: cardMitoraSulk, cry: cardMitoraCry, happy: cardMitoraHappy },
+  nox: { normal: cardNoxNormal, sleep: cardNoxSleep, faint: cardNoxFaint, drunk: cardNoxDrunk, cold: cardNoxCold, chilled: cardNoxChilled, overheated: cardNoxOverheated, sulk: cardNoxSulk, cry: cardNoxCry, happy: cardNoxHappy },
+};
+
+// Atlas-state (as returned by cardPortraitState) → illustration key.
+// Every state cardPortraitState can resolve has an entry: exact
+// matches first, then the nearest illustration for the rest.
+const CARD_PORTRAIT_BY_STATE: Record<string, string> = {
+  // Exact matches.
+  faint: "faint",
+  cry: "cry",
+  sleep: "sleep",
+  sleepGround: "sleep", // 野宿も就寝イラストで
+  dizzy: "drunk", // ほろ酔い・べろべろ（めまいも含む）
+  sneeze: "cold", // 風邪・さむい
+  chilled: "chilled", // 体温の冷え帯（専用ポートレート）
+  overheated: "overheated", // 体温の暑さ帯（専用ポートレート）
+  sulk: "sulk",
+  happy: "happy", // ごきげん（上機嫌）
+  idle: "normal",
+  // Nearest illustration for categories with no portrait of their own.
+  frolic: "happy", // 遊び・はしゃぎ（鬼ごっこ・パーティー・完成のお祝い）
+  celebrate: "happy", // 雪だるま・タワーの完成
+  sleepy: "sleep", // 眠い
+  angry: "sulk", // 喧嘩中の怒り
+  cooking: "normal", // 作業系の行動（料理・工事・農作業・伐採・採集・探検…)
+  build: "normal",
+  farm: "normal",
+  fishing: "normal", // 釣りはカードでは通常の絵（既存ルール）
+  read: "normal", // 読書
+  startled: "normal", // 驚き
+  owl: "normal", // 夜更かし（元気に起きている顔）
+  sorry: "normal", // 仲直りの謝罪
+  speak: "normal", // 会話中
+  listen: "normal",
+  runL: "normal",
+  runR: "normal",
+};
+
+function cardPortraitIllustration(charId: string, atlasState: string): string | null {
+  const portraits = CARD_PORTRAITS[charId];
+  if (!portraits) return null;
+  // Unknown categories still land on the normal illustration: the
+  // atlas is only for when the illustration itself is unavailable.
+  const key = CARD_PORTRAIT_BY_STATE[atlasState] ?? "normal";
+  return portraits[key] ?? portraits.normal ?? null;
+}
+
+// The card portrait itself: the resolved illustration (exact or
+// nearest match), the pixel-atlas pose only when no illustration is
+// available at all. Same box either way.
+function CardPortrait({
+  charId,
+  pixel,
+  fallbackImg,
+  state,
+  cellW,
+  cellH,
+}: {
+  charId: string;
+  pixel: string;
+  fallbackImg: string;
+  state: string;
+  cellW: number;
+  cellH: number;
+}) {
+  const ill = cardPortraitIllustration(charId, state);
+  if (ill) {
+    return <img src={ill} alt="" className="block shrink-0 object-cover" style={{ width: cellW, height: cellH }} />;
+  }
+  return <PixelSprite charId={charId} img={pixel} fallbackImg={fallbackImg} state={state} speedScale={1} cellW={cellW} cellH={cellH} />;
+}
+
 // ------------------------------------------------------------ the garden
+
+// One marker of the debug map-judgement overlay: a dot on a
+// percent-space point of the painting with a tiny label pill above
+// it. Debug-only — the overlay layer is pointer-events-none, so the
+// garden underneath stays fully touchable, and none of this renders
+// in the normal view.
+function JudgeMark({
+  x,
+  y,
+  dot,
+  label,
+  dim = false,
+}: {
+  x: number;
+  y: number;
+  dot: string;
+  label: string;
+  dim?: boolean;
+}) {
+  return (
+    <span className="absolute" style={{ left: `${x}%`, top: `${y}%`, opacity: dim ? 0.45 : 1 }}>
+      <span
+        className="absolute left-0 top-0 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-black/70 shadow"
+        style={{ background: dot }}
+      />
+      <span className="font-display absolute bottom-[7px] left-0 -translate-x-1/2 whitespace-nowrap rounded-full bg-black/70 px-1.5 py-px text-[9px] font-bold leading-tight text-white">
+        {label}
+      </span>
+    </span>
+  );
+}
+
+// A debug prop gag （風船／磁石／バケツ） reported by the debug
+// action: the scene holding that resident plays the scene — the
+// balloon floats them up and drifts them on the wind, the magnet
+// pins them in place, the bucket blinds them into a bumble around.
+type PropFxKind = "balloon" | "magnet" | "bucket";
+type PropFxEvent = { id: string; kind: PropFxKind; key: number } | null;
+
+// The おうち button's homecoming, reported by the goHome action:
+// who walks home awake, who is carried home asleep (by a friend's
+// id, or "sensei" when nobody was up to carry them), where home is
+// tonight (the house, or the tent before it stands), and where each
+// participant was when the button was pressed — so someone coming
+// out of the tent / house to fetch a sleeper emerges from the door
+// instead of popping in at a stale wander spot.
+type HomeFxEvent = {
+  key: number;
+  dest: "indoor" | "tent";
+  walked: string[];
+  carried: { id: string; by: string }[];
+  fromLoc: Record<string, string>;
+} | null;
+
+// Canned weight grumbles for the bottom of a long-lived tower: the
+// client mutters these locally while the stack stands (the server
+// writes the fresh complaint when the tower grows — see towerEvent).
+// Drawn from a shuffle bag (pickGrumble) so every grumble is heard
+// once before any repeats — plain random cycled the same complaint
+// back to back (固定文レパートリー第2弾, 2026-12-11).
+const TOWER_GRUMBLES: Record<string, string[]> = {
+  mekabu: ["お、おもい…！", "ぼくの上に乗りすぎ…！", "下、つぶれそう…！", "ぼくの足、ぷるぷるしてきた…！", "うー、重いよー…誰か下りてー…", "ぼくの肩、限界かも…！", "うー…ぼく、ぺしゃんこになっちゃう…！", "誰かー…少しだけ下りてー…！", "ぼくの足、もう持たないよー…！"],
+  mozuku: ["おもいよー…", "もづく、ぺったんこになっちゃう…", "うえのみんな、重いよー…", "もづくの肩、限界かもー…", "うー、重いー…ぺしゃんこだよー…", "もづくの足、ぷるぷるしてきたー…！", "うー…もづく、潰れちゃうよー…！", "誰かー…少しだけ下りてー…！", "もづくの足、もう持たないよー…！"],
+  rakasha: ["お、重いです…", "わ、わたしが一番下です…ふらふら…", "か、肩が…もう少しだけ…", "あ、足がぷるぷるしてきました…", "うー、重いです…もう少しだけ、がんばります…", "肩が、限界かもしれません…！", "うー…私、ぺしゃんこになってしまいます…！", "あの…少しだけ下りてください…！", "足が、もう持ちません…！"],
+  mitora: ["おもーい！", "みとらが一番下だよー！", "つぶれちゃうよー…", "みとらの足、ぷるぷるしてる…！", "うー、重いよー…星まで届く重さだよ…", "みとらの肩、限界かも…！", "うー…みとら、ぺしゃんこになっちゃう…！", "誰かー…少しだけ下りてー…！", "みとらの足、もう持たないよー…！"],
+  nox: ["…重い。", "…この重さ、均衡に反する…", "…下の者の負担を、考えたことがあるか…", "…足が、震えてきた…", "…均衡が、下に偏りすぎている…", "…肩が、限界かもしれない…。", "…うー。…ぺしゃんこになってしまう…。", "…少しだけ、下りてほしい…。", "…足が、もう持たない…。"],
+};
+// Milder grumbles for the second from the bottom of a tall tower:
+// they carry real weight too, just not the whole stack — the
+// complaint is softer and half of it is sympathy for the base.
+const TOWER_GRUMBLES_MILD: Record<string, string[]> = {
+  mekabu: ["ぼくだって下のほうだよ…ちょっと重い…", "うー、上も下も重い…下の子、がんばれ…", "ぼくの肩も、なかなか重いよ…", "下の子、大丈夫…？ぼくもがんばる…", "ぼくも、ぷるぷるしてきた…下の子はもっと大変だけど…", "うー…ぼくの足も、限界かも…下の子、がんばれ…", "上も下も重いよー…もう少しだけ、耐えよう…"],
+  mozuku: ["もづくも下のほう…ちょい重い…", "うえの子、重いよー…一番下の子はもっと大変だけど…", "もづくの肩も、ちょい重いよー…", "一番下の子、がんばれー…もづくもがんばる…", "もづくも、ぷるぷるしてきたー…下の子はもっと大変だけどー…", "うー…もづくの足も、限界かもー…下の子、がんばれー…", "上も下も重いよー…もう少しだけ、耐えようー…"],
+  rakasha: ["わ、わたしも少し重いです…下の子、ごめんなさい…", "ふら…上も下も、なかなか重いですね…", "わたしの肩も、少し重いです…", "下の子、大丈夫ですか…？もう少しだけ…", "私も、ぷるぷるしてきました…下の子はもっと大変ですね…", "うー…私の足も、限界かもしれません…下の子、がんばってください…", "上も下も重いです…もう少しだけ、耐えましょう…"],
+  mitora: ["みとらも下のほうだよー…ちょっと重い…", "うー、一番下の子はもっと重いんだろうなー…", "みとらの肩も、ちょい重いよー…", "一番下の子、がんばれー…みとらもがんばる…", "みとらも、ぷるぷるしてきた…下の子はもっと大変だけど…", "うー…みとらの足も、限界かも…下の子、がんばれ…", "上も下も重いよー…もう少しだけ、耐えよう…"],
+  nox: ["…私もまた、下から二番目か。…少し、重い。", "…均衡は、下ほど崩れるものだな…", "…私の肩も、少し重い…", "…下の者よ、もう少しだけ耐えてくれ…", "…私も、ぷるぷるしてきた。…下の者はもっと大変だね…。", "…うー。私の足も、限界かもしれない。…下の者、がんばれ。", "…上も下も重い。…もう少しだけ、耐えよう。"],
+};
+// Shuffle-bag draw for grumbles, keyed by the pool array itself
+// (module-level, so the bag survives re-renders and view switches).
+const grumbleBags = new WeakMap<string[], string[]>();
+const grumbleLast = new WeakMap<string[], string>();
+function pickGrumble(pool: string[]): string | undefined {
+  if (pool.length === 0) return undefined;
+  let bag = grumbleBags.get(pool);
+  if (!bag || bag.length === 0) {
+    bag = [...pool];
+    for (let i = bag.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [bag[i], bag[j]] = [bag[j] as string, bag[i] as string];
+    }
+    const last = grumbleLast.get(pool);
+    if (last !== undefined && bag.length > 1 && bag[bag.length - 1] === last) {
+      [bag[0], bag[bag.length - 1]] = [bag[bag.length - 1] as string, bag[0] as string];
+    }
+    grumbleBags.set(pool, bag);
+  }
+  const line = bag.pop() as string;
+  grumbleLast.set(pool, line);
+  return line;
+}
 
 function Garden({
   world,
   selected,
   onSelect,
   onTouch,
+  onFireHold,
   touchLine,
   onTendFarm,
   farmLine,
@@ -1246,10 +2166,13 @@ function Garden({
   onBuildCheer,
   onEnterTent,
   bubblesVisible,
+  showMapDebug,
   hiddenIds,
   photoSceneRef,
   giftPoses,
   tantrumFx,
+  propFx,
+  homeFx,
 }: {
   world: World;
   giftPoses: { list: { id: string; pose: string }[]; key: number; dur?: number } | null;
@@ -1257,9 +2180,17 @@ function Garden({
   // about to blow off steam (stomp = flail on the spot, rampage =
   // tear around the garden). Only the scene holding them plays it.
   tantrumFx: { id: string; kind: "stomp" | "rampage"; key: number } | null;
+  // A debug prop gag to play on one resident (see PropFxEvent).
+  propFx: PropFxEvent;
+  // The おうち button's homecoming to stage (see HomeFxEvent).
+  homeFx: HomeFxEvent;
   selected: string;
   onSelect: (id: string) => void;
   onTouch: (id: string, kind: TouchKind, nearId?: string) => void;
+  // Held-over-the-fire span reports: the Garden owns the held
+  // position, so it tells the server when a carried resident moves
+  // over the bonfire (true) and when they leave it (false).
+  onFireHold: (id: string, over: boolean) => void;
   touchLine: { speaker: string; text: string; key: number } | null;
   onTendFarm: (plotId: number) => void;
   farmLine: { text: string; key: number } | null;
@@ -1272,6 +2203,9 @@ function Garden({
   // destination as the ⛺ view-switch button).
   onEnterTent: () => void;
   bubblesVisible: boolean;
+  // Debug map-judgement overlay: draw the layout's anchors, the water
+  // keep-out and the placement spots over the painting (display only).
+  showMapDebug: boolean;
   // Photo mode: the scene currently on screen, reported up every
   // render so the App's photo button can file exactly this frame.
   photoSceneRef: MutableRefObject<SceneSnapshot | null>;
@@ -1290,7 +2224,7 @@ function Garden({
   const unlocked = world.build.unlocked;
   const has = (key: string) => unlocked.includes(key);
   const frontier = world.kaitaku.active;
-  const LAND = frontier ? frontierLayout(world.kaitaku.variant) : GARDEN_LAYOUT;
+  const LAND = frontier ? frontierLayout(world.kaitaku.variant, world.kaitaku.theme) : GARDEN_LAYOUT;
   const unlockedRef = useRef(unlocked);
   unlockedRef.current = unlocked;
   // Water routing: the keep-out applies while the water stands and no
@@ -1333,7 +2267,21 @@ function Garden({
   // An anchors record measured for an earlier stage's painting (still
   // on screen while the newest stage's painting is pending) has no
   // farm yet — fall back to the built-in beds rather than no chips.
-  const farmPlotsE = anchors && anchors.farmPlots.length > 0 ? anchors.farmPlots : LAND.farmPlots;
+  // When the painting's anchors place the farm (spots.farm, the
+  // ground in front of the beds) but measured no individual beds,
+  // the chips gather just behind that measured point rather than on
+  // the built-in painting's beds, which may be anywhere else in this
+  // picture.
+  const farmPlotsE =
+    anchors && anchors.farmPlots.length > 0
+      ? anchors.farmPlots
+      : anchors?.spots.farm
+        ? [
+            { id: 1, x: anchors.spots.farm.x - 7, y: anchors.spots.farm.y - 6 },
+            { id: 2, x: anchors.spots.farm.x, y: anchors.spots.farm.y - 9 },
+            { id: 3, x: anchors.spots.farm.x + 7, y: anchors.spots.farm.y - 6 },
+          ].map((p) => ({ ...p, x: Math.max(4, Math.min(96, p.x)), y: Math.max(4, Math.min(96, p.y)) }))
+        : LAND.farmPlots;
   const plantedE =
     anchors?.planted ??
     (anchors?.spots.farm
@@ -1351,6 +2299,19 @@ function Garden({
   // and napping residents don't stroll at all.
   const bondRef = useRef<Record<string, number>>({});
   bondRef.current = Object.fromEntries(world.residents.map((r) => [r.id, r.bond]));
+  // Live body temperatures for the wander timers: a resident who is
+  // chilled through (冷え帯） and standing at the bonfire stays put
+  // and keeps warming instead of strolling off (see the scheduler).
+  const tempRef = useRef<Record<string, number>>({});
+  tempRef.current = Object.fromEntries(world.residents.map((r) => [r.id, r.temperature]));
+  // Geometry snapshot for the held-over-the-fire watcher (its
+  // interval outlives any single render): the same feet-% formula
+  // the drop handler uses.
+  const geomRef = useRef({ cellW: 0, cellH: 0, anchorH: 0, w: 0, h: 0 });
+  // The fire-hold report currently open (resident id), if any.
+  const fireHoldRef = useRef<string | null>(null);
+  const onFireHoldRef = useRef(onFireHold);
+  onFireHoldRef.current = onFireHold;
   const nappingRef = useRef<string[]>([]);
   nappingRef.current = world.napping;
   // Collapsed （気絶） residents lie where they fell: no strolling.
@@ -1369,6 +2330,17 @@ function Garden({
     ? { id: world.giftFx.smelly.id, fans: world.giftFx.smelly.fans }
     : null;
   const currentProject = stage < LAND.projects.length ? LAND.projects[stage] : undefined;
+  // 暮らしの工事: once a land's projects are all done, an adopted
+  // life work takes the construction site's place (sign + progress
+  // chip). Its progress lives in the kaitaku state, not
+  // build.progress.
+  const lifeCurrent = world.kaitaku.life.current;
+  const siteProject =
+    currentProject ??
+    (lifeCurrent
+      ? { key: lifeCurrent.key, name: lifeCurrent.name, emoji: lifeCurrent.emoji, desc: lifeCurrent.desc, sx: 50, sy: 62, spot: "plaza" }
+      : undefined);
+  const siteProgress = currentProject ? world.build.progress : (lifeCurrent?.progress ?? 0);
 
   // Measured garden size + devicePixelRatio, for device-pixel snapping of
   // sprite sizes and positions (see PixelSprite). Until the first measure
@@ -1401,9 +2373,41 @@ function Garden({
     if (el) chipElRefs.current.set(key, el);
     else chipElRefs.current.delete(key);
   };
+  // The measurement forces a synchronous layout, and the Garden
+  // re-renders on every animation frame while residents glide, so it
+  // is skipped when nothing that can move a pill has changed since the
+  // last pass: the same pills with the same inline position and label
+  // (read without forcing layout), the same garden size and viewport
+  // width (the sm: label swap), and no web font finished loading in
+  // between. The pass itself is unchanged, so the nudges it produces
+  // are the same as measuring every render (a second pass over the
+  // same inputs always settles on the result of the first).
+  const chipSigRef = useRef("");
+  const [chipFontGen, setChipFontGen] = useState(0);
+  useEffect(() => {
+    const fonts = typeof document !== "undefined" ? document.fonts : undefined;
+    if (!fonts) return;
+    const bump = () => setChipFontGen((g) => g + 1);
+    fonts.addEventListener("loadingdone", bump);
+    return () => fonts.removeEventListener("loadingdone", bump);
+  }, []);
   useLayoutEffect(() => {
     const garden = gardenRef.current;
     if (!garden) return;
+    let sig = `${gardenSize.w}x${gardenSize.h}@${gardenSize.dpr}|${window.innerWidth}|f${chipFontGen}`;
+    chipElRefs.current.forEach((el, key) => {
+      const host = el.parentElement;
+      sig += `|${key}:${host?.style.left ?? ""};${host?.style.top ?? ""};${el.className};${el.textContent ?? ""}`;
+    });
+    if (sig === chipSigRef.current) return;
+    // No pills on screen (no farm yet): nothing to nudge, nothing to measure.
+    if (chipElRefs.current.size === 0) {
+      chipSigRef.current = sig;
+      return;
+    }
+    // Remembered only once a pass really measured something, so an
+    // early bail-out (garden or pills not laid out yet) retries next render.
+    chipSigRef.current = "";
     const gr = garden.getBoundingClientRect();
     if (gr.width === 0 || gr.height === 0) return;
     type ChipBox = { key: string; top: number; left: number; right: number; h: number };
@@ -1421,6 +2425,7 @@ function Garden({
       });
     });
     if (items.length === 0) return;
+    chipSigRef.current = sig;
     items.sort((a, b) => a.top - b.top || a.left - b.left);
     const placed: ChipBox[] = [];
     const next: Record<string, number> = {};
@@ -1454,8 +2459,9 @@ function Garden({
   const cellW = (cellScale * 48) / dpr;
   const cellH = (cellScale * 64) / dpr;
 
-  // Latest speakable event drives bubbles + gathering spots.
-  const latest = world.log.find((e) => e.lines.some((l) => l.speaker !== "sensei"));
+  // Latest speakable event drives bubbles + gathering spots (the server
+  // picks it from the same newest-40 window the diary used to hold).
+  const latest = world.latestSpeech ?? undefined;
   const latestAge = latest ? Date.now() - new Date(latest.created_at).getTime() : Infinity;
   const liveEvent = latest && latestAge < 4 * 60_000 ? latest : undefined;
 
@@ -1482,10 +2488,56 @@ function Garden({
   const [held, setHeld] = useState<{ id: string; x: number; y: number } | null>(null);
   const heldRef = useRef<{ id: string; x: number; y: number } | null>(null);
   heldRef.current = held;
+  // 🔥 Held over the fire: while a carried resident's feet hang over
+  // the bonfire anchor itself (the fire's glow centre, a snug ellipse
+  // around it), the server is told the span has opened; leaving the
+  // ellipse — or letting go — closes it. The server heats the body
+  // and carries the 🥵あちあち status for exactly that span, and the
+  // sulk settlement starts at the opening instant (one rough touch),
+  // then adds one per full 15 s. Checked on a short interval because
+  // the held position moves with the pointer, not with renders.
+  useEffect(() => {
+    const closeFireHold = () => {
+      if (fireHoldRef.current) {
+        onFireHoldRef.current(fireHoldRef.current, false);
+        fireHoldRef.current = null;
+      }
+    };
+    const iv = setInterval(() => {
+      const h = heldRef.current;
+      const fire = layoutRef.current.SP.bonfire as { x: number; y: number } | undefined;
+      if (!h || !fire || !unlockedRef.current.includes("bonfire")) {
+        closeFireHold();
+        return;
+      }
+      const g = geomRef.current;
+      if (g.w <= 0 || g.h <= 0) {
+        closeFireHold();
+        return;
+      }
+      const feet = {
+        x: ((h.x + g.cellW / 2) / g.w) * 100,
+        y: ((h.y + g.anchorH * 0.92) / g.h) * 100,
+      };
+      const over =
+        ((feet.x - fire.x) / 7) ** 2 + ((feet.y - (fire.y - 3)) / 9) ** 2 < 1;
+      if (over && fireHoldRef.current !== h.id) {
+        closeFireHold();
+        fireHoldRef.current = h.id;
+        onFireHoldRef.current(h.id, true);
+      } else if (!over && fireHoldRef.current === h.id) {
+        closeFireHold();
+      }
+    }, 400);
+    return () => {
+      clearInterval(iv);
+      closeFireHold();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   // Post-swing dizziness per resident (until-timestamp), and how much
   // petting has already shortened it.
   const dizzyUntilRef = useRef<Record<string, number>>({});
-  const dizzyPettedRef = useRef<Record<string, boolean>>({});
   // Sulk tantrums （大暴れ）: while a rampage runs, its resident tears
   // around the garden at dash speed (glideSegMs reads the until-time),
   // the wander scheduler leaves them alone, and a timer keeps throwing
@@ -1507,6 +2559,13 @@ function Garden({
   const stacksRef = useRef<Record<string, string>>({});
   stacksRef.current = stacks;
   const stackTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+
+  // ---- debug prop gags （風船／磁石／バケツ）: which gag is live on
+  // which resident (drives the overlays and the balloon's float), and
+  // until when the resident is busy with it (no autonomous strolling).
+  const [propView, setPropView] = useState<Record<string, PropFxKind>>({});
+  const propBusyRef = useRef<Record<string, number>>({});
+  const propTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>[]>>({});
   // かくれんぼ: hiders the user has already found in the live game.
   const [foundIds, setFoundIds] = useState<string[]>([]);
   const foundIdsRef = useRef<string[]>([]);
@@ -1591,6 +2650,7 @@ function Garden({
     fall: { x: number; y: number }; // where the resident fell (% space)
     phase: "wait" | "approach" | "carry" | "settle";
     phaseAt: number;
+    homeKey?: number; // staged by the おうち button (a brisker pace)
   };
   const [carryScenes, setCarryScenes] = useState<CarryScene[]>([]);
   const carryRef = useRef<CarryScene[]>([]);
@@ -1609,7 +2669,37 @@ function Garden({
   // garden even when the server already counts the fallen one as
   // inside the tent / house: the audience watches them arrive at the
   // shelter before they "go in".
-  const hiddenIdsEff = hiddenIds.filter((id) => !carryBusyRef.current.has(id));
+  //
+  // ---- homecoming choreography （おうちボタン）: the goHome action
+  // has already claimed the named resident under the roof; the garden
+  // stages how they got there. Awake residents walk to the door
+  // themselves (a purposeful trot, a little faster than a stroll),
+  // sleepers a friend carries ride the carry scenes above, and
+  // sleepers せんせい carries float home in invisible arms, lifted
+  // half a sprite off the ground. Participants stay visible until
+  // they arrive, then step inside (the server already counts them
+  // indoors, so leaving the scene is what makes them vanish).
+  type HomeScene = {
+    key: number;
+    dest: "indoor" | "tent";
+    walked: string[]; // still on their way to the door
+    floats: string[]; // sleepers せんせい is carrying home
+    startedAt: number;
+  };
+  const [homeScene, setHomeScene] = useState<HomeScene | null>(null);
+  const homeSceneRef = useRef<HomeScene | null>(null);
+  homeSceneRef.current = homeScene;
+  // When each homecoming participant first reached the door, so they
+  // linger a breath on the threshold before stepping inside.
+  const homeArrivedRef = useRef<Record<string, number>>({});
+  const homeBusyRef = useRef<Set<string>>(new Set());
+  homeBusyRef.current = new Set([
+    ...(homeScene?.walked ?? []),
+    ...(homeScene?.floats ?? []),
+  ]);
+  const hiddenIdsEff = hiddenIds.filter(
+    (id) => !carryBusyRef.current.has(id) && !homeBusyRef.current.has(id),
+  );
 
   // Mirror of who is currently gliding, readable from the wander timers:
   // a stroll only starts while fewer than two residents are on the move,
@@ -1631,11 +2721,27 @@ function Garden({
           heldRef.current?.id === id ||
           (dizzyUntilRef.current[id] ?? 0) > Date.now() ||
           (rampageUntilRef.current[id] ?? 0) > Date.now() ||
+          (propBusyRef.current[id] ?? 0) > Date.now() ||
           stacksRef.current[id] ||
           nappingRef.current.includes(id) ||
           collapsedRef.current.includes(id) ||
           cryingRef.current.includes(id) ||
-          carryBusyRef.current.has(id)
+          carryBusyRef.current.has(id) ||
+          homeBusyRef.current.has(id)
+        ) {
+          schedule(id, 6000 + Math.random() * 6000);
+          return;
+        }
+        // 🔥 Warming at the fire: a resident standing at the bonfire
+        // whose body is still in the cold band （冷え帯） stays put
+        // and keeps thawing — taking the warmth is their activity
+        // now — until their temperature is back in the comfort band.
+        // Being set down at the fire by せんせい counts exactly the
+        // same (a drop lands them on the bonfire spot).
+        if (
+          positionsRef.current[id]?.key === "bonfire" &&
+          unlockedRef.current.includes("bonfire") &&
+          (tempRef.current[id] ?? 36.5) <= 35.4
         ) {
           schedule(id, 6000 + Math.random() * 6000);
           return;
@@ -1712,7 +2818,9 @@ function Garden({
       // Scenes whose collapse span has ended dissolve quietly.
       let next = prev.filter((s) => entries.some((c) => c.id === s.downId && c.carriedBy === s.carrierId));
       for (const c of entries) {
-        if (!c.carriedBy) continue;
+        // carriedBy "sensei" （おうちボタン, nobody up to carry) is
+        // staged by the homecoming scene, not by a friend's carry.
+        if (!c.carriedBy || !(IDS as readonly string[]).includes(c.carriedBy)) continue;
         const key = `${c.id}>${c.carriedBy}`;
         if (seenCarryRef.current.has(key)) continue;
         seenCarryRef.current.add(key);
@@ -1804,7 +2912,16 @@ function Garden({
     if (id && (rampageUntilRef.current[id] ?? 0) > Date.now()) {
       return Math.max(380, Math.min(6000, (distPx / Math.max(gardenSize.w, 1)) * 16000 * 0.22));
     }
-    return Math.max(tagFastRef.current ? 320 : 900, Math.min(22000, (distPx / Math.max(gardenSize.w, 1)) * 16000 * (tagFastRef.current ? 0.4 : 1)));
+    // Heading home （おうちボタン） is a purposeful trot, not a
+    // stroll — and a sleeper floating home in せんせい's arms, or a
+    // friend carrying one, keeps the same pace.
+    const homePace =
+      id &&
+      (homeBusyRef.current.has(id) ||
+        carryRef.current.some((s) => s.homeKey && (s.carrierId === id || s.downId === id)))
+        ? 0.55
+        : 1;
+    return Math.max(tagFastRef.current ? 320 : 900, Math.min(22000, (distPx / Math.max(gardenSize.w, 1)) * 16000 * (tagFastRef.current ? 0.4 : homePace)));
   };
   // Free-fall timing: a short drop lands almost at once; a fall from
   // tower height takes a beat longer, and the driver's t² easing
@@ -1823,6 +2940,14 @@ function Garden({
     const iv = setInterval(() => {
       const id = parts[Math.floor(Math.random() * parts.length)] as string;
       if (!id || heldRef.current?.id === id || stacksRef.current[id]) return;
+      // A chilled resident warming at the bonfire is not darted off
+      // either — the fire is where they stay until they thaw.
+      if (
+        positionsRef.current[id]?.key === "bonfire" &&
+        unlockedRef.current.includes("bonfire") &&
+        (tempRef.current[id] ?? 36.5) <= 35.4
+      )
+        return;
       const keys = unlockedSpotKeys(unlockedRef.current, layoutRef.current.SP).filter((k) => k !== "farshore");
       const key = keys[Math.floor(Math.random() * keys.length)] as string;
       const s = layoutRef.current.SP[key] as { x: number; y: number };
@@ -1844,9 +2969,11 @@ function Garden({
   // a cave trip (the explorers are shown at the entrance — nobody moves
   // to another map), the smithy, the drying racks, the field.
   const gatherSpot =
-    liveEvent?.kind === "building" && currentProject
-      ? currentProject.spot
-      : liveEvent?.kind === "cooking"
+    liveEvent?.kind === "building" && siteProject
+      ? siteProject.spot
+      : liveEvent?.kind === "bath"
+        ? "pondside"
+        : liveEvent?.kind === "cooking"
         ? has("kitchen")
           ? "kitchen"
           : has("bonfire")
@@ -1858,6 +2985,8 @@ function Garden({
             : "meadow"
           : liveEvent?.kind === "fishing"
           ? "pondside"
+          : liveEvent?.kind === "waterplay"
+            ? "pondside"
           : liveEvent?.kind === "logging"
             ? "forest"
             : liveEvent?.kind === "forage"
@@ -1873,11 +3002,11 @@ function Garden({
                     : liveEvent?.kind === "craft" || liveEvent?.kind === "weave"
                     ? has("workbench") ? "bench" : "meadow"
                     : liveEvent?.kind === "explore"
-                    ? liveEvent.title.includes("対岸")
+                    ? liveEvent.title.includes("対岸") || liveEvent.title.includes("砂丘")
                       ? "farshore"
-                      : liveEvent.title.includes("上流")
+                      : liveEvent.title.includes("上流") || liveEvent.title.includes("水源")
                         ? "pondside"
-                        : liveEvent.title.includes("丘")
+                        : liveEvent.title.includes("丘") || liveEvent.title.includes("高台")
                           ? "tree"
                           : "forest"
                     : liveEvent?.kind === "boar"
@@ -1996,6 +3125,28 @@ function Garden({
     if (posMap[base]) posMap[rider] = posMap[base];
   }
 
+  // Homecoming overrides: the resident walking home heads for the
+  // door, and a sleeper せんせい is carrying floats to the same
+  // door. Carry scenes below still get the last word over both
+  // participants: a friend carrier fetches the sleeper, delivers
+  // them to the door, and — their own place untouched in state —
+  // walks back to it once the carry scene dissolves (or steps back
+  // inside, if they were already home).
+  const homeFloatSet = new Set(homeScene?.floats ?? []);
+  if (homeScene) {
+    const door =
+      homeScene.dest === "indoor"
+        ? ((SP.house ?? SP.plaza) as { x: number; y: number })
+        : ((tentSpotsE[0] ?? SP.bonfire ?? SP.plaza) as { x: number; y: number });
+    const queue = [...homeScene.walked, ...homeScene.floats];
+    queue.forEach((id, i) => {
+      posMap[id] = {
+        x: Math.max(4, Math.min(96, door.x + (i - (queue.length - 1) / 2) * 4.6)),
+        y: door.y + (i % 2 === 0 ? 2 : -2),
+      };
+    });
+  }
+
   // Carry scenes override both participants' places (last word, so a
   // gathering or a sleep placement never steals the pair mid-carry):
   // waiting / walking over — the fallen one lies where they fell and
@@ -2086,8 +3237,14 @@ function Garden({
   // Anchor targets in px (device-pixel snapped), from the % positions.
   // (17px ≈ the name tag's height, keeping the old anchor geometry.)
   const anchorH = cellH + 17;
+  geomRef.current = { cellW, cellH, anchorH, w: gardenSize.w, h: gardenSize.h };
   // Tower level per rider (1 = directly on the base's head, 2 = third row).
   const stackLevel: Record<string, number> = {};
+  // How many residents ride ABOVE each tower member (the base counts
+  // everyone): the weight each one carries, which drives both the
+  // visual squash below and nothing else — the top rider has 0 and
+  // stays springy.
+  const stackAbove: Record<string, number> = {};
   {
     const byBase = new Map<string, string[]>();
     for (const [rider, base] of Object.entries(stacks)) {
@@ -2095,8 +3252,22 @@ function Garden({
       arr.push(rider);
       byBase.set(base, arr);
     }
-    for (const arr of byBase.values()) arr.forEach((rider, i) => { stackLevel[rider] = i + 1; });
+    for (const [base, arr] of byBase) {
+      stackAbove[base] = arr.length;
+      arr.forEach((rider, i) => {
+        stackLevel[rider] = i + 1;
+        stackAbove[rider] = arr.length - 1 - i;
+      });
+    }
   }
+  // Vertical squash （潰れ） from the load above: ~7% flatter per
+  // rider carried, capped at 0.72 — the bottom of a 5-tower is
+  // visibly pressed flat, the middle sags a little, the top rider
+  // (0 above) keeps their full height and their carefree pose.
+  const stackSquashY = (id: string): number => {
+    const above = stackAbove[id] ?? 0;
+    return above > 0 ? Math.max(0.72, 1 - above * 0.07) : 1;
+  };
   // Name-tag separation for every scene (shared helper): conversation
   // pairs, event gatherings, touch landings, sleepers, tower riders —
   // any two visible tags that would stack get separated, sideways when
@@ -2119,8 +3290,9 @@ function Garden({
       tagItems.push({
         id: r.id,
         x: p.x,
-        // A carried resident's tag hangs at their lifted height too.
-        y: p.y - liftPct * lvl - (carryLift[r.id] ? liftPct * 0.82 : 0),
+        // A carried resident's tag hangs at their lifted height too
+        // (a sleeper floating home in せんせい's arms likewise).
+        y: p.y - liftPct * lvl - (carryLift[r.id] ? liftPct * 0.82 : homeFloatSet.has(r.id) ? liftPct * 0.55 : 0),
         fixed: r.state === "asleep" || lvl > 0 || world.napping.includes(r.id) || world.collapsed.some((c) => c.id === r.id) || world.crying.some((c) => c.id === r.id),
         w: gardenSize.w > 0 ? (tagWidthPx(CHAR[r.id]?.name ?? r.id, suffixes) / gardenSize.w) * 100 : 16,
         row: 0,
@@ -2158,8 +3330,9 @@ function Garden({
       targetPx[r.id] = {
         x: snapPx((p.x / 100) * gardenSize.w - cellW / 2),
         // Each tower level lifts the rider by ~82% of a sprite height,
-        // snapped like everything else.
-        y: snapPx((p.y / 100) * gardenSize.h - anchorH * 0.92 - lvl * cellH * 0.82 - (carrierId ? cellH * 0.82 : 0)),
+        // snapped like everything else. A sleeper せんせい is carrying
+        // home floats half a sprite up, in invisible arms.
+        y: snapPx((p.y / 100) * gardenSize.h - anchorH * 0.92 - lvl * cellH * 0.82 - (carrierId ? cellH * 0.82 : homeFloatSet.has(r.id) ? cellH * 0.55 : 0)),
       };
     });
   }
@@ -2179,7 +3352,7 @@ function Garden({
         x: p.x,
         y: p.y,
         state: pixelStateFor(r, {
-          sleeping: r.state === "asleep" || world.napping.includes(r.id),
+          sleeping: r.state === "asleep" || world.napping.includes(r.id) || world.resting.includes(r.id),
           collapsed: world.collapsed.some((c) => c.id === r.id),
           crying: world.crying.some((c) => c.id === r.id),
           moving: false,
@@ -2492,6 +3665,115 @@ function Garden({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Stage a homecoming （おうちボタン）: the server has already
+  // claimed the named resident under the roof, so this only choreographs the
+  // getting there. A participant who was inside the house / tent
+  // when the button was pressed (a carrier coming out to fetch a
+  // sleeper, a walker leaving the tent) starts at that door instead
+  // of a stale wander spot; friend-carried sleepers ride the carry
+  // scenes above (seeded as seen, so the collapsed entry the refetch
+  // brings never stages the same carry twice).
+  const homeFxKey = homeFx?.key ?? 0;
+  useEffect(() => {
+    if (!homeFx) return;
+    const houseSpot = layoutRef.current.SP.house ?? layoutRef.current.SP.plaza;
+    const tentSpot = tentSpotsE[0] ?? layoutRef.current.SP.bonfire ?? layoutRef.current.SP.plaza;
+    const entranceOf = (loc: string | undefined) =>
+      loc === "indoor" ? houseSpot : loc === "tent" ? tentSpot : null;
+    const participants = [
+      ...new Set([
+        ...homeFx.walked,
+        ...homeFx.carried.map((c) => c.id),
+        ...homeFx.carried.map((c) => c.by).filter((by) => by !== "sensei"),
+      ]),
+    ];
+    if (gardenSize.w > 0) {
+      const jumps: Record<string, { x: number; y: number }> = {};
+      for (const id of participants) {
+        const ent = entranceOf(homeFx.fromLoc[id]);
+        if (!ent) continue;
+        delete animRef.current[id];
+        jumps[id] = {
+          x: snapPx((ent.x / 100) * gardenSize.w - cellW / 2),
+          y: snapPx((ent.y / 100) * gardenSize.h - anchorH * 0.92),
+        };
+      }
+      if (Object.keys(jumps).length > 0) {
+        renderedRef.current = { ...renderedRef.current, ...jumps };
+        setRendered((prev) => ({ ...prev, ...jumps }));
+      }
+    }
+    const friendCarried = homeFx.carried.filter((c) => c.by !== "sensei");
+    for (const c of friendCarried) seenCarryRef.current.add(`${c.id}>${c.by}`);
+    if (friendCarried.length > 0) {
+      setCarryScenes((prev) => [
+        ...prev.filter((s) => !friendCarried.some((c) => c.id === s.downId)),
+        ...friendCarried.map((c) => ({
+          downId: c.id,
+          carrierId: c.by,
+          spot: homeFx.dest,
+          fall:
+            homeFx.fromLoc[c.id] === "tent" && tentSpot
+              ? { x: tentSpot.x, y: tentSpot.y }
+              : (posMapRef.current[c.id] ?? positionsRef.current[c.id] ?? { x: 50, y: 52 }),
+          phase: "wait" as const,
+          phaseAt: Date.now(),
+          homeKey: homeFx.key,
+        })),
+      ]);
+    }
+    homeArrivedRef.current = {};
+    setHomeScene({
+      key: homeFx.key,
+      dest: homeFx.dest,
+      walked: homeFx.walked,
+      floats: homeFx.carried.filter((c) => c.by === "sensei").map((c) => c.id),
+      startedAt: Date.now(),
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [homeFxKey]);
+
+  // Homecoming arrivals: a walker / floater who reaches the door
+  // lingers a breath on the threshold, then steps inside (leaving
+  // the scene is what hides them — the server already counts them
+  // indoors). A carrier still fetching their sleeper has not
+  // arrived, wherever they are standing; a generous timeout
+  // dissolves a wedged scene, like the carry scenes above.
+  useEffect(() => {
+    const iv = setInterval(() => {
+      const scene = homeSceneRef.current;
+      if (!scene) return;
+      const now = Date.now();
+      const arrived = homeArrivedRef.current;
+      const keep = (id: string): boolean => {
+        if (now - scene.startedAt > 60_000) return false;
+        if (
+          carryRef.current.some(
+            (s) => s.homeKey === scene.key && (s.carrierId === id || s.downId === id),
+          )
+        ) {
+          delete arrived[id];
+          return true;
+        }
+        const rp = renderedRef.current[id];
+        const tp = targetPxRef.current[id];
+        if (rp && tp && Math.hypot(rp.x - tp.x, rp.y - tp.y) <= 3 * (window.devicePixelRatio || 1)) {
+          if (!arrived[id]) arrived[id] = now;
+          return now - (arrived[id] as number) <= 1400;
+        }
+        return true;
+      };
+      const walked = scene.walked.filter(keep);
+      const floats = scene.floats.filter(keep);
+      if (walked.length === 0 && floats.length === 0) {
+        setHomeScene(null);
+      } else if (walked.length !== scene.walked.length || floats.length !== scene.floats.length) {
+        setHomeScene({ ...scene, walked, floats });
+      }
+    }, 500);
+    return () => clearInterval(iv);
+  }, []);
+
   // ------------------------------------------------------ touch gestures
   // One pointer state machine for the whole garden. While a pointer is
   // down on a resident, the mode resolves with this priority:
@@ -2527,7 +3809,7 @@ function Garden({
 
   // A server-generated touch line arrives as the touchLine prop; show it
   // as that speaker's bubble (pair conversations use the diary bubble).
-  const touchLineKeyRef = useRef(0);
+  const touchLineKeyRef = useRef(staleEventKey(touchLine));
   useEffect(() => {
     if (touchLine && touchLine.key !== touchLineKeyRef.current) {
       touchLineKeyRef.current = touchLine.key;
@@ -2631,7 +3913,7 @@ function Garden({
   };
   // Gift acting poses from the App (drink / read / sulk / music…):
   // hold the pose still for a few seconds when a gift lands.
-  const giftPoseKeyRef = useRef(0);
+  const giftPoseKeyRef = useRef(staleEventKey(giftPoses));
   useEffect(() => {
     if (!giftPoses || giftPoses.key === giftPoseKeyRef.current) return;
     giftPoseKeyRef.current = giftPoses.key;
@@ -2646,7 +3928,7 @@ function Garden({
   // dust puffs at their feet, and some dashes aimed right past a
   // housemate (a near-miss fly-by, never an actual collision). A
   // resident who is indoors right now is the indoor scene's show.
-  const tantrumKeyRef = useRef(0);
+  const tantrumKeyRef = useRef(staleEventKey(tantrumFx));
   useEffect(() => {
     if (!tantrumFx || tantrumFx.key === tantrumKeyRef.current) return;
     tantrumKeyRef.current = tantrumFx.key;
@@ -2710,12 +3992,127 @@ function Garden({
     }, 6600);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tantrumFx]);
+
+  // ---- debug prop gags （風船／磁石／バケツ）: the App reports a
+  // gag and this scene plays it. Grabbing the resident ends it early.
+  const clearPropTimers = (id: string) => {
+    for (const t of propTimersRef.current[id] ?? []) {
+      clearTimeout(t);
+      clearInterval(t as ReturnType<typeof setInterval>);
+    }
+    delete propTimersRef.current[id];
+  };
+  const endPropFx = (id: string) => {
+    clearPropTimers(id);
+    delete propBusyRef.current[id];
+    setPropView((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  };
+  const propKeyRef = useRef(staleEventKey(propFx));
+  useEffect(() => {
+    if (!propFx || propFx.key === propKeyRef.current) return;
+    propKeyRef.current = propFx.key;
+    const { id, kind } = propFx;
+    if (residentOf(id)?.location !== "outdoor") return;
+    // A gag on a tower member breaks the stack up first: a rider is
+    // simply lifted out; a base brings everyone down in the usual
+    // tumble before the prop lands on them.
+    if (stacksRef.current[id]) {
+      setStacks((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    } else if (stackMembers(id).length > 1) {
+      collapseStack(id);
+    }
+    endPropFx(id);
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    propTimersRef.current[id] = timers;
+    const later = (fn: () => void, ms: number) => {
+      timers.push(setTimeout(fn, ms));
+    };
+    if (kind === "balloon") {
+      // Up they go: the .prop-float class rides the sprite a full
+      // height into the air over 11 s while the wind takes them —
+      // one slow glide to a nearby spot mid-flight — and the
+      // touchdown ends in a small ストンッ.
+      propBusyRef.current[id] = Date.now() + 11000;
+      setPropView((prev) => ({ ...prev, [id]: "balloon" as PropFxKind }));
+      startFx(id, { kind: "petstill", dur: 1600, pose: "surprised", amp: 0 });
+      later(() => {
+        const cur = positionsRef.current[id];
+        if (!cur) return;
+        const spot = nearestLandSpot(
+          { x: cur.x + (Math.random() * 26 - 13), y: cur.y + (Math.random() * 8 - 5) },
+          unlockedRef.current, layoutRef.current.SP,
+        );
+        setPositions((prev) => ({ ...prev, [id]: { x: spot.x, y: spot.y, key: spot.key } }));
+      }, 1200);
+      later(() => {
+        endPropFx(id);
+        landImpact(id, 2, "happy");
+      }, 11000);
+    } else if (kind === "magnet") {
+      // Stuck fast for ~9 s: no strolling, and a struggle wiggle
+      // against the pull every second or so, until it lets go with
+      // a happy hop.
+      propBusyRef.current[id] = Date.now() + 9000;
+      setPropView((prev) => ({ ...prev, [id]: "magnet" as PropFxKind }));
+      startFx(id, { kind: "petstill", dur: 900, pose: "surprised", amp: 0, crashText: "ペタッ！" });
+      const struggle = setInterval(() => {
+        if (heldRef.current?.id === id) return;
+        startFx(id, { kind: "wiggle", dur: 520, pose: "surprised", amp: Math.max(1, Math.round(1.8 * dpr)) });
+      }, 1350);
+      timers.push(struggle as unknown as ReturnType<typeof setTimeout>);
+      later(() => {
+        endPropFx(id);
+        startFx(id, { kind: "hop", dur: 620, pose: "happy", amp: Math.round(4 * dpr) });
+      }, 9000);
+    } else {
+      // A bucket on the head for ~12 s: blind bumbles to nearby
+      // spots every second and a half, now and then a ゴツン into
+      // something nobody can see, until it finally comes off.
+      propBusyRef.current[id] = Date.now() + 12000;
+      setPropView((prev) => ({ ...prev, [id]: "bucket" as PropFxKind }));
+      startFx(id, { kind: "petstill", dur: 900, pose: "surprised", amp: 0, crashText: "スポッ！" });
+      const bumble = setInterval(() => {
+        const cur = positionsRef.current[id];
+        if (!cur || heldRef.current?.id === id) return;
+        if (Math.random() < 0.35) {
+          startFx(id, { kind: "landbounce", dur: 520, pose: "surprised", amp: Math.round(2 * dpr), dust: true, crashText: "ゴツン" });
+          return;
+        }
+        const spot = nearestLandSpot(
+          { x: cur.x + (Math.random() * 22 - 11), y: cur.y + (Math.random() * 12 - 5) },
+          unlockedRef.current, layoutRef.current.SP,
+        );
+        setPositions((prev) => ({ ...prev, [id]: { x: spot.x, y: spot.y, key: spot.key } }));
+      }, 1500);
+      timers.push(bumble as unknown as ReturnType<typeof setTimeout>);
+      later(() => {
+        endPropFx(id);
+        startFx(id, { kind: "petstill", dur: 620, pose: "surprised", amp: 0, dust: true });
+      }, 12000);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [propFx]);
+  useEffect(
+    () => () => {
+      Object.keys(propTimersRef.current).forEach((id) => clearPropTimers(id));
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
   const stopFx = (id: string) => {
     delete fxProgRef.current[id];
   };
   const startDizzy = (id: string, ms: number) => {
     dizzyUntilRef.current[id] = Date.now() + ms;
-    dizzyPettedRef.current[id] = false;
     startFx(id, { kind: "sway", dur: ms, pose: "dizzy", amp: Math.round(3 * dpr), dizzyStars: true });
   };
   const restartSway = (id: string) => {
@@ -2810,6 +4207,7 @@ function Garden({
     const members = stackMembers(baseId);
     if (members.length < 2) return;
     clearStackTimers(baseId);
+    delete stackBornRef.current[baseId];
     setStacks((prev) => {
       const next = { ...prev };
       for (const m of members.slice(1)) delete next[m];
@@ -2825,7 +4223,6 @@ function Garden({
       // then start spinning dizzy. The stagger clock starts now, so
       // the whole tumble still lasts the usual ~5 s.
       dizzyUntilRef.current[m] = Date.now() + 5200;
-      dizzyPettedRef.current[m] = false;
       stopFx(m);
       startFx(m, { kind: "petstill", dur: fallDurMs(i * cellH * 0.82), pose: "surprised", amp: 0 });
       armFall(m, () => {
@@ -2840,12 +4237,46 @@ function Garden({
     startDizzy(baseId, 5200);
     onTowerCollapseRef.current(members);
   };
+  // When each live tower was first raised: a tower's collapse odds
+  // grow with its age, so the birthday is kept alongside the timer.
+  const stackBornRef = useRef<Record<string, number>>({});
   const armStackTimer = (baseId: string) => {
     clearStackTimers(baseId);
-    stackTimersRef.current[baseId] = setTimeout(
-      () => collapseStack(baseId),
-      45000 + Math.random() * 35000,
-    );
+    if (!stackBornRef.current[baseId]) stackBornRef.current[baseId] = Date.now();
+    // No fixed schedule any more: every few seconds the tower
+    // wobbles, and each wobble rolls the dice — the taller the
+    // stack and the longer it has stood, the likelier it gives
+    // way (and past ~110 s it always does). The base feels it
+    // coming: a visible sway each check, and once the ride has
+    // gone on a bit, muttered complaints about the weight.
+    stackTimersRef.current[baseId] = setInterval(() => {
+      const members = stackMembers(baseId);
+      if (members.length < 2) {
+        clearStackTimers(baseId);
+        delete stackBornRef.current[baseId];
+        return;
+      }
+      const age = Date.now() - (stackBornRef.current[baseId] ?? Date.now());
+      const p = Math.min(0.55, 0.035 + 0.05 * (members.length - 2) + Math.max(0, age - 20000) * 0.00012);
+      if (age > 110000 || Math.random() < p) {
+        collapseStack(baseId);
+        return;
+      }
+      startFx(baseId, { kind: "sway", dur: 1100, amp: Math.max(1, Math.round(1.6 * dpr)) });
+      if (age > 10000 && Math.random() < 0.5) {
+        const line = pickGrumble(TOWER_GRUMBLES[baseId] ?? []);
+        if (line) showTouchBubble(baseId, line);
+      }
+      // In a tall tower the second from the bottom carries almost
+      // as much: a softer grumble, less often — the burden (and the
+      // complaining) fades as the stack rises, and the top rider
+      // never says a word about weight.
+      const second = members[1];
+      if (second && members.length >= 4 && age > 16000 && Math.random() < 0.3) {
+        const line = pickGrumble(TOWER_GRUMBLES_MILD[second] ?? []);
+        if (line) showTouchBubble(second, line);
+      }
+    }, 4200);
   };
   const onTowerCollapseRef = useRef(onTowerCollapse);
   onTowerCollapseRef.current = onTowerCollapse;
@@ -2904,6 +4335,9 @@ function Garden({
     if (gestureRef.current) return;
     e.preventDefault();
     onSelect(id);
+    // Grabbing a resident mid-gag ends the gag: the balloons slip
+    // away, the magnet lets go, the bucket comes off in the hand.
+    if ((propBusyRef.current[id] ?? 0) > Date.now()) endPropFx(id);
     // Tower interactions at grab time: picking up a BASE collapses its
     // tower (everyone tumbles dizzy); picking up a RIDER simply lifts
     // them out of the stack.
@@ -3039,7 +4473,11 @@ function Garden({
         startFx(id, {
           kind: "flail",
           dur: Infinity,
-          pose: dizzyNow(id) ? "dizzy" : "surprised",
+          // Pinched up and carried: the dedicated held row — legs
+          // kicking （足をバタバタ) — instead of the plain surprised
+          // pose. A sleeping resident never shows it (the sleep
+          // rows outrank the touch pose in pixelStateFor).
+          pose: dizzyNow(id) ? "dizzy" : "held",
           amp: Math.max(1, Math.round(1.2 * dpr)),
           dizzyStars: dizzyNow(id),
         });
@@ -3066,7 +4504,6 @@ function Garden({
         if (dizzyNow(id)) {
           // Petting a dizzy resident shortens the dizziness a lot.
           dizzyUntilRef.current[id] = Math.max(Date.now() + 400, (dizzyUntilRef.current[id] ?? 0) - 2600);
-          dizzyPettedRef.current[id] = true;
           restartSway(id);
           const prog = fxProgRef.current[id];
           if (prog) prog.hearts = true;
@@ -3111,6 +4548,13 @@ function Garden({
     if (g.mode === "lift") {
       const heldPos = heldRef.current;
       setHeld(null);
+      // Letting go ends any held-over-the-fire span right now (the
+      // watcher interval would catch it within a beat, but the
+      // release is the moment the hold settles).
+      if (fireHoldRef.current === id) {
+        fireHoldRef.current = null;
+        onFireHoldRef.current(id, false);
+      }
       const feetPct = heldPos
         ? {
             x: ((heldPos.x + cellW / 2) / Math.max(gardenSize.w, 1)) * 100,
@@ -3152,12 +4596,12 @@ function Garden({
         }
       }
       // ---- tower formation: released right above another resident's
-      // head -> ride on them instead of landing. Max 3 high (base + 2).
+      // head -> ride on them instead of landing. Max 5 high (base + 4).
       if (!sleeping && !cancelled && !dizzyNow(id)) {
         const base = worldRef.current.residents.find((o) => {
           if (o.id === id || o.state === "asleep" || dizzyNow(o.id)) return false;
           if (stacksRef.current[o.id]) return false; // a rider can't be a base
-          if (stackMembers(o.id).length >= 3) return false;
+          if (stackMembers(o.id).length >= 5) return false;
           const op = renderedRef.current[o.id];
           if (!op) return false;
           const oFeet = {
@@ -3249,7 +4693,6 @@ function Garden({
             // The impact stagger starts once the crash has played
             // out; the dizzy clock itself starts at the landing.
             dizzyUntilRef.current[id] = Date.now() + 2600;
-            dizzyPettedRef.current[id] = false;
             window.setTimeout(() => {
               if (dizzyNow(id)) restartSway(id);
             }, 800);
@@ -3317,7 +4760,7 @@ function Garden({
     // Quick small tap -> POKE (the 4th in 12 s turns angry). During
     // hide-and-seek, tapping a still-hidden resident FINDS them instead.
     if (g.mode === "undecided" && now - g.startT < 450 && !g.moved) {
-      const ev = worldRef.current.log.find((e) => e.lines.some((l) => l.speaker !== "sensei"));
+      const ev = worldRef.current.latestSpeech ?? undefined;
       const hidingNow =
         ev?.kind === "hideandseek" &&
         ev.participants[0] !== id &&
@@ -3351,6 +4794,13 @@ function Garden({
       if (fxRafRef.current) cancelAnimationFrame(fxRafRef.current);
       if (hugTimerRef.current) clearTimeout(hugTimerRef.current);
       if (touchBubbleTimer.current) clearTimeout(touchBubbleTimer.current);
+      // A tower's collapse timer must not outlive the garden: it
+      // reported a 大騒ぎ (diary + memory) for a tumble nobody saw
+      // after the view had switched to the tent / house.
+      for (const t of Object.values(stackTimersRef.current)) clearTimeout(t);
+      stackTimersRef.current = {};
+      if (farmNoteTimer.current) clearTimeout(farmNoteTimer.current);
+      if (lostNoteTimer.current) clearTimeout(lostNoteTimer.current);
     };
   }, []);
 
@@ -3372,13 +4822,12 @@ function Garden({
   const backdrop: string | undefined =
     (displayedBgStage != null ? world.build.bgUrls[String(displayedBgStage)] : undefined) ??
     (frontier ? undefined : STAGE_BACKDROPS[stage] ?? gardenBare);
-  // The season, from the real calendar: expressed as light and small
-  // grounded details over the painting (canopy colour, fallen leaves,
-  // blossom flecks, a pale ground) — never as flat shapes.
-  const season = (() => {
-    const m = new Date().getMonth() + 1;
-    return m >= 3 && m <= 5 ? "spring" : m >= 6 && m <= 8 ? "summer" : m >= 9 && m <= 11 ? "autumn" : "winter";
-  })();
+  // The season, from the GARDEN calendar (庭の暦 — the garden's year
+  // turns in 24 real days, served by the server as world.garden):
+  // expressed as light and small grounded details over the painting
+  // (canopy colour, fallen leaves, blossom flecks, a pale ground) —
+  // never as flat shapes.
+  const season = world.garden.season;
   // Companion placement: beside its owner's feet, tracked in the same
   // device-pixel space as the residents' glide driver.
   const compMeta = visitor ? COMPANION_META[visitor.kind] : undefined;
@@ -3410,7 +4859,7 @@ function Garden({
       {backdrop ? (
         <img src={backdrop} alt="" className="absolute inset-0 h-full w-full object-cover" draggable={false} />
       ) : (
-        <FrontierBackdrop variant={world.kaitaku.variant} cleared={world.kaitaku.cleared} unlocked={unlocked} pending={world.build.bgPending != null} tentTier={world.kaitaku.tentTier} />
+        <FrontierBackdrop variant={world.kaitaku.variant} cleared={world.kaitaku.cleared} unlocked={unlocked} pending={world.build.bgPending != null} tentTier={world.kaitaku.tentTier} houseStage={world.kaitaku.house?.stage ?? 0} theme={world.kaitaku.theme} />
       )}
       {/* phase light over the painting */}
       {phase === "morning" && <div className="pointer-events-none absolute inset-0 bg-amber-200/20" aria-hidden />}
@@ -3468,22 +4917,22 @@ function Garden({
           signboard planted in the ground at the site, with a pile of
           materials beside it. No floating zone outlines — the sign's
           post and shadow keep it standing on the grass. ---- */}
-      {currentProject && (
+      {siteProject && (
         <button
           type="button"
           onClick={onBuildCheer}
-          aria-label={`工事現場を応援する（${currentProject.name}、進捗${world.build.progress}%）`}
+          aria-label={`工事現場を応援する（${siteProject.name}、進捗${siteProgress}%）`}
           className="absolute z-[6] -translate-x-1/2 -translate-y-full"
           style={{
-            left: `${anchors?.buildSite?.x ?? currentProject.sx}%`,
-            top: `${anchors?.buildSite?.y ?? currentProject.sy}%`,
+            left: `${anchors?.buildSite?.x ?? siteProject.sx}%`,
+            top: `${anchors?.buildSite?.y ?? siteProject.sy}%`,
           }}
         >
           <span className="flex flex-col items-center">
             <span className="rounded-md border border-amber-950/50 bg-amber-800/90 px-1.5 py-1 text-center shadow-md">
-              <span className="block text-[15px] leading-none" aria-hidden>🚧{currentProject.emoji}</span>
+              <span className="block text-[15px] leading-none" aria-hidden>🚧{siteProject.emoji}</span>
               <span className="mt-0.5 block whitespace-nowrap text-[9px] font-bold leading-none text-amber-50">
-                工事中 {world.build.progress}%
+                工事中 {siteProgress}%
               </span>
             </span>
             <span className="block h-2.5 w-1 rounded-b bg-amber-950/70" aria-hidden />
@@ -3515,24 +4964,24 @@ function Garden({
       )}
 
       {/* build progress chip: always visible while a project is open */}
-      {currentProject ? (
+      {siteProject ? (
         <button
           type="button"
           onClick={onBuildCheer}
-          aria-label={`建築中：${currentProject.name}（${world.build.progress}%）。タップで応援`}
+          aria-label={`建築中：${siteProject.name}（${siteProgress}%）。タップで応援`}
           className="absolute left-2 top-2 z-[8] max-w-[calc(100%-6.5rem)] rounded-full sm:max-w-[62%] bg-black/40 py-1 pl-2.5 pr-2 text-left text-[11px] font-bold text-white backdrop-blur-sm"
         >
           <span className="flex items-center gap-1.5">
             <span aria-hidden>🏗️</span>
-            <span className="truncate">{currentProject.emoji} {currentProject.name} {world.build.progress}%</span>
+            <span className="truncate">{siteProject.emoji} {siteProject.name} {siteProgress}%</span>
             <span className="h-1.5 w-14 shrink-0 overflow-hidden rounded-full bg-white/30">
-              <span className="block h-full rounded-full bg-amber-300 transition-all duration-700" style={{ width: `${world.build.progress}%` }} />
+              <span className="block h-full rounded-full bg-amber-300 transition-all duration-700" style={{ width: `${siteProgress}%` }} />
             </span>
           </span>
         </button>
       ) : (
         <div className="absolute left-2 top-2 z-[8] rounded-full bg-black/40 px-2.5 py-1 text-[11px] font-bold text-white backdrop-blur-sm">
-          {frontier ? `🏕️ 開拓完了！（開拓${world.kaitaku.day}日目）` : "🌳 庭づくり完成！"}
+          {frontier ? `${themeUi(world.kaitaku.theme).emoji} 開拓完了！（開拓${world.kaitaku.day}日目・${themeUi(world.kaitaku.theme).name}）` : "🌳 庭づくり完成！"}
         </div>
       )}
 
@@ -3634,9 +5083,10 @@ function Garden({
         </div>
       )}
 
-      {/* a small garden creature visiting (butterfly / bird / pond frog) */}
+      {/* a small garden creature visiting (butterfly / bird / pond frog;
+          on a seaside land: gull / hermit crab / crab) */}
       {world.creature && (() => {
-        const meta = { butterfly: { emoji: "🦋", spot: "flowers", name: "ちょうちょ" }, bird: { emoji: "🐦", spot: "tree", name: "小鳥" }, frog: { emoji: "🐸", spot: "pondside", name: "カエル" } }[world.creature.kind];
+        const meta = { butterfly: { emoji: "🦋", spot: "flowers", name: "ちょうちょ" }, bird: { emoji: "🐦", spot: "tree", name: "小鳥" }, frog: { emoji: "🐸", spot: "pondside", name: "カエル" }, gull: { emoji: "🕊️", spot: "tree", name: "カモメ" }, hermit: { emoji: "🐚", spot: "pondside", name: "ヤドカリ" }, crab: { emoji: "🦀", spot: "pondside", name: "カニ" }, fennec: { emoji: "🦊", spot: "tree", name: "フェネック" }, lizard: { emoji: "🦎", spot: "pondside", name: "砂トカゲ" }, sandbird: { emoji: "🐦", spot: "tree", name: "砂漠の小鳥" } }[world.creature.kind];
         const s = SP[meta.spot] ?? SP.tree as { x: number; y: number };
         return (
           <div
@@ -3651,7 +5101,7 @@ function Garden({
       })()}
 
       {/* the postbox: a chip while a letter is waiting for a reply */}
-      {world.letters.some((l) => l.unreplied) && (
+      {world.lettersUnreplied > 0 && (
         <button
           type="button"
           onClick={() => window.dispatchEvent(new Event(OPEN_LETTERS_EVENT))}
@@ -3748,6 +5198,7 @@ function Garden({
         const cryingNow = world.crying.find((c) => c.id === r.id);
         const pos = posMap[r.id] ?? { x: 50, y: 52 };
         const fxS = fx[r.id];
+        const propV = propView[r.id];
         const isHeldNow = held?.id === r.id;
         // A fresh touch reaction bubble wins over the event bubble;
         // a crying resident's bubble is their wail, for as long as
@@ -3812,7 +5263,7 @@ function Garden({
             onPointerUp={(e) => endGesture(r.id)(e)}
             onPointerCancel={(e) => endGesture(r.id)(e, true)}
             className={`absolute z-10 touch-none select-none outline-none ${isHeldNow ? "cursor-grabbing" : "cursor-grab"} ${measured ? "" : "w-[9.5%]"}`}
-            style={{ ...placedStyle, zIndex: isHeldNow ? 90 : Math.round(pos.y) + (stackLevel[r.id] ?? 0) * 40 + (isCarried ? 45 : 0) + (isBubble ? 60 : 0) }}
+            style={{ ...placedStyle, zIndex: isHeldNow ? 90 : Math.round(pos.y) + (stackLevel[r.id] ?? 0) * 40 + (isCarried ? 45 : 0) + (propV === "balloon" ? 35 : 0) + (isBubble ? 60 : 0) }}
           >
             {bubblesVisible && isBubble && bubbleText && (touchB || !resting) && (
               <span key={touchB ? `t-${touchB.key}` : `${liveEvent?.id}-${bubbleText}`} className={`bubble-pop font-display pointer-events-none absolute left-1/2 z-20 w-36 max-w-[70vw] -translate-x-1/2 rounded-2xl bg-white px-2.5 py-1.5 text-left text-[11px] font-bold leading-snug text-[#2b2620] shadow-md ${bubbleBelow ? "top-full mt-[22px]" : "-top-3 -translate-y-full"}`}>
@@ -3870,6 +5321,9 @@ function Garden({
             {bubblesVisible && sleeping && world.dreaming.includes(r.id) && (
               <span className="dream-bubble pointer-events-none absolute -top-4 left-0 z-30 text-[15px]" role="img" aria-label="夢を見ている">💭</span>
             )}
+            {bubblesVisible && sleeping && (world.pillowGifts[r.id]?.length ?? 0) > 0 && (
+              <span className="dream-bubble pointer-events-none absolute -top-4 left-6 z-30 text-[14px]" role="img" aria-label="枕元に贈り物が置いてある（起きたら気づく）">🎁</span>
+            )}
             {cryingNow && (
               <span className="dream-bubble pointer-events-none absolute -top-4 left-0 z-30 text-[15px]" role="img" aria-label="大泣きしている">💧</span>
             )}
@@ -3880,6 +5334,16 @@ function Garden({
                 three together read as the mark doubling up. */}
             {fishingNow && <span className="pointer-events-none absolute -right-2 top-0 z-30 text-[13px]" aria-hidden>🎣</span>}
             {buildingNow && <span className="pointer-events-none absolute -right-2 top-0 z-30 text-[13px]" aria-hidden>🔨</span>}
+            {/* debug prop gags: the magnet pins them where they stand;
+                the bucket sits on the head, wobbling as they blunder.
+                The balloons ride inside the floating sprite wrapper
+                below, so they lift with their passenger. */}
+            {propV === "magnet" && <span className="pointer-events-none absolute -right-3 top-1 z-30 text-[16px]" role="img" aria-label="磁石にくっついている">🧲</span>}
+            {propV === "bucket" && (
+              <span className="pointer-events-none absolute left-1/2 top-[1%] z-30 -translate-x-1/2" role="img" aria-label="バケツをかぶっている">
+                <span className="prop-bucket block" style={{ fontSize: Math.max(16, cellW * 0.52) }} aria-hidden>🪣</span>
+              </span>
+            )}
             {umbrellaNow && <span className="pointer-events-none absolute -top-3 left-1/2 z-30 -translate-x-1/2 text-[13px]" aria-hidden>☂️</span>}
             {isRider && <span className="pointer-events-none absolute -top-2 left-0 z-30 text-[10px]" aria-hidden>🙌</span>}
             {/* today's outfit (a judged "wear" gift) + a scarf on
@@ -3930,7 +5394,15 @@ function Garden({
             })()}
             {/* soft ground shadow so feet feel planted on the grass */}
             <span aria-hidden className="absolute bottom-0 left-1/2 h-[7%] w-[68%] -translate-x-1/2 rounded-[50%] bg-black/25 blur-[3px]" />
-            <span className={fxS?.squash ? "crash-squash block" : "block"}>
+            <span
+              className={propV === "balloon" ? "prop-float relative block" : propV === "magnet" ? "prop-shake block" : fxS?.squash ? "crash-squash block" : r.statusFx.some((s) => s.key === "drunk") ? "drunk-sway block" : r.statusFx.some((s) => s.key === "tipsy") ? "tipsy-sway block" : "block"}
+              style={stackSquashY(r.id) < 1 ? { transform: `scaleY(${stackSquashY(r.id)})`, transformOrigin: "50% 100%" } : undefined}
+            >
+            {propV === "balloon" && (
+              <span className="pointer-events-none absolute -top-10 left-1/2 z-30 -translate-x-1/2 whitespace-nowrap" aria-hidden>
+                <span className="text-[15px]">🎈</span><span className="text-[18px]">🎈</span><span className="text-[14px]">🎈</span>
+              </span>
+            )}
             {(() => {
               // Size effects change the sprite's display size in
               // whole cellScale steps only (integer pixels, feet
@@ -4003,6 +5475,162 @@ function Garden({
         </div>
       )}
 
+      {/* ---- debug: map judgement overlay （判定表示） --------------
+          The very numbers the layout logic runs on, drawn in the
+          painting's percent space: the displayed painting's measured
+          anchors where it has them (amber), the built-in layout
+          otherwise (green), the water keep-out the wander / glide
+          routing obeys, and every placement spot family. Display
+          only — nothing here feeds back into the simulation. */}
+      {showMapDebug && (
+        <div className="pointer-events-none absolute inset-0 z-[200]" aria-hidden>
+          {/* water: the surface ellipse (landing / fishing judgement)
+              and, around it, the inflated ellipse glide paths detour
+              around while no bridge crosses. At flood tide on a
+              frontier land the far shore is cut off without a bridge,
+              so the water turns warning-red. */}
+          {has("pond") && (
+            <>
+              <div
+                className="absolute rounded-[50%] border-2 border-dashed border-red-400/80 bg-red-400/5"
+                style={{
+                  left: `${pondE.cx - (pondE.rx + 5)}%`,
+                  top: `${pondE.cy - (pondE.ry + 4)}%`,
+                  width: `${(pondE.rx + 5) * 2}%`,
+                  height: `${(pondE.ry + 4) * 2}%`,
+                }}
+              />
+              <div
+                className={`absolute rounded-[50%] border-2 ${frontier && world.kaitaku.flood ? "border-red-400 bg-blue-500/40" : "border-sky-300 bg-sky-400/30"}`}
+                style={{
+                  left: `${pondE.cx - pondE.rx}%`,
+                  top: `${pondE.cy - pondE.ry}%`,
+                  width: `${pondE.rx * 2}%`,
+                  height: `${pondE.ry * 2}%`,
+                }}
+              >
+                <span className="font-display absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-full bg-black/70 px-2 py-0.5 text-[9px] font-bold text-white">
+                  {frontier
+                    ? world.kaitaku.theme === "seaside"
+                      ? world.kaitaku.flood
+                        ? "🌊 海（満潮：橋がないと対岸へ渡れない）"
+                        : "🌊 海（水域の判定）"
+                      : world.kaitaku.theme === "desert"
+                        ? world.kaitaku.flood
+                          ? "💧 泉（砂嵐：水路がないと砂丘の向こうへ行けない）"
+                          : "💧 泉（水域の判定）"
+                        : world.kaitaku.flood
+                          ? "🌊 川（増水中：橋がないと対岸へ渡れない）"
+                          : "🌊 川（水域の判定）"
+                    : "💧 池（水域の判定）"}
+                </span>
+              </div>
+            </>
+          )}
+
+          {/* the tent doorway's tap target */}
+          {has("bonfire") && (
+            <div
+              className="absolute border-2 border-dashed border-fuchsia-400 bg-fuchsia-400/10"
+              style={{
+                left: `${tentTapE.left}%`,
+                top: `${tentTapE.top}%`,
+                width: `${tentTapE.width}%`,
+                height: `${tentTapE.height}%`,
+              }}
+            >
+              <span className="font-display absolute left-1/2 top-0 -translate-x-1/2 -translate-y-full whitespace-nowrap rounded-full bg-black/70 px-1.5 py-px text-[9px] font-bold text-white">
+                テント入口（タップ判定）
+              </span>
+            </div>
+          )}
+
+          {/* farm plots: the tilled beds the farm chips sit on */}
+          {has("farm") &&
+            farmPlotsE.map((p) => (
+              <span
+                key={`farm-${p.id}`}
+                className="absolute border-2 border-emerald-300 bg-emerald-400/25"
+                style={{ left: `${p.x - 5}%`, top: `${p.y - 6.5}%`, width: "10%", height: "13%" }}
+              >
+                <span className="font-display absolute left-1/2 top-0 -translate-x-1/2 -translate-y-full whitespace-nowrap rounded-full bg-black/70 px-1.5 py-px text-[9px] font-bold text-white">
+                  畑{p.id}
+                </span>
+              </span>
+            ))}
+          {has("farm") && world.giftFx.planted && (
+            <JudgeMark x={plantedE.x} y={plantedE.y} dot="#f472b6" label="贈り物の種" />
+          )}
+
+          {/* the construction site of the current project */}
+          {siteProject && (
+            <JudgeMark
+              x={anchors?.buildSite?.x ?? siteProject.sx}
+              y={anchors?.buildSite?.y ?? siteProject.sy}
+              dot="#fb923c"
+              label="工事現場"
+            />
+          )}
+
+          {/* wander / gathering spots: amber = measured on this
+              painting, green = built-in default; dimmed while the
+              spot's facility isn't built yet. */}
+          {Object.entries(SP).map(([key, s]) => (
+            <JudgeMark
+              key={`spot-${key}`}
+              x={s.x}
+              y={s.y}
+              dot={anchors?.spots[key] ? "#fbbf24" : "#a3e635"}
+              label={`${s.label}·${key}`}
+              dim={SPOT_NEED[key] != null && !has(SPOT_NEED[key] as string)}
+            />
+          ))}
+
+          {/* tent sleeping spots (also the night's sleep spots while
+              the camp is at the tent stage) */}
+          {tentSpotsE.map((p, i) => (
+            <JudgeMark key={`tent-${i}`} x={p.x} y={p.y} dot="#818cf8" label={`テント寝床${i + 1}`} />
+          ))}
+          {/* the night's sleep spots when they aren't the tent spots
+              (futon deck, or grass / tree shelter before the tent) */}
+          {sleepSpotsForStage !== tentSpotsE &&
+            sleepSpotsForStage.map((p, i) => (
+              <JudgeMark
+                key={`sleep-${i}`}
+                x={p.x}
+                y={p.y}
+                dot="#6366f1"
+                label={`${has("deck") ? "布団" : "寝床"}${i + 1}`}
+              />
+            ))}
+          {/* afternoon nap spots */}
+          {(has("deck") ? LAND.napDeck : LAND.napTree).map((p, i) => (
+            <JudgeMark key={`nap-${i}`} x={p.x} y={p.y} dot="#c4b5fd" label={`昼寝${i + 1}`} />
+          ))}
+          {/* hide-and-seek hiding spots */}
+          {hideSpotsE.map((p, i) => (
+            <JudgeMark key={`hide-${i}`} x={p.x} y={p.y} dot="#2dd4bf" label={`かくれ${i + 1}${p.cover}`} />
+          ))}
+
+          {/* each resident's feet: the position the layout settled on
+              for this frame (wander spot, sleep spot, event spot…) */}
+          {world.residents
+            .filter((r) => !hiddenIdsEff.includes(r.id))
+            .map((r) => {
+              const p = posMap[r.id];
+              if (!p) return null;
+              return (
+                <span key={`feet-${r.id}`} className="absolute" style={{ left: `${p.x}%`, top: `${p.y}%` }}>
+                  <span className="absolute left-0 top-0 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white shadow-[0_0_0_1.5px_rgba(0,0,0,0.75)]" />
+                  <span className="font-display absolute left-0 top-[10px] -translate-x-1/2 whitespace-nowrap rounded-full bg-white/85 px-1 py-px text-[8px] font-black leading-tight text-black">
+                    {CHAR[r.id]?.name ?? r.id}
+                  </span>
+                </span>
+              );
+            })}
+        </div>
+      )}
+
       {/* phase caption */}
       <div className="absolute bottom-2 left-2 rounded-full bg-black/35 px-2.5 py-1 text-[11px] font-bold text-white backdrop-blur-sm">
         {night ? "🌙 夜の庭" : evening ? "🌇 夕方の庭" : phase === "morning" ? "🌅 朝の庭" : "☀️ 昼の庭"}
@@ -4021,7 +5649,7 @@ function Garden({
 // 「デバッグ操作」 entry (kind "debug"), so a debug-made change can
 // never be mistaken for a natural event later. There is deliberately
 // no way to delete the diary itself from here.
-type ForceKind = "conversation" | "cooking" | "fight" | "reconcile" | "party" | "fishing" | "hideandseek" | "tag" | "snowman" | "farm" | "building" | "companion" | "nap" | "puddle" | "shootingstar" | "pickup" | "peergift" | "traveler" | "shop" | "birthday" | "logging" | "forage" | "cave" | "smithing" | "preserve" | "boar" | "meal" | "hut" | "craft" | "weave" | "spin" | "explore" | "fortune";
+type ForceKind = "conversation" | "cooking" | "fight" | "reconcile" | "party" | "fishing" | "hideandseek" | "tag" | "snowman" | "farm" | "building" | "companion" | "nap" | "puddle" | "waterplay" | "shootingstar" | "pickup" | "peergift" | "traveler" | "shop" | "birthday" | "logging" | "forage" | "cave" | "smithing" | "preserve" | "boar" | "meal" | "hut" | "craft" | "weave" | "spin" | "brew" | "cheers" | "explore" | "fortune";
 const FORCE_EVENTS: { kind: ForceKind; label: string }[] = [
   { kind: "conversation", label: "日常会話" },
   { kind: "cooking", label: "自炊" },
@@ -4037,6 +5665,7 @@ const FORCE_EVENTS: { kind: ForceKind; label: string }[] = [
   { kind: "companion", label: "相棒の訪問" },
   { kind: "nap", label: "お昼寝" },
   { kind: "puddle", label: "水たまり遊び" },
+  { kind: "waterplay", label: "水遊び（あつい子が冷ます）" },
   { kind: "shootingstar", label: "流れ星" },
   { kind: "pickup", label: "拾い物" },
   { kind: "peergift", label: "住民同士のプレゼント" },
@@ -4055,12 +5684,16 @@ const FORCE_EVENTS: { kind: ForceKind; label: string }[] = [
   { kind: "craft", label: "🔧 もづくの工作" },
   { kind: "weave", label: "🧵 らかしゃの布づくり（作業台のあと）" },
   { kind: "spin", label: "🧵 らかしゃの糸紡ぎだけ（作業台のあと）" },
+  { kind: "brew", label: "🍺 醸造（樽づくり・仕込み）" },
+  { kind: "cheers", label: "🍻 乾杯（夕方・飲み物があれば）" },
   { kind: "explore", label: "🧭 みとらの探検" },
   { kind: "fortune", label: "🔮 ノクスの占い（引き直し）" },
 ];
-const DBG_STATUS_FX: { key: "focus" | "inspiration" | "warm" | "refreshed" | "fragrant" | "sleepy" | "tummy" | "sulky" | "crash" | "chilly"; label: string; emoji: string }[] = [
+const DBG_STATUS_FX: { key: "focus" | "inspiration" | "warm" | "refreshed" | "fragrant" | "tipsy" | "drunk" | "sleepy" | "tummy" | "sulky" | "crash" | "chilly"; label: string; emoji: string }[] = [
   { key: "focus", label: "集中", emoji: "🎯" },
   { key: "inspiration", label: "ひらめき", emoji: "💡" },
+  { key: "tipsy", label: "ほろ酔い", emoji: "🍺" },
+  { key: "drunk", label: "べろべろ", emoji: "🥴" },
   { key: "warm", label: "あったか", emoji: "🧣" },
   { key: "refreshed", label: "スッキリ", emoji: "✨" },
   { key: "fragrant", label: "いい香り", emoji: "🌸" },
@@ -4203,6 +5836,9 @@ function DebugPanel({
   onTowerCollapse,
   onPosePreview,
   onTantrum,
+  onPropFx,
+  mapDebug,
+  onToggleMapDebug,
 }: {
   data: World;
   getArgs: () => { localHour: number; localDate: string };
@@ -4210,9 +5846,14 @@ function DebugPanel({
   ffActive: boolean;
   ffLabel: string;
   onToggleFf: () => void;
+  // Map-judgement overlay over the garden painting (display only,
+  // owned by the App so it survives closing this panel).
+  mapDebug: boolean;
+  onToggleMapDebug: () => void;
   onTowerCollapse: (memberIds: string[]) => void;
   onPosePreview: (pose: string) => void;
   onTantrum: (res: { speaker: string; line: string; tantrum: "stomp" | "rampage" }) => void;
+  onPropFx: (res: { speaker: string; line: string; prop: PropFxKind }) => void;
 }) {
   const queryClient = useQueryClient();
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ["world"] });
@@ -4230,8 +5871,9 @@ function DebugPanel({
   const [outdoorId, setOutdoorId] = useState<string>("mitora");
   const [dbgItemName, setDbgItemName] = useState("");
   const [tantrumId, setTantrumId] = useState<string>("mekabu");
+  const [propId, setPropId] = useState<string>("mitora");
   const [dbgFxChar, setDbgFxChar] = useState<string>("mozuku");
-  const [dbgFxKey, setDbgFxKey] = useState<"focus" | "inspiration" | "warm" | "refreshed" | "fragrant" | "sleepy" | "tummy" | "sulky" | "crash">("focus");
+  const [dbgFxKey, setDbgFxKey] = useState<"focus" | "inspiration" | "warm" | "refreshed" | "fragrant" | "tipsy" | "drunk" | "sleepy" | "tummy" | "sulky" | "crash" | "chilly">("focus");
   const [drafts, setDrafts] = useState<Record<string, { hunger: number; energy: number; mood: number; bond: number }>>(() =>
     Object.fromEntries(data.residents.map((r) => [r.id, { hunger: r.hunger, energy: r.energy, mood: r.mood, bond: r.bond }])),
   );
@@ -4304,7 +5946,29 @@ function DebugPanel({
     onError: () => setMsg("たんとらむを起こせなかった…もう一度試してみてね。"),
   });
 
-  const busy = run.isPending || force.isPending || sleepJump.isPending || owl.isPending || tantrum.isPending;
+  const propGag = useMutation({
+    mutationFn: async (v: { id: string; kind: PropFxKind }) =>
+      await api.debugPropFx({ characterId: v.id as ResidentId, kind: v.kind, ...getArgs() }),
+    onSuccess: (res, v) => {
+      const nm = CHAR[v.id]?.name ?? "";
+      if (res.prop) {
+        onPropFx({ speaker: res.speaker, line: res.line, prop: res.prop });
+        setMsg(
+          res.prop === "balloon"
+            ? `${nm}が風船でふわりと浮いていったよ。パネルを閉じて、${nm}のいる場面を見てみて。`
+            : res.prop === "magnet"
+              ? `${nm}が磁石にペタッとくっついたよ。パネルを閉じて、${nm}のいる場面を見てみて。`
+              : `${nm}がバケツをかぶって歩き回っているよ。パネルを閉じて、${nm}のいる場面を見てみて。`,
+        );
+      } else {
+        setMsg(`${nm}は今ねむっていて（または気絶中で）小道具では遊べないみたい。起こしてから試してみて。`);
+      }
+      invalidate();
+    },
+    onError: () => setMsg("小道具を出せなかった…もう一度試してみてね。"),
+  });
+
+  const busy = run.isPending || force.isPending || sleepJump.isPending || owl.isPending || tantrum.isPending || propGag.isPending;
   const btn = "rounded-full border border-[var(--border)] bg-[var(--surface2)] px-3 py-1.5 text-[13px] font-bold disabled:opacity-50";
   const btnActive = "rounded-full border border-amber-600 bg-amber-400 px-3 py-1.5 text-[13px] font-bold text-amber-950 disabled:opacity-50";
   const phaseLabel = PHASE_OPTS.find((p) => p.key === data.phase)?.label ?? data.phase;
@@ -4362,6 +6026,101 @@ function DebugPanel({
     );
   };
 
+  // Map-judgement summary: which painting is on the garden right now
+  // and whether its measured anchors drive the layout (mirrors the
+  // Garden's own backdrop pick).
+  const judgeStage = data.build?.stage ?? 0;
+  const judgeBgStage = ((): number | null => {
+    for (let s = judgeStage; s >= 0; s--) {
+      if (data.build?.bgUrls[String(s)]) return s;
+    }
+    return null;
+  })();
+  const judgeAnchors = judgeBgStage != null ? data.build?.bgAnchors[String(judgeBgStage)] ?? null : null;
+  const judgeUnlocked = data.build?.unlocked ?? [];
+  const judgeWater =
+    !judgeUnlocked.includes("pond")
+      ? "水域はまだない"
+      : judgeUnlocked.includes("bridge")
+        ? "水域あり・橋あり（渡れる）"
+        : "水域あり・橋なし（移動経路は水を回避）";
+  const judgeFlood = data.kaitaku?.active
+    ? data.kaitaku.flood
+      ? data.kaitaku.theme === "seaside"
+        ? "満潮中（橋がないと対岸へ渡れない）"
+        : data.kaitaku.theme === "desert"
+          ? "砂嵐中（水路がないと砂丘の向こうへ行けない）"
+          : "川が増水中（橋がないと対岸へ渡れない）"
+      : "潮・増水・砂嵐なし（対岸のスポットも通常どおり）"
+    : null;
+  // Anchor diagnostics for the painting on screen: whether its layout
+  // was measured on it, and if not, why the last measurement failed
+  // and whether the automatic re-measure budget is spent.
+  const judgeDiag = judgeBgStage != null ? data.build?.bgAnchorDiag?.[String(judgeBgStage)] ?? null : null;
+  const judgeFailLabel = (reason: "inference" | "unusable" | null | undefined): string =>
+    reason === "inference" ? "推論エラー" : reason === "unusable" ? "実測結果が使えなかった" : "理由の記録なし";
+  // The stored classification of an inference failure: tells a
+  // structured-answer validation failure from a timeout at a glance.
+  const judgeFailDetailLabel = (detail: string | null | undefined): string =>
+    detail === "schema"
+      ? "応答の形式エラー"
+      : detail === "timeout"
+        ? "タイムアウト"
+        : detail === "budget"
+          ? "推論の予算切れ"
+          : detail === "cap"
+            ? "推論の上限到達"
+            : detail
+              ? `種別：${detail}`
+              : "";
+  // Automatic recovery status for a cap-reached, still unbound
+  // painting: the slow retry (30-minute cooldown, up to 12 attempts
+  // a day) that keeps working on it without anyone pressing the
+  // button below.
+  const judgeRecoveryLabel = (d: typeof judgeDiag): string => {
+    if (!d || d.bound || !d.capReached) return "";
+    if (d.recoveryCapped) return "・自動回復は今日の上限（12回）に到達済み（明日また自動で試すよ）";
+    if (d.recoveryNextAt != null && d.recoveryNextAt > Date.now())
+      return `・自動回復つき（今日${d.recoveryCount}回試行済み／次回は${new Date(d.recoveryNextAt).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" })}以降に自動で再試行）`;
+    return `・自動回復つき（今日${d.recoveryCount}回試行済み／次回の読み込みで自動で再試行）`;
+  };
+  // The owner's explicit re-measure press: unlike the automatic
+  // page-load driver, this resets the per-painting attempt budget
+  // server-side, so a painting whose measurements kept failing can be
+  // measured again by hand. The current painting stays untouched
+  // until the new anchors land.
+  const remeasure = useMutation({
+    mutationFn: async (): Promise<{ status: "measured" | "failed" | "skipped"; reason: "inference" | "unusable" | null; detail: string | null } | null> => {
+      const s = judgeBgStage;
+      if (s == null) return null;
+      const url = data.build?.bgUrls[String(s)];
+      if (!url) return null;
+      const gid = (data.build?.gid ?? 0) - (data.build?.stage ?? 0) + s;
+      const dataBase64 = await paintingToJpegBase64(url);
+      if (!dataBase64) return { status: "failed", reason: null, detail: null };
+      return await api.remeasureStageAnchors({
+        stage: gid,
+        url,
+        image: { dataBase64, mimeType: "image/jpeg" },
+        manual: true,
+      });
+    },
+    onSuccess: (res) => {
+      if (!res) {
+        setMsg("いま表示中の絵が見つからなくて、再実測できなかった…");
+      } else if (res.status === "measured") {
+        setMsg("アンカーを実測し直したよ。判定表示のまま庭を見て、水や施設の位置が絵と合ったか確認してね。");
+      } else if (res.status === "failed") {
+        const detailLabel = judgeFailDetailLabel(res.detail);
+        setMsg(`また実測できなかった…（${judgeFailLabel(res.reason)}${detailLabel ? `／${detailLabel}` : ""}）。既定レイアウトのままになるけど、時間をおいてまた押せるよ。`);
+      } else {
+        setMsg("今回は測り直しは行われなかったよ（この絵がもう実測済みか、持ち主だけの操作で止まったか）。");
+      }
+      invalidate();
+    },
+    onError: () => setMsg("再実測できなかった…もう一度試してみてね。"),
+  });
+
   return (
     <div className="fixed inset-0 z-50 flex" role="dialog" aria-modal="true" aria-label="デバッグパネル">
       <button type="button" aria-label="デバッグパネルを閉じる" onClick={onClose} className="hidden flex-1 bg-black/40 sm:block" />
@@ -4383,6 +6142,70 @@ function DebugPanel({
           {ffActive ? `・⏩ 早送り中（${ffLabel}）` : ""}
         </p>
         {msg && <p className="mt-2 rounded-xl bg-amber-100 px-3 py-2 text-[12px] font-bold text-amber-900 dark:bg-amber-900/40 dark:text-amber-100" role="status">{msg}</p>}
+
+        <DebugSection id="mapjudge" title="🗺 マップ判定">
+          <div className="mt-2">
+            <button
+              type="button"
+              onClick={onToggleMapDebug}
+              aria-pressed={mapDebug}
+              className="font-display rounded-full border border-[var(--border)] bg-[var(--surface2)] px-3.5 py-1.5 text-[13px] font-bold shadow-sm"
+            >
+              {mapDebug ? "判定表示：ON（タップでOFF）" : "判定表示：OFF（タップでON）"}
+            </button>
+            <p className="mt-1.5 text-[12px] leading-relaxed text-[var(--dim)]">
+              庭の絵の上に、いま効いている判定を重ねて表示するよ（表示だけで、世界のデータや判定そのものは変わらない）。このパネルを閉じても表示は残るから、閉じて庭を見ながら確認してね。
+            </p>
+            <ul className="mt-1.5 space-y-0.5 text-[12px] leading-relaxed">
+              <li>🟡 黄色の点＝表示中の絵で実測したアンカー（bgAnchors）／🟢 緑の点＝組み込みレイアウトの既定位置。半透明の点は、まだ建っていない施設のスポット。</li>
+              <li>🔵 青い楕円＝水域（着水・釣りの判定）／🔴 赤い破線の楕円＝移動経路が避ける範囲（水域＋余白）。</li>
+              <li>🟩 緑の四角＝畑の区画、🟪 紫の破線＝テント入口のタップ判定、🔵 青紫の点＝寝床・テント寝床、🩵 水色の点＝かくれんぼの隠れ場所、🟠 橙の点＝工事現場、⚪ 白い輪＝住民の足元（いまの滞在位置）。</li>
+            </ul>
+            <p className="mt-1.5 rounded-xl bg-[var(--surface2)] px-3 py-2 text-[12px] font-bold" role="status">
+              いまの絵：
+              {judgeBgStage != null
+                ? `生成絵（ステージ${judgeBgStage}）${judgeAnchors ? "・アンカー実測あり" : "・アンカーなし（組み込みレイアウトで判定中）"}`
+                : "組み込み絵（組み込みレイアウトで判定中）"}
+              <br />
+              水の判定：{judgeWater}
+              {judgeFlood && (
+                <>
+                  <br />
+                  開拓地：{judgeFlood}
+                </>
+              )}
+              {judgeBgStage != null && judgeDiag && !judgeDiag.bound && (
+                <>
+                  <br />
+                  <span className="text-red-700 dark:text-red-300">
+                    ⚠ 実測失敗・既定レイアウト使用中（理由：{judgeFailLabel(judgeDiag.failReason)}
+                    {judgeFailDetailLabel(judgeDiag.failDetail) ? `／${judgeFailDetailLabel(judgeDiag.failDetail)}` : ""}
+                    {judgeDiag.failAt ? `／${new Date(judgeDiag.failAt).toLocaleString("ja-JP")}` : ""}）
+                    {judgeDiag.capReached
+                      ? "・自動の再実測は上限（3回）に到達済み"
+                      : `・実測の試行はこれまで${judgeDiag.tries}回`}
+                    {judgeRecoveryLabel(judgeDiag)}
+                  </span>
+                </>
+              )}
+            </p>
+            {judgeBgStage != null && judgeDiag && !judgeDiag.bound && (
+              <div className="mt-2">
+                <button
+                  type="button"
+                  disabled={busy || remeasure.isPending}
+                  onClick={() => remeasure.mutate()}
+                  className="font-display rounded-full border border-[var(--border)] bg-[var(--surface2)] px-3.5 py-1.5 text-[13px] font-bold shadow-sm disabled:opacity-50"
+                >
+                  {remeasure.isPending ? "🔁 実測中…" : "🔁 アンカーを再実測する（上限リセット）"}
+                </button>
+                <p className="mt-1.5 text-[12px] leading-relaxed text-[var(--dim)]">
+                  表示中の絵そのものから、水域や施設の位置を測り直すよ。自動の再実測は上限（3回）で止まるけど、その後も30分以上の間隔をあけて1日12回まで、自動回復がゆっくり測り直し続けるよ。このボタンは待たずに上限をリセットして測り直せる。測り直しの間も今の絵と判定のままで、成功したときだけ新しい実測に切り替わるよ。
+                </p>
+              </div>
+            )}
+          </div>
+        </DebugSection>
 
         <DebugSection id="weather" title="🌦 天気">
         <div className="mt-2 flex flex-wrap gap-1.5">
@@ -4453,6 +6276,12 @@ function DebugPanel({
             </button>
           ))}
           <button type="button" disabled={busy} onClick={() => owl.mutate(owlId)} className={btn}>🦉 夜更かしを発火</button>
+        </div>
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          <button type="button" disabled={busy}
+            onClick={() => call(async () => await api.debugSleepover({}), "次の晴れた夜に、お泊まり会を予約したよ。天気を晴れにして夜にすると、全員テント泊になるはず。")}
+            className={btn}>⛺ お泊まり会を予約（次の晴れた夜）</button>
+          <span className="text-[12px] text-[var(--dim)]">おうちとテントが建っている土地で、晴れた夜に全員テント泊（星寄りの夢＋朝の機嫌アップ）。星見ドームがあると普段も起きやすい。</span>
         </div>
 
         </DebugSection>
@@ -4571,6 +6400,24 @@ function DebugPanel({
           <button type="button" disabled={busy}
             onClick={() => call(async () => await api.debugCreature({ kind: "frog", ...getArgs() }), "カエルを呼んだよ。池のほとりを見てみて（池が完成していないと呼べない）。")}
             className={btn}>🐸 カエルを呼ぶ</button>
+          <button type="button" disabled={busy}
+            onClick={() => call(async () => await api.debugCreature({ kind: "gull", ...getArgs() }), "カモメを呼んだよ。海辺の土地で、大きな木のあたりを見てみて。")}
+            className={btn}>🕊️ カモメを呼ぶ（海辺）</button>
+          <button type="button" disabled={busy}
+            onClick={() => call(async () => await api.debugCreature({ kind: "hermit", ...getArgs() }), "ヤドカリを呼んだよ。海辺の土地で、水辺のあたりを見てみて。")}
+            className={btn}>🐚 ヤドカリを呼ぶ（海辺）</button>
+          <button type="button" disabled={busy}
+            onClick={() => call(async () => await api.debugCreature({ kind: "crab", ...getArgs() }), "カニを呼んだよ。海辺の土地で、水辺のあたりを見てみて。")}
+            className={btn}>🦀 カニを呼ぶ（海辺）</button>
+          <button type="button" disabled={busy}
+            onClick={() => call(async () => await api.debugCreature({ kind: "fennec", ...getArgs() }), "フェネックを呼んだよ。砂漠の土地で、大きなヤシのあたりを見てみて。")}
+            className={btn}>🦊 フェネックを呼ぶ（砂漠）</button>
+          <button type="button" disabled={busy}
+            onClick={() => call(async () => await api.debugCreature({ kind: "lizard", ...getArgs() }), "砂トカゲを呼んだよ。砂漠の土地で、泉のほとりを見てみて。")}
+            className={btn}>🦎 砂トカゲを呼ぶ（砂漠）</button>
+          <button type="button" disabled={busy}
+            onClick={() => call(async () => await api.debugCreature({ kind: "sandbird", ...getArgs() }), "砂漠の小鳥を呼んだよ。砂漠の土地で、大きなヤシのあたりを見てみて。")}
+            className={btn}>🐦 砂漠の小鳥を呼ぶ（砂漠）</button>
         </div>
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
           <span className="text-[12px] font-bold">行事：</span>
@@ -4775,7 +6622,47 @@ function DebugPanel({
         </div>
         </DebugSection>
 
-        <DebugSection id="poses" title="🎭 ポーズ確認（新規9行）">
+        <DebugSection id="props" title="🎈 小道具で遊ぶ（検証用）">
+        <p className="mt-1 text-[12px] text-[var(--dim)]">選んだ子に小道具を出すよ。風船＝ふわりと浮いて風に流される（約11秒）、磁石＝ペタッとくっついて動けなくなる（約9秒）、バケツ＝頭にかぶって前が見えないまま歩き回る（約12秒）。記録と記憶に残るよ。寝ている子・気絶中の子には出せないよ。つかむと途中で終わるよ。</p>
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          <select
+            aria-label="小道具で遊ぶ住民"
+            value={propId}
+            onChange={(e) => setPropId(e.target.value)}
+            className="rounded-full border border-[var(--border)] bg-[var(--bg)] px-3 py-1.5 text-[13px]"
+          >
+            {IDS.map((id) => (
+              <option key={id} value={id}>{CHAR[id]?.name ?? id}</option>
+            ))}
+          </select>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => propGag.mutate({ id: propId, kind: "balloon" })}
+            className={btn}
+          >
+            🎈 風船を出す
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => propGag.mutate({ id: propId, kind: "magnet" })}
+            className={btn}
+          >
+            🧲 磁石を出す
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => propGag.mutate({ id: propId, kind: "bucket" })}
+            className={btn}
+          >
+            🪣 バケツを出す
+          </button>
+        </div>
+        </DebugSection>
+
+        <DebugSection id="poses" title="🎭 ポーズ確認（新規10行＋体温2行）">
         <p className="mt-1 text-[12px] text-[var(--dim)]">押すと、全員がいま見えている場面でそのポーズを20秒ほどとるよ（表示だけ・記録には残らない）。</p>
         <div className="mt-2 flex flex-wrap gap-1.5">
           {([
@@ -4788,6 +6675,9 @@ function DebugPanel({
             ["sorry", "🙇 ごめんね"],
             ["frolic", "🎉 はしゃぐ"],
             ["cry", "😭 大泣き"],
+            ["held", "🦶 つままれた（足バタバタ）"],
+            ["chilled", "🥶 冷え"],
+            ["overheated", "🥵 暑さばて"],
           ] as const).map(([pose, label]) => (
             <button
               key={pose}
@@ -4806,25 +6696,31 @@ function DebugPanel({
         </DebugSection>
 
         <DebugSection id="atlas" title="🎨 アトラス一覧">
-          <p className="mt-1 text-[12px] text-[var(--dim)]">みんなのドット絵ポーズ全32行の見本。★は新しいポーズ（釣り・料理・工事・水やり収穫・びっくり・ぱたっ・ごめんね・はしゃぐ・大泣き）。睡眠ポーズは敷物を描かない形に統一したよ。</p>
-          <div className="mt-2 grid gap-2">
-            <figure className="overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
-              <img src={atlasOverviewAll} alt="全住民のアトラス一覧（全32行・1コマ目）" className="w-full" loading="lazy" />
-              <figcaption className="px-3 py-2 text-[12px] font-bold text-[var(--dim)]">全員まとめ（各行1コマ目）</figcaption>
-            </figure>
-            {([
-              ["めかぶ", atlasOverviewMekabu],
-              ["もづく", atlasOverviewMozuku],
-              ["らかしゃ", atlasOverviewRakasha],
-              ["みとら", atlasOverviewMitora],
-              ["ノクス", atlasOverviewNox],
-            ] as const).map(([name, src]) => (
-              <details key={name} className="overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
-                <summary className="cursor-pointer px-3 py-2.5 text-[13px] font-black">{name} の全行（全フレーム）</summary>
-                <img src={src} alt={`${name}のアトラス一覧（全32行・全フレーム）`} className="w-full" loading="lazy" />
-              </details>
-            ))}
-          </div>
+          <AtlasAnimList />
+          <details className="mt-4 overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
+            <summary className="cursor-pointer px-3 py-2.5 text-[13px] font-black">全フレームの静止画シート（33行版）</summary>
+            <div className="grid gap-2 p-2">
+              <figure className="overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
+                <img src={atlasOverviewAll} alt="全住民のアトラス一覧（33行・1コマ目）" className="w-full" loading="lazy" />
+                <figcaption className="px-3 py-2 text-[12px] font-bold text-[var(--dim)]">全員まとめ（各行1コマ目）</figcaption>
+              </figure>
+              {([
+                ["めかぶ", atlasOverviewMekabu],
+                ["もづく", atlasOverviewMozuku],
+                ["らかしゃ", atlasOverviewRakasha],
+                ["みとら", atlasOverviewMitora],
+                ["ノクス", atlasOverviewNox],
+              ] as const).map(([name, src]) => (
+                <details key={name} className="overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)]">
+                  <summary className="cursor-pointer px-3 py-2.5 text-[13px] font-black">{name} の全行（全フレーム）</summary>
+                  <img src={src} alt={`${name}のアトラス一覧（33行・全フレーム）`} className="w-full" loading="lazy" />
+                </details>
+              ))}
+              <p className="px-1 text-[11px] leading-relaxed text-[var(--dim)]">
+                静止画シートは33行版なので、冷え・暑さばての2行は入っていないよ。その2行は上のアニメ一覧で見られるよ。
+              </p>
+            </div>
+          </details>
         </DebugSection>
 
         <DebugSection id="pantry" title="🍳 在庫と畑">
@@ -4861,14 +6757,14 @@ function DebugPanel({
         <DebugSection id="build" title="🏗️ 建築・ステージ">
         <p className="mt-1 text-[12px] text-[var(--dim)]">
           {data.kaitaku.active ? "現在の開拓段階" : "現在のステージ"}：{data.build.stage}/10 完成
-          {data.build.current ? `・建築中「${data.build.current.name}」${data.build.progress}%` : "・全部完成！"}
+          {data.build.current ? `・建築中「${data.build.current.name}」${data.build.progress}%` : data.kaitaku.life.current ? `・暮らしの工事中「${data.kaitaku.life.current.name}」${data.kaitaku.life.current.progress}%` : "・全部完成！"}
           {data.build.completedNames.length > 0 ? `（完成済み：${data.build.completedNames.join("、")}）` : ""}
         </p>
         <div className="mt-2 flex flex-wrap gap-1.5">
-          <button type="button" disabled={busy || !data.build.current}
+          <button type="button" disabled={busy || (!data.build.current && !data.kaitaku.life.current)}
             onClick={() => call(async () => await api.debugBuildProgress({ ...getArgs() }), "建築進捗を+10%したよ。")}
             className={btn}>進捗 +10%</button>
-          <button type="button" disabled={busy || !data.build.current}
+          <button type="button" disabled={busy || (!data.build.current && !data.kaitaku.life.current)}
             onClick={() => call(async () => await api.debugBuildComplete({ ...getArgs() }), "現在のプロジェクトを完成させたよ。庭と記録を見てみて。")}
             className={btn}>現在のプロジェクトを即完成</button>
           {confirm === "buildReset" ? (
@@ -4885,7 +6781,7 @@ function DebugPanel({
         <DebugSection id="kaitaku" title="🏕️ 開拓">
         <p className="mt-1 text-[12px] text-[var(--dim)]">
           {data.kaitaku.active
-            ? `開拓${data.kaitaku.day}日目（${data.kaitaku.cycle}つ目の土地）・開拓段階 ${data.build.stage}/10・洞窟は${CAVE_LAYER_UI[data.kaitaku.caveDepth]}まで`
+            ? `開拓${data.kaitaku.day}日目（${data.kaitaku.cycle}つ目の土地・${themeUi(data.kaitaku.theme).name}）・開拓段階 ${data.build.stage}/10・${data.kaitaku.theme === "desert" ? "遺跡" : "洞窟"}は${(data.kaitaku.theme === "desert" ? CAVE_LAYER_UI_DESERT : CAVE_LAYER_UI)[data.kaitaku.caveDepth]}まで`
             : "まだ元の庭で暮らしている（開拓前）。"}
           ・解放フラグ：{data.kaitaku.unlockForce === null ? `自動（${data.kaitaku.naturalUnlocked ? "解放済み" : "未解放"}）` : data.kaitaku.unlockForce ? "強制ON" : "強制OFF"}
         </p>
@@ -5065,6 +6961,7 @@ function IndoorScene({
   photoSceneRef,
   giftPoses,
   tantrumFx,
+  propFx,
   variant = "house",
 }: {
   world: World;
@@ -5074,6 +6971,10 @@ function IndoorScene({
   // A sulk tantrum reported by the touch action (see the garden's
   // prop): only the scene holding the resident plays it.
   tantrumFx: { id: string; kind: "stomp" | "rampage"; key: number } | null;
+  // A debug prop gag （風船／磁石／バケツ） to play on one resident
+  // (see PropFxEvent at the garden): only the scene holding them
+  // plays it.
+  propFx: PropFxEvent;
   // A held resident was released beyond the room's edge and thrown
   // into the garden: the App switches the view to the garden so the
   // landing is on screen.
@@ -5129,6 +7030,10 @@ function IndoorScene({
   indoorIdsRef.current = indoor.map((r) => r.id);
   const nappingRef = useRef<string[]>([]);
   nappingRef.current = world.napping;
+  // Residents resting at home （おうちでひと休み） lie down too:
+  // no strolling, same as nappers.
+  const restingRef = useRef<string[]>([]);
+  restingRef.current = world.resting;
   // Collapsed （気絶） residents lie where they fell: no strolling.
   const collapsedRef = useRef<string[]>([]);
   collapsedRef.current = world.collapsed.map((c) => c.id);
@@ -5157,7 +7062,7 @@ function IndoorScene({
   const cellW = (cellScale * 48) / dpr;
   const cellH = (cellScale * 64) / dpr;
 
-  const latest = world.log.find((e) => e.lines.some((l) => l.speaker !== "sensei"));
+  const latest = world.latestSpeech ?? undefined;
   const latestAge = latest ? Date.now() - new Date(latest.created_at).getTime() : Infinity;
   const liveEvent = latest && latestAge < 4 * 60_000 ? latest : undefined;
 
@@ -5175,7 +7080,7 @@ function IndoorScene({
 
   const [touchBubble, setTouchBubble] = useState<{ id: string; text: string; key: number } | null>(null);
   const touchBubbleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const touchLineKeyRef = useRef(0);
+  const touchLineKeyRef = useRef(staleEventKey(touchLine));
   useEffect(() => {
     if (touchLine && touchLine.key !== touchLineKeyRef.current) {
       touchLineKeyRef.current = touchLine.key;
@@ -5198,6 +7103,12 @@ function IndoorScene({
   const rampageInRef = useRef<Record<string, number>>({});
   const rampageInTimersRef = useRef<Record<string, ReturnType<typeof setInterval>>>({});
   const rampageInStopRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  // Debug prop gags indoors （風船／磁石／バケツ）: which gag is live
+  // on which resident (overlays + the balloon's float class), until
+  // when they are busy with it, and the timers driving it.
+  const [propViewI, setPropViewI] = useState<Record<string, PropFxKind>>({});
+  const propBusyIRef = useRef<Record<string, number>>({});
+  const propTimersIRef = useRef<Record<string, ReturnType<typeof setTimeout>[]>>({});
   useEffect(
     () => () => {
       Object.values(rampageInTimersRef.current).forEach(clearInterval);
@@ -5211,7 +7122,7 @@ function IndoorScene({
     const schedule = (id: string, delay: number) => {
       const t = setTimeout(() => {
         if (!alive) return;
-        if (!indoorIdsRef.current.includes(id) || nappingRef.current.includes(id) || collapsedRef.current.includes(id) || cryingRef.current.includes(id) || (rampageInRef.current[id] ?? 0) > Date.now()) {
+        if (!indoorIdsRef.current.includes(id) || nappingRef.current.includes(id) || restingRef.current.includes(id) || collapsedRef.current.includes(id) || cryingRef.current.includes(id) || (rampageInRef.current[id] ?? 0) > Date.now() || (propBusyIRef.current[id] ?? 0) > Date.now()) {
           schedule(id, 8000);
           return;
         }
@@ -5244,6 +7155,13 @@ function IndoorScene({
       world.affinities,
     ).map((id, i) => [id, i]),
   );
+  // Everyone lying down in this room — afternoon nappers and
+  // worn-out residents resting at home alike — in roster order:
+  // the lying-down spots below are dealt by index into this list
+  // so two residents never share a rug corner / sleeping bag.
+  const downList = indoor
+    .filter((r) => world.napping.includes(r.id) || world.resting.includes(r.id))
+    .map((r) => r.id);
   world.residents.forEach((r, idx) => {
     if (r.location !== loc) return;
     const downEntry = world.collapsed.find((c) => c.id === r.id);
@@ -5260,15 +7178,16 @@ function IndoorScene({
       posMap[r.id] = SLEEP_SPOTS_FOR[(bedIndex[r.id] ?? idx) % SLEEP_SPOTS_FOR.length] as { x: number; y: number };
       return;
     }
-    if (world.napping.includes(r.id)) {
-      // Afternoon nap under the roof (wet days, or just a cosy room):
-      // on the rug in the house; in the tent, tucked into one of the
-      // displayed painting's own sleeping bags (every other bag, so
-      // two nappers never share one).
-      const napIdx = world.napping.indexOf(r.id);
+    if (world.napping.includes(r.id) || world.resting.includes(r.id)) {
+      // Lying down under the roof: an afternoon nap (wet days, or
+      // just a cosy room), or a worn-out resident resting at home.
+      // On the rug in the house; in the tent, tucked into one of
+      // the displayed painting's own sleeping bags (every other
+      // bag, dealt from the shared down-list so nobody shares).
+      const downIdx = Math.max(0, downList.indexOf(r.id));
       posMap[r.id] = (inTent
-        ? SLEEP_SPOTS_FOR[(napIdx * 2) % Math.max(1, SLEEP_SPOTS_FOR.length)]
-        : [{ x: 52, y: 90 }, { x: 62, y: 93 }][napIdx % 2]) as { x: number; y: number };
+        ? SLEEP_SPOTS_FOR[(downIdx * 2) % Math.max(1, SLEEP_SPOTS_FOR.length)]
+        : [{ x: 52, y: 90 }, { x: 62, y: 93 }, { x: 42, y: 93 }, { x: 72, y: 90 }][downIdx % 4]) as { x: number; y: number };
       return;
     }
     // Big crying: the friend comforting a crier in this room
@@ -5317,7 +7236,7 @@ function IndoorScene({
         id: r.id,
         x: p.x,
         y: p.y,
-        fixed: r.state === "asleep" || world.napping.includes(r.id) || world.collapsed.some((c) => c.id === r.id) || world.crying.some((c) => c.id === r.id),
+        fixed: r.state === "asleep" || world.napping.includes(r.id) || world.resting.includes(r.id) || world.collapsed.some((c) => c.id === r.id) || world.crying.some((c) => c.id === r.id),
         w: size.w > 0 ? (tagWidthPx(CHAR[r.id]?.name ?? r.id, suffixes) / size.w) * 100 : 16,
         row: 0,
       });
@@ -5354,7 +7273,7 @@ function IndoorScene({
         x: p.x,
         y: p.y,
         state: pixelStateFor(r, {
-          sleeping: r.state === "asleep" || world.napping.includes(r.id),
+          sleeping: r.state === "asleep" || world.napping.includes(r.id) || world.resting.includes(r.id),
           collapsed: world.collapsed.some((c) => c.id === r.id),
           crying: world.crying.some((c) => c.id === r.id),
           moving: false,
@@ -5580,7 +7499,7 @@ function IndoorScene({
   const dizzyNowI = (id: string) => (dizzyUntilRef.current[id] ?? 0) > Date.now();
 
   // Gift acting poses from the App, same contract as the garden.
-  const giftPoseKeyRef = useRef(0);
+  const giftPoseKeyRef = useRef(staleEventKey(giftPoses));
   useEffect(() => {
     if (!giftPoses || giftPoses.key === giftPoseKeyRef.current) return;
     giftPoseKeyRef.current = giftPoses.key;
@@ -5593,7 +7512,7 @@ function IndoorScene({
   // floor spot to floor spot at several times the stroll pace, dust
   // puffing at their feet, until the fit burns out. A resident who
   // is out in the garden right now is the garden's show.
-  const tantrumKeyRefI = useRef(0);
+  const tantrumKeyRefI = useRef(staleEventKey(tantrumFx));
   useEffect(() => {
     if (!tantrumFx || tantrumFx.key === tantrumKeyRefI.current) return;
     tantrumKeyRefI.current = tantrumFx.key;
@@ -5617,7 +7536,7 @@ function IndoorScene({
     }, 850);
     const dash = () => {
       if ((rampageInRef.current[id] ?? 0) <= Date.now()) return;
-      if (heldRef.current?.id === id || collapsedRef.current.includes(id) || nappingRef.current.includes(id)) return;
+      if (heldRef.current?.id === id || collapsedRef.current.includes(id) || nappingRef.current.includes(id) || restingRef.current.includes(id)) return;
       const options = SPOT_KEYS_FOR.filter((k) => k !== spotsRef.current[id]);
       const key = options[Math.floor(Math.random() * options.length)];
       if (key) setSpots((prev) => ({ ...prev, [id]: key }));
@@ -5644,6 +7563,95 @@ function IndoorScene({
     }, 6100);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tantrumFx]);
+
+  // Debug prop gags indoors, same contract as the garden: the
+  // balloon floats its passenger up (the .prop-float class) and the
+  // room's air current drifts them to another floor spot; the
+  // magnet pins them shaking in place; the bucket sends them
+  // bumbling blind from spot to spot. Grabbing them (onDown) is the
+  // garden's early end — indoors the gag simply plays out.
+  const clearPropTimersI = (id: string) => {
+    for (const t of propTimersIRef.current[id] ?? []) {
+      clearTimeout(t);
+      clearInterval(t as ReturnType<typeof setInterval>);
+    }
+    delete propTimersIRef.current[id];
+  };
+  const endPropFxI = (id: string) => {
+    clearPropTimersI(id);
+    delete propBusyIRef.current[id];
+    setPropViewI((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  };
+  const propKeyRefI = useRef(staleEventKey(propFx));
+  useEffect(() => {
+    if (!propFx || propFx.key === propKeyRefI.current) return;
+    propKeyRefI.current = propFx.key;
+    const { id, kind } = propFx;
+    if (!indoorIdsRef.current.includes(id)) return;
+    endPropFxI(id);
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    propTimersIRef.current[id] = timers;
+    const later = (fn: () => void, ms: number) => {
+      timers.push(setTimeout(fn, ms));
+    };
+    const randomSpot = () => {
+      const options = SPOT_KEYS_FOR.filter((k) => k !== spotsRef.current[id]);
+      const key = options[Math.floor(Math.random() * options.length)];
+      if (key) setSpots((prev) => ({ ...prev, [id]: key }));
+    };
+    if (kind === "balloon") {
+      propBusyIRef.current[id] = Date.now() + 11000;
+      setPropViewI((prev) => ({ ...prev, [id]: "balloon" as PropFxKind }));
+      flashFx(id, "surprised", false, 1600);
+      later(randomSpot, 1400);
+      later(() => {
+        endPropFxI(id);
+        dustFx(id);
+      }, 11000);
+    } else if (kind === "magnet") {
+      propBusyIRef.current[id] = Date.now() + 9000;
+      setPropViewI((prev) => ({ ...prev, [id]: "magnet" as PropFxKind }));
+      flashFx(id, "surprised", false, 900);
+      const struggle = setInterval(() => {
+        flashFx(id, "surprised", false, 520);
+      }, 1350);
+      timers.push(struggle as unknown as ReturnType<typeof setTimeout>);
+      later(() => {
+        endPropFxI(id);
+        flashFx(id, "happy", true, 900);
+      }, 9000);
+    } else {
+      propBusyIRef.current[id] = Date.now() + 12000;
+      setPropViewI((prev) => ({ ...prev, [id]: "bucket" as PropFxKind }));
+      flashFx(id, "surprised", false, 900);
+      const bumble = setInterval(() => {
+        if (heldRef.current?.id === id || collapsedRef.current.includes(id)) return;
+        if (Math.random() < 0.3) {
+          dustFx(id);
+          return;
+        }
+        randomSpot();
+      }, 1500);
+      timers.push(bumble as unknown as ReturnType<typeof setTimeout>);
+      later(() => {
+        endPropFxI(id);
+        dustFx(id);
+      }, 12000);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [propFx]);
+  useEffect(
+    () => () => {
+      Object.keys(propTimersIRef.current).forEach((id) => clearPropTimersI(id));
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
 
   const scenePoint = (e: ReactPointerEvent) => {
     const rect = sceneRef.current?.getBoundingClientRect();
@@ -5728,7 +7736,7 @@ function IndoorScene({
       g.mode = "lift";
       const rNow = worldRefI.current.residents.find((r) => r.id === id);
       g.liftSleeping =
-        rNow?.state === "asleep" || worldRefI.current.napping.includes(id);
+        rNow?.state === "asleep" || worldRefI.current.napping.includes(id) || (worldRefI.current.resting ?? []).includes(id);
       setHeld({ id, x: snapPx(p.x - g.grabDX), y: snapPx(p.y - g.grabDY) });
       if (!g.liftCalled) {
         g.liftCalled = true;
@@ -5947,7 +7955,7 @@ function IndoorScene({
         const c = CHAR[r.id];
         if (!c) return null;
         const sleeping = r.state === "asleep";
-        const nappingNow = world.napping.includes(r.id);
+        const nappingNow = world.napping.includes(r.id) || world.resting.includes(r.id);
         const resting = sleeping || nappingNow;
         const downNow = world.collapsed.some((cc) => cc.id === r.id);
         const cryingNow = world.crying.find((c) => c.id === r.id);
@@ -5969,7 +7977,7 @@ function IndoorScene({
           idx: world.residents.indexOf(r),
           collapsed: downNow,
           crying: !!cryingNow,
-          fxPose: isHeldNow && !resting ? "surprised" : fxS?.pose,
+          fxPose: isHeldNow && !resting ? "held" : fxS?.pose,
           groundSleep: inTent,
           reading: world.giftFx.reading.includes(r.id),
         });
@@ -6043,6 +8051,9 @@ function IndoorScene({
             {bubblesVisible && sleeping && world.dreaming.includes(r.id) && (
               <span className="dream-bubble pointer-events-none absolute -top-4 left-0 z-30 text-[15px]" role="img" aria-label="夢を見ている">💭</span>
             )}
+            {bubblesVisible && sleeping && (world.pillowGifts[r.id]?.length ?? 0) > 0 && (
+              <span className="dream-bubble pointer-events-none absolute -top-4 left-6 z-30 text-[14px]" role="img" aria-label="枕元に贈り物が置いてある（起きたら気づく）">🎁</span>
+            )}
             {cryingNow && (
               <span className="dream-bubble pointer-events-none absolute -top-4 left-0 z-30 text-[15px]" role="img" aria-label="大泣きしている">💧</span>
             )}
@@ -6059,8 +8070,22 @@ function IndoorScene({
                 {s.emoji}
               </span>
             ))}
+            {/* debug prop gags, same as the garden: magnet and
+                bucket overlays here; the balloons ride inside the
+                floating sprite wrapper below. */}
+            {propViewI[r.id] === "magnet" && <span className="pointer-events-none absolute -right-3 top-1 z-30 text-[16px]" role="img" aria-label="磁石にくっついている">🧲</span>}
+            {propViewI[r.id] === "bucket" && (
+              <span className="pointer-events-none absolute left-1/2 top-[1%] z-30 -translate-x-1/2" role="img" aria-label="バケツをかぶっている">
+                <span className="prop-bucket block" style={{ fontSize: Math.max(16, cellW * 0.52) }} aria-hidden>🪣</span>
+              </span>
+            )}
             <span aria-hidden className="absolute bottom-0 left-1/2 h-[7%] w-[68%] -translate-x-1/2 rounded-[50%] bg-black/25 blur-[3px]" />
-            <span className={fxS?.squash ? "crash-squash block" : "block"}>
+            <span className={propViewI[r.id] === "balloon" ? "prop-float relative block" : propViewI[r.id] === "magnet" ? "prop-shake block" : fxS?.squash ? "crash-squash block" : r.statusFx.some((s) => s.key === "drunk") ? "drunk-sway block" : r.statusFx.some((s) => s.key === "tipsy") ? "tipsy-sway block" : "block"}>
+            {propViewI[r.id] === "balloon" && (
+              <span className="pointer-events-none absolute -top-10 left-1/2 z-30 -translate-x-1/2 whitespace-nowrap" aria-hidden>
+                <span className="text-[15px]">🎈</span><span className="text-[18px]">🎈</span><span className="text-[14px]">🎈</span>
+              </span>
+            )}
             {(() => {
               const sf = world.giftFx.sizeFx[r.id];
               const myScale = Math.max(1, cellScale + (sf === "big" ? 1 : sf === "small" ? -1 : 0));
@@ -6184,6 +8209,23 @@ const DiaryEntry = memo(function DiaryEntry({ e }: { e: LogEntry }) {
 
 type Memory = World["memories"][number];
 
+// Shown under a paged list while its next entries are being fetched
+// (or when that fetch failed, with a retry).
+function PagingStatus({ error, onRetry, what }: { error: boolean; onRetry: () => void; what: string }) {
+  return error ? (
+    <p className="mt-2 px-1 text-[12px] text-[var(--dim)]" role="alert">
+      {what}を読み込めなかった…
+      <button type="button" onClick={onRetry} className="ml-1 font-bold underline">
+        もう一度
+      </button>
+    </p>
+  ) : (
+    <p className="mt-2 px-1 text-[12px] text-[var(--dim)]" role="status">
+      {what}を読み込み中…
+    </p>
+  );
+}
+
 const MemoryCard = memo(function MemoryCard({ m, onDelete }: { m: Memory; onDelete?: (id: number) => void }) {
   const [confirming, setConfirming] = useState(false);
   // Sprites animate only while the card is on screen: an album of up to
@@ -6277,6 +8319,9 @@ const MemoryCard = memo(function MemoryCard({ m, onDelete }: { m: Memory; onDele
         <span className="absolute right-1.5 top-1.5 rounded-full bg-black/35 px-2 py-px text-[10px] font-bold text-white">
           {m.snapshot.weather === "snow" ? "❄ 雪" : m.snapshot.weather === "rain" ? "☔ 雨" : "☀ 晴れ"}
         </span>
+        {snap.imageUrl && (
+          <img src={snap.imageUrl} alt={m.title} className="absolute inset-0 h-full w-full object-cover" />
+        )}
       </div>
       <div className="p-3">
         <header className="flex items-baseline justify-between gap-2">
@@ -6337,6 +8382,39 @@ const COUNT_LABELS: { kind: string; label: string; icon: string }[] = [
   { kind: "found", label: "見つけた", icon: "🙈" },
 ];
 
+// A painting URL → base64 JPEG (at most 768px wide) for the server's
+// vision passes (verify / remeasure). Rejects when the image fails to
+// load; resolves "" when the canvas cannot encode. One copy shared by
+// the stage / interior verify drivers and the anchor remeasure.
+async function paintingToJpegBase64(url: string): Promise<string> {
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const im = new Image();
+    im.onload = () => resolve(im);
+    im.onerror = () => reject(new Error("painting load failed"));
+    im.src = url;
+  });
+  const scale = Math.min(1, 768 / Math.max(1, img.naturalWidth));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+  canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+  const cx = canvas.getContext("2d");
+  if (!cx) return "";
+  cx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL("image/jpeg", 0.85).split(",")[1] ?? "";
+}
+
+// One-shot scene events (touch bubble, gift poses, tantrum) are App
+// state keyed by Date.now() and outlive the scene that played them.
+// A scene mounting later (garden ⇄ tent ⇄ house) starts its "already
+// played" ref at the current key when that event is stale, so the
+// last bubble / pose / rampage is not replayed on every view switch;
+// an event from the last moment (a reply landing as the view flips)
+// still plays.
+const STALE_SCENE_EVENT_MS = 3000;
+function staleEventKey(ev: { key: number } | null | undefined): number {
+  return ev && Date.now() - ev.key > STALE_SCENE_EVENT_MS ? ev.key : 0;
+}
+
 // ------------------------------------------------------------ main app
 
 export function App() {
@@ -6359,6 +8437,25 @@ export function App() {
       /* storage unavailable: the toggle still works for this session */
     }
   }, [bubblesVisible]);
+  // Map-judgement overlay (debug): draws the garden layout's anchors,
+  // water keep-out and placement spots over the painting. Display-only
+  // and device-local like the bubbles preference; the toggle lives in
+  // the debug panel, the state lives here so the overlay survives
+  // closing the panel.
+  const [mapDebug, setMapDebug] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("hakoniwa-mapdebug") === "on";
+    } catch {
+      return false;
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem("hakoniwa-mapdebug", mapDebug ? "on" : "off");
+    } catch {
+      /* storage unavailable: the toggle still works for this session */
+    }
+  }, [mapDebug]);
   const [selected, setSelected] = useState<ResidentId>("mozuku");
   const [filter, setFilter] = useState("all");
   // The diary and the album grow without bound; show the newest few and
@@ -6435,13 +8532,31 @@ export function App() {
   const effArgs = virtual
     ? { localHour: virtual.getHours(), localDate: fmtDate(virtual) }
     : nowArgs();
-  const argsRef = useRef(effArgs);
-  argsRef.current = effArgs;
+  // The clock every action sends, read at CALL time: a value captured
+  // at the last render went stale in a tab left open (no refetch on
+  // focus, none while hidden), so the first tap after coming back sent
+  // yesterday's date / the previous hour and the server ran its tick —
+  // and saved its phase decisions — on the wrong clock. The virtual
+  // (fast-forward) clock is read through a ref for the same reason.
+  const virtualRef = useRef(virtual);
+  virtualRef.current = virtual;
+  const argsRef = useMemo(
+    () => ({
+      get current() {
+        const v = virtualRef.current;
+        return v ? { localHour: v.getHours(), localDate: fmtDate(v) } : nowArgs();
+      },
+    }),
+    [],
+  );
 
   const world = useQuery({
     queryKey: ["world", effArgs.localHour, effArgs.localDate],
-    queryFn: () => api.getWorld(effArgs),
-    refetchInterval: 60_000,
+    queryFn: () => api.getWorld(argsRef.current),
+    // pending: the server answered with the last finished world while a
+    // newer tick is still generating its dialogue — look again shortly
+    // instead of waiting a full minute for the new events.
+    refetchInterval: (q) => (q.state.data?.pending ? WORLD_PENDING_REPOLL_MS : 60_000),
     // The key carries the local hour: keep showing the previous hour's
     // world while the new one loads, so the garden never unmounts.
     placeholderData: keepPreviousData,
@@ -6467,6 +8582,32 @@ export function App() {
     onError: () => setPhotoMsg("写真を保存できなかった…もう一度試してみてね。"),
   });
 
+  // 今の場面のイラストを頼む: the same on-screen snapshot as the
+  // photo, but nothing is painted in-app — the server files the
+  // scene in the diary as an イラスト依頼 (kind "illustrate") and
+  // もづく draws it separately, with the canon references in hand.
+  const illustrate = useMutation({
+    mutationFn: async () => {
+      const snap = photoSceneRef.current;
+      return await api.illustrateScene({
+        localHour: effArgs.localHour,
+        localDate: effArgs.localDate,
+        localMinute: virtual ? virtual.getMinutes() : new Date().getMinutes(),
+        view: snap?.view ?? "garden",
+        scene: snap?.figures ?? [],
+      });
+    },
+    onSuccess: (res) => {
+      setPhotoMsg(
+        res.already
+          ? "🎨 その場面はさっき頼んだばかりだよ（記録にあるよ）"
+          : `🎨 イラストを頼んだよ！場面を記録に残したから、もづくが正本つきで描くね：「${res.entry.title}」`,
+      );
+      invalidate();
+    },
+    onError: () => setPhotoMsg("イラストを頼めなかった…もう一度試してみてね。"),
+  });
+
   const deleteMemory = useMutation({
     mutationFn: async (id: number) => await api.deleteMemory({ id }),
     onSuccess: () => invalidate(),
@@ -6479,14 +8620,26 @@ export function App() {
   // explicitly confirmed button (the server also requires confirm).
   const [departConfirm, setDepartConfirm] = useState(false);
   const [departMsg, setDepartMsg] = useState("");
+  // 行き先のテーマ: chosen at every departure （森の土地 / 海辺の入江 / 砂漠とオアシスの土地）.
+  const [departTheme, setDepartTheme] = useState<LandThemeKey>("forest");
   const depart = useMutation({
-    mutationFn: async () => await api.startKaitaku({ confirm: true, ...argsRef.current }),
+    mutationFn: async (theme: LandThemeKey) => await api.startKaitaku({ confirm: true, theme, ...argsRef.current }),
     onSuccess: (res) => {
       setDepartConfirm(false);
       setDepartMsg(
-        res.started
-          ? "新しい土地に着いたよ！開拓1日目のはじまり。前の庭はアルバムの「前の庭」から見返せるよ。"
-          : "まだ旅立てないみたい（工事が全部終わってからだよ）。",
+        res.departing
+          ? res.theme === "seaside"
+            ? "旅立ちの支度をはじめたよ。海辺の入江の絵ができあがったら、みんなで出発するね。それまでは今の土地でいつも通り暮らせるよ。"
+            : res.theme === "desert"
+              ? "旅立ちの支度をはじめたよ。砂漠とオアシスの土地の絵ができあがったら、みんなで出発するね。それまでは今の土地でいつも通り暮らせるよ。"
+              : "旅立ちの支度をはじめたよ。新しい土地の絵ができあがったら、みんなで出発するね。それまでは今の場所でいつも通り暮らせるよ。"
+          : res.started
+            ? res.theme === "seaside"
+              ? "海辺の入江に着いたよ！開拓1日目のはじまり。最後の工事は灯台だよ。前の土地はアルバムの「前の庭」から見返せるよ。"
+              : res.theme === "desert"
+                ? "砂漠とオアシスの土地に着いたよ！開拓1日目のはじまり。最後の工事は星の塔だよ。前の土地はアルバムの「前の庭」から見返せるよ。"
+                : "新しい土地に着いたよ！開拓1日目のはじまり。前の庭はアルバムの「前の庭」から見返せるよ。"
+            : "まだ旅立てないみたい（工事が全部終わってからだよ）。",
       );
       invalidate();
     },
@@ -6497,6 +8650,14 @@ export function App() {
     mutationFn: async (index: number) => await api.chooseBuildDesign({ index, ...argsRef.current }),
     onSuccess: () => invalidate(),
     onError: () => setPhotoMsg("設計案を選べなかった…もう一度試してみてね。"),
+  });
+
+  // 暮らしの工事: adopt one of the residents' proposals on a
+  // completed land; it becomes the current work.
+  const adoptLife = useMutation({
+    mutationFn: async (index: number) => await api.adoptLifeProposal({ index, ...argsRef.current }),
+    onSuccess: () => invalidate(),
+    onError: () => setPhotoMsg("工事の提案を選べなかった…もう一度試してみてね。"),
   });
 
   // Interior remodel （模様替え）: open the residents' design meeting
@@ -6532,6 +8693,29 @@ export function App() {
       invalidate();
     },
     onError: () => setRemodelMsg("案を選べなかった…もう一度試してみてね。"),
+  });
+
+  // 背景の描き直し: queue a repaint of the current stage's painting.
+  // The server keeps the current painting on screen until the new
+  // candidate is generated, verified, adopted and anchor-measured
+  // (the painting driver below runs that cycle off bgPending, like
+  // every other painting job); a failed repaint leaves it untouched.
+  const [redrawNote, setRedrawNote] = useState("");
+  const [redrawMsg, setRedrawMsg] = useState("");
+  const redrawPainting = useMutation({
+    mutationFn: async (note: string) => await api.requestStageRepaint({ note: note || undefined }),
+    onSuccess: (res) => {
+      setRedrawMsg(
+        res.status === "queued"
+          ? "描き直しをはじめたよ。新しい絵ができて、検品と位置合わせが終わるまでは今の絵のままだよ。"
+          : res.status === "already"
+            ? "もう描き直しているよ。終わるまで今の絵のままで待っててね。"
+            : "いま別の絵を描いている最中だから、終わってからもう一度押してね。",
+      );
+      if (res.status === "queued") setRedrawNote("");
+      invalidate();
+    },
+    onError: () => setRedrawMsg("描き直しをはじめられなかった…もう一度試してみてね。"),
   });
 
   const talk = useMutation({
@@ -6630,6 +8814,10 @@ export function App() {
   // scene holding that resident plays the outburst — a stomp flails
   // on the spot, a rampage tears around the place.
   const [tantrumFx, setTantrumFx] = useState<{ id: string; kind: "stomp" | "rampage"; key: number } | null>(null);
+  // The latest debug prop gag （風船／磁石／バケツ）: the scene
+  // holding that resident plays it (float away / stuck fast / blind
+  // bumble), exactly like the tantrum hand-off.
+  const [propFx, setPropFx] = useState<PropFxEvent>(null);
   const touch = useMutation({
     mutationFn: async (v: { id: string; kind: TouchKind; nearId?: string; thrownOut?: boolean }) =>
       await api.touchCharacter({
@@ -6664,6 +8852,34 @@ export function App() {
   // A resident thrown out of the tent / house lands in the garden:
   // follow them there so the landing is what the viewer sees.
   const handleThrownOut = useCallback(() => setView("garden"), []);
+
+  // Held-over-the-fire spans: the Garden reports them as the held
+  // resident crosses the bonfire anchor; the server heats the body
+  // and settles the sulk streak from the opening instant. The
+  // opening settlement's cry comes back in the response and is
+  // shown as a touch bubble, like any touch reaction line.
+  const fireHold = useMutation({
+    mutationFn: async (v: { id: string; over: boolean }) =>
+      await api.reportFireHold({
+        characterId: v.id as ResidentId,
+        over: v.over,
+        ...argsRef.current,
+      }),
+    onSuccess: (res, v) => {
+      if (v.over && res.line) {
+        setTouchLine({ speaker: v.id, text: res.line, key: Date.now() });
+      }
+      invalidate();
+    },
+    onError: () => {
+      /* a lost report only loses the heat for that span */
+    },
+  });
+  const fireHoldMutate = fireHold.mutate;
+  const handleFireHold = useCallback(
+    (id: string, over: boolean) => fireHoldMutate({ id, over }),
+    [fireHoldMutate],
+  );
 
   // Farm tending: watering / harvesting returns a resident's line, shown
   // as a caption chip over the garden.
@@ -6757,6 +8973,43 @@ export function App() {
   const handleSelectResident = useCallback((id: string) => setSelected(id as ResidentId), []);
   const handleEnterTent = useCallback(() => setView("tent"), []);
 
+  // おうちボタン: ONE resident goes home per press, from the button
+  // inside that resident's character page （みんなじゃなくて
+  // 一人ずつ） — an awake resident walks in themselves, a sleeper or
+  // a collapsed one is carried home still asleep (by a friend, who
+  // only helps and keeps their own place, or by せんせい when
+  // nobody is up). The server claims the move in state; the Garden
+  // stages the getting there from the response, so where everyone
+  // was when the button was pressed travels with the mutation (the
+  // carrier may need to emerge from a door).
+  const [homeFx, setHomeFx] = useState<HomeFxEvent>(null);
+  const [homeMsg, setHomeMsg] = useState("");
+  useEffect(() => {
+    if (!homeMsg) return;
+    const t = setTimeout(() => setHomeMsg(""), 12000);
+    return () => clearTimeout(t);
+  }, [homeMsg]);
+  const goHome = useMutation({
+    mutationFn: async (vars: { id: ResidentId; fromLoc: Record<string, string> }) => ({
+      res: await api.goHome({ characterId: vars.id, ...argsRef.current }),
+      fromLoc: vars.fromLoc,
+    }),
+    onSuccess: ({ res, fromLoc }) => {
+      setHomeMsg(res.message);
+      if (res.dest && (res.walked.length > 0 || res.carried.length > 0)) {
+        setHomeFx({
+          key: Date.now(),
+          dest: res.dest,
+          walked: res.walked,
+          carried: res.carried,
+          fromLoc,
+        });
+      }
+      invalidate();
+    },
+    onError: () => setHomeMsg("おうちへの合図が届かなかった…もう一度押してみてね。"),
+  });
+
   const data = world.data;
   const sel = data?.residents.find((r) => r.id === selected);
   const selChar = CHAR[selected];
@@ -6773,33 +9026,31 @@ export function App() {
   // pending forever. Now it unlatches and retries with a growing
   // delay (a handful of times per page session), so a pending
   // painting completes on its own while the page is open.
-  const [paintRetry, setPaintRetry] = useState(0);
+  //
+  // The stage and interior drivers each keep their OWN retry counter:
+  // a shared one let an interior retry re-run the stage effect, whose
+  // cleanup cancelled an in-flight stage cycle and left it latched.
+  //
+  // These drivers (and the anchor remeasure below) call owner-only
+  // actions, so they stay quiet for a viewer known not to be the owner;
+  // a viewer with no context (public link) still gets a harmless
+  // "none" / "skipped" answer from the server.
+  const viewerNotOwner = spaceViewer !== null && spaceViewer.you.owner === false;
+  const [paintRetryStage, setPaintRetryStage] = useState(0);
+  const [paintRetrySlot, setPaintRetrySlot] = useState(0);
   const paintingStageRef = useRef<number | null>(null);
   const paintingStageRetriesRef = useRef<{ stage: number; count: number }>({ stage: -1, count: 0 });
   useEffect(() => {
     const pending = data?.build.bgPending ?? null;
-    if (pending == null || paintingStageRef.current === pending) return;
+    if (viewerNotOwner || pending == null || paintingStageRef.current === pending) return;
     paintingStageRef.current = pending;
     let cancelled = false;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     (async () => {
-      const verifyCandidate = async (url: string, stage: number): Promise<string> => {
-        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-          const im = new Image();
-          im.onload = () => resolve(im);
-          im.onerror = () => reject(new Error("painting load failed"));
-          im.src = url;
-        });
-        const scale = Math.min(1, 768 / Math.max(1, img.naturalWidth));
-        const canvas = document.createElement("canvas");
-        canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
-        canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
-        const cx = canvas.getContext("2d");
-        if (!cx) return "none";
-        cx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        const dataBase64 = (canvas.toDataURL("image/jpeg", 0.85).split(",")[1]) ?? "";
+      const verifyCandidate = async (url: string, stage: number, key: string | undefined): Promise<string> => {
+        const dataBase64 = await paintingToJpegBase64(url);
         if (!dataBase64) return "none";
-        const ver = await api.verifyStagePainting({ stage, image: { dataBase64, mimeType: "image/jpeg" } });
+        const ver = await api.verifyStagePainting({ stage, key, image: { dataBase64, mimeType: "image/jpeg" } });
         return ver.status;
       };
       let resolved = false;
@@ -6808,12 +9059,18 @@ export function App() {
           const gen = await api.generateStagePainting({});
           if (cancelled) return;
           if (gen.status !== "candidate" || !gen.url || gen.stage == null) break;
-          const status = await verifyCandidate(gen.url, gen.stage);
+          const status = await verifyCandidate(gen.url, gen.stage, gen.key ?? undefined);
           if (cancelled) return;
-          if (status === "adopted" || status === "failed") {
+          if (status === "adopted") {
             resolved = true;
             break;
           }
+          // A "failed" verdict on a stage a transition is waiting on
+          // （移行ゲート） is not the end: the server keeps the job
+          // pending behind a cooldown, so leave this unresolved and
+          // let the retry below come back for it. (For an ordinary
+          // stage the server clears the pending slot on failure, and
+          // the re-run then simply finds nothing to do.)
           if (status !== "rejected") break;
         }
       } catch {
@@ -6825,12 +9082,16 @@ export function App() {
           invalidate();
           if (!resolved) {
             const retries = paintingStageRetriesRef.current.stage === pending ? paintingStageRetriesRef.current.count : 0;
-            if (retries < 5) {
+            if (retries < 40) {
               paintingStageRetriesRef.current = { stage: pending, count: retries + 1 };
+              // Quick retries at first; a gate-critical painting
+              // that gave up sits out a server cooldown of a few
+              // minutes, so later retries space themselves out.
+              const delay = retries < 5 ? 20000 + retries * 20000 : 180000;
               retryTimer = setTimeout(() => {
                 if (paintingStageRef.current === pending) paintingStageRef.current = null;
-                setPaintRetry((n) => n + 1);
-              }, 20000 + retries * 20000);
+                setPaintRetryStage((n) => n + 1);
+              }, delay);
             }
           } else {
             paintingStageRetriesRef.current = { stage: pending, count: 0 };
@@ -6843,7 +9104,59 @@ export function App() {
       if (retryTimer) clearTimeout(retryTimer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data?.build.bgPending, paintRetry]);
+  }, [data?.build.bgPending, paintRetryStage, viewerNotOwner]);
+
+  // Painting anchors re-derivation: when a painting has no layout
+  // measured on IT (the measurement failed at adoption, or the
+  // anchors belonged to a painting it replaced) or is missing the
+  // farm beds it should show, the server lists it in bgMeasureGids
+  // (global stage id + URL) and the farm chips / spots would sit on
+  // the built-in layout instead of the picture. The list also covers
+  // paintings a stage transition is waiting on （移行ゲート）: the
+  // gate opens only once their anchors are measured. Measure each
+  // listed painting once per painting URL per page session (the
+  // server caps attempts too).
+  // A `recovery` entry is the slow automatic retry for a painting
+  // whose attempt budget is spent but whose anchors are still
+  // unbound: the server lists it only once its cooldown (30 min)
+  // has passed, so the latch keys it by the recovery attempt count
+  // — each newly due attempt fires once, and the server re-checks
+  // due-ness (and books the attempt) before measuring anyway.
+  const remeasuredRef = useRef<Set<string>>(new Set());
+  const measureTargets = data?.build.bgMeasureGids ?? [];
+  const measureLatchKey = (t: { gid: number; url: string; recovery: boolean; recoveryTry: number }): string =>
+    t.recovery ? `${t.gid}|${t.url}|rec${t.recoveryTry}` : `${t.gid}|${t.url}`;
+  const measureKey = measureTargets.map((t) => measureLatchKey(t)).join(",");
+  useEffect(() => {
+    if (viewerNotOwner || measureTargets.length === 0) return;
+    const todo = measureTargets.filter((t) => !remeasuredRef.current.has(measureLatchKey(t)));
+    if (todo.length === 0) return;
+    for (const t of todo) remeasuredRef.current.add(measureLatchKey(t));
+    let cancelled = false;
+    (async () => {
+      let any = false;
+      for (const t of todo) {
+        try {
+          const dataBase64 = await paintingToJpegBase64(t.url);
+          if (!dataBase64 || cancelled) continue;
+          const res = await api.remeasureStageAnchors({
+            stage: t.gid,
+            url: t.url,
+            image: { dataBase64, mimeType: "image/jpeg" },
+            ...(t.recovery ? { recovery: true, localDate: argsRef.current.localDate } : {}),
+          });
+          if (res.status === "measured") any = true;
+        } catch {
+          // Best effort: the built-in layout stays until the next load.
+        }
+      }
+      if (!cancelled && any) invalidate();
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [measureKey, viewerNotOwner]);
 
   // Interior paintings: the same generate → vision-verify cycle for
   // a furnishing slot whose level just rose (or whose remodel design
@@ -6855,26 +9168,13 @@ export function App() {
   const paintingSlotRetriesRef = useRef<{ slot: string; count: number }>({ slot: "", count: 0 });
   useEffect(() => {
     const pending = data?.interiors.pendingSlot ?? null;
-    if (pending == null || paintingSlotRef.current === pending) return;
+    if (viewerNotOwner || pending == null || paintingSlotRef.current === pending) return;
     paintingSlotRef.current = pending;
     let cancelled = false;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     (async () => {
       const verifyCandidate = async (url: string, slot: string): Promise<string> => {
-        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-          const im = new Image();
-          im.onload = () => resolve(im);
-          im.onerror = () => reject(new Error("painting load failed"));
-          im.src = url;
-        });
-        const scale = Math.min(1, 768 / Math.max(1, img.naturalWidth));
-        const canvas = document.createElement("canvas");
-        canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
-        canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
-        const cx = canvas.getContext("2d");
-        if (!cx) return "none";
-        cx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        const dataBase64 = (canvas.toDataURL("image/jpeg", 0.85).split(",")[1]) ?? "";
+        const dataBase64 = await paintingToJpegBase64(url);
         if (!dataBase64) return "none";
         const ver = await api.verifyInteriorPainting({ slot, image: { dataBase64, mimeType: "image/jpeg" }, ...argsRef.current });
         return ver.status;
@@ -6906,7 +9206,7 @@ export function App() {
               paintingSlotRetriesRef.current = { slot: pending, count: retries + 1 };
               retryTimer = setTimeout(() => {
                 if (paintingSlotRef.current === pending) paintingSlotRef.current = null;
-                setPaintRetry((n) => n + 1);
+                setPaintRetrySlot((n) => n + 1);
               }, 20000 + retries * 20000);
             }
           } else {
@@ -6920,7 +9220,7 @@ export function App() {
       if (retryTimer) clearTimeout(retryTimer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data?.interiors.pendingSlot, paintRetry]);
+  }, [data?.interiors.pendingSlot, paintRetrySlot, viewerNotOwner]);
   // Stable across renders while the residents list is unchanged, so it
   // doesn't defeat the Garden's memo.
   const residentsForHidden = data?.residents;
@@ -6931,12 +9231,60 @@ export function App() {
   const selGifts = data?.gifts.filter((g) => g.characterId === selected) ?? [];
   const selAff = (data?.affinities ?? []).filter((a) => a.a === selected || a.b === selected);
 
-  const filteredLog = useMemo(() => {
+  // Diary paging （記録）: getWorld sends the first page in full plus
+  // the id + kind of the whole newest-40 window (logIndex), so the
+  // filter, the counts and the "more" button work on the same 40 as
+  // before. Entries past the first page are fetched with getLogEntries
+  // only while they are shown, and re-fetched with every world refresh
+  // (the key carries dataUpdatedAt) so they stay as fresh as the rest.
+  const filteredIndex = useMemo(() => {
     if (!data) return [];
     const f = FILTERS.find((x) => x.key === filter);
-    if (!f || !f.kinds) return data.log;
-    return data.log.filter((e) => f.kinds?.includes(e.kind));
+    if (!f || !f.kinds) return data.logIndex;
+    return data.logIndex.filter((e) => f.kinds?.includes(e.kind));
   }, [data, filter]);
+  const headLog = useMemo(() => new Map((data?.log ?? []).map((e) => [e.id, e] as const)), [data]);
+  const missingLogIds = useMemo(
+    () => filteredIndex.slice(0, logShown).map((e) => e.id).filter((id) => !headLog.has(id)),
+    [filteredIndex, logShown, headLog],
+  );
+  const extraLog = useQuery({
+    queryKey: ["logEntries", missingLogIds.join(","), world.dataUpdatedAt],
+    queryFn: () => api.getLogEntries({ ids: missingLogIds }),
+    enabled: missingLogIds.length > 0,
+    placeholderData: keepPreviousData,
+  });
+  const shownLog = useMemo(() => {
+    const extra = new Map((extraLog.data?.entries ?? []).map((e) => [e.id, e] as const));
+    return filteredIndex
+      .slice(0, logShown)
+      .map((x) => headLog.get(x.id) ?? extra.get(x.id))
+      .filter((e): e is LogEntry => !!e);
+  }, [filteredIndex, logShown, headLog, extraLog.data]);
+  const logLoading = shownLog.length < Math.min(logShown, filteredIndex.length);
+
+  // Album paging （思い出アルバム）: the same shape — the first page of
+  // cards in full, every card id in order, the rest via getAlbumCards.
+  const albumIds = data?.albumIds;
+  const headAlbum = useMemo(() => new Map((data?.memories ?? []).map((m) => [m.id, m] as const)), [data]);
+  const missingAlbumIds = useMemo(
+    () => (albumIds ?? []).slice(0, albumShown).filter((id) => !headAlbum.has(id)),
+    [albumIds, albumShown, headAlbum],
+  );
+  const extraAlbum = useQuery({
+    queryKey: ["albumCards", missingAlbumIds.join(","), world.dataUpdatedAt],
+    queryFn: () => api.getAlbumCards({ ids: missingAlbumIds }),
+    enabled: missingAlbumIds.length > 0,
+    placeholderData: keepPreviousData,
+  });
+  const shownAlbum = useMemo(() => {
+    const extra = new Map((extraAlbum.data?.cards ?? []).map((m) => [m.id, m] as const));
+    return (albumIds ?? [])
+      .slice(0, albumShown)
+      .map((id) => headAlbum.get(id) ?? extra.get(id))
+      .filter((m): m is Memory => !!m);
+  }, [albumIds, albumShown, headAlbum, extraAlbum.data]);
+  const albumLoading = shownAlbum.length < Math.min(albumShown, albumIds?.length ?? 0);
 
   return (
     <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
@@ -6946,6 +9294,12 @@ export function App() {
           <div className="shrink-0">
             <h1 className="font-display whitespace-nowrap text-2xl font-black leading-tight">なれはての箱庭</h1>
             <p className="text-[13px] text-[var(--dim)]">5人のちびたちの、小さな暮らしをのぞく場所。</p>
+            {data && (
+              <p className="mt-0.5 text-[12px] font-bold text-[var(--dim)]">
+                <span aria-hidden>{data.garden.season === "spring" ? "🌸" : data.garden.season === "summer" ? "🌻" : data.garden.season === "autumn" ? "🍂" : "❄️"}</span>{" "}
+                庭の暦：{data.garden.month}月{data.garden.day}日・{data.garden.seasonLabel}
+              </p>
+            )}
           </div>
           <div className="flex min-w-0 flex-wrap justify-end gap-2">
             <button
@@ -7002,7 +9356,7 @@ export function App() {
         {data && sel && selChar && (
           <>
             {/* scene switch: garden / inside the house */}
-            <div className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1.5 px-1" role="group" aria-label="見る場所">
+            <div id="scene-switch" className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1.5 px-1 scroll-mt-3" role="group" aria-label="見る場所">
               <button
                 type="button"
                 aria-pressed={view === "garden"}
@@ -7047,18 +9401,32 @@ export function App() {
               >
                 {photo.isPending ? "📷 現像中…" : "📷 写真を撮る"}
               </button>
+              <button
+                type="button"
+                onClick={() => illustrate.mutate()}
+                disabled={illustrate.isPending}
+                aria-label="今の場面のイラストをもづくに頼む（場面を記録に残す）"
+                className="font-display shrink-0 whitespace-nowrap rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-[13px] font-bold shadow-sm disabled:opacity-50"
+              >
+                {illustrate.isPending ? "🎨 頼んでるよ…" : "🎨 イラストを頼む"}
+              </button>
             </div>
 
             {view === "indoor" && data.build.unlocked.includes("house") ? (
-              <MemoIndoorScene key="house" world={data} selected={selected} onSelect={handleSelectResident} onTouch={handleTouch} onThrownOut={handleThrownOut} touchLine={touchLine} bubblesVisible={bubblesVisible} photoSceneRef={photoSceneRef} giftPoses={giftPoses} tantrumFx={tantrumFx} />
+              <MemoIndoorScene key="house" world={data} selected={selected} onSelect={handleSelectResident} onTouch={handleTouch} onThrownOut={handleThrownOut} touchLine={touchLine} bubblesVisible={bubblesVisible} photoSceneRef={photoSceneRef} giftPoses={giftPoses} tantrumFx={tantrumFx} propFx={propFx} />
             ) : view === "tent" && data.build.unlocked.includes("bonfire") ? (
-              <MemoIndoorScene key="tent" variant="tent" world={data} selected={selected} onSelect={handleSelectResident} onTouch={handleTouch} onThrownOut={handleThrownOut} touchLine={touchLine} bubblesVisible={bubblesVisible} photoSceneRef={photoSceneRef} giftPoses={giftPoses} tantrumFx={tantrumFx} />
+              <MemoIndoorScene key="tent" variant="tent" world={data} selected={selected} onSelect={handleSelectResident} onTouch={handleTouch} onThrownOut={handleThrownOut} touchLine={touchLine} bubblesVisible={bubblesVisible} photoSceneRef={photoSceneRef} giftPoses={giftPoses} tantrumFx={tantrumFx} propFx={propFx} />
             ) : (
-              <MemoGarden world={data} selected={selected} onSelect={handleSelectResident} onTouch={handleTouch} touchLine={touchLine} onTendFarm={handleTendFarm} farmLine={farmLine} onPickLostItem={handlePickLostItem} lostLine={lostLine} onTowerForm={handleTowerForm} onTowerCollapse={handleTowerCollapse} onBuildCheer={handleBuildCheer} onEnterTent={handleEnterTent} bubblesVisible={bubblesVisible} hiddenIds={gardenHiddenIds} photoSceneRef={photoSceneRef} giftPoses={giftPoses} tantrumFx={tantrumFx} />
+              <MemoGarden world={data} selected={selected} onSelect={handleSelectResident} onTouch={handleTouch} onFireHold={handleFireHold} touchLine={touchLine} onTendFarm={handleTendFarm} farmLine={farmLine} onPickLostItem={handlePickLostItem} lostLine={lostLine} onTowerForm={handleTowerForm} onTowerCollapse={handleTowerCollapse} onBuildCheer={handleBuildCheer} onEnterTent={handleEnterTent} bubblesVisible={bubblesVisible} showMapDebug={mapDebug} hiddenIds={gardenHiddenIds} photoSceneRef={photoSceneRef} giftPoses={giftPoses} tantrumFx={tantrumFx} propFx={propFx} homeFx={homeFx} />
             )}
             {photoMsg && (
               <p role="status" className="mt-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[12px] font-bold shadow-sm">
                 {photoMsg}
+              </p>
+            )}
+            {homeMsg && (
+              <p role="status" className="mt-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-[12px] font-bold text-amber-900 shadow-sm dark:border-amber-700 dark:bg-amber-900/30 dark:text-amber-100">
+                {homeMsg}
               </p>
             )}
 
@@ -7067,7 +9435,7 @@ export function App() {
               {([
                 { key: "people", icon: "👥", label: "みんな", badge: 0 },
                 { key: "build", icon: data.kaitaku.active ? "⛏️" : "🏗️", label: data.kaitaku.active ? "開拓" : "庭づくり", badge: 0 },
-                { key: "log", icon: "📖", label: "記録", badge: data.letters.filter((l) => l.unreplied).length },
+                { key: "log", icon: "📖", label: "記録", badge: data.lettersUnreplied },
                 { key: "book", icon: "🖼️", label: "図鑑", badge: 0 },
               ] as { key: MainTab; icon: string; label: string; badge: number }[]).map((t) => (
                 <button
@@ -7180,7 +9548,7 @@ export function App() {
             <section aria-label={data.kaitaku.active ? "開拓の進捗" : "庭づくりの進捗"} className="mt-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 shadow-sm">
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
                 <span className="font-display text-[13px] font-black">
-                  {data.kaitaku.active ? `🏕️ 開拓 ${data.kaitaku.day}日目${data.kaitaku.cycle > 1 ? `（${data.kaitaku.cycle}つ目の土地）` : ""}` : "🏗️ 庭づくり"}
+                  {data.kaitaku.active ? `${themeUi(data.kaitaku.theme).emoji} 開拓 ${data.kaitaku.day}日目・${themeUi(data.kaitaku.theme).name}${data.kaitaku.cycle > 1 ? `（${data.kaitaku.cycle}つ目の土地）` : ""}` : "🏗️ 庭づくり"}
                 </span>
                 {data.build.current ? (
                   <>
@@ -7203,6 +9571,27 @@ export function App() {
                       📣 工事を応援する
                     </button>
                   </>
+                ) : data.kaitaku.life.current ? (
+                  <>
+                    <span className="text-[13px] font-bold">
+                      🏡 {data.kaitaku.life.current.emoji} {data.kaitaku.life.current.name}
+                      <span className="ml-1 text-[11px] font-normal text-[var(--dim)]">{data.kaitaku.life.current.desc}</span>
+                    </span>
+                    <span className="flex min-w-28 flex-1 items-center gap-2">
+                      <span className="h-2 flex-1 overflow-hidden rounded-full bg-black/10 dark:bg-white/15" role="progressbar" aria-valuenow={data.kaitaku.life.current.progress} aria-valuemin={0} aria-valuemax={100} aria-label={`${data.kaitaku.life.current.name}の進捗`}>
+                        <span className="block h-full rounded-full bg-amber-500 transition-all duration-700" style={{ width: `${data.kaitaku.life.current.progress}%` }} />
+                      </span>
+                      <span className="text-[12px] font-bold tabular-nums">{data.kaitaku.life.current.progress}%</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleBuildCheer}
+                      disabled={cheer.isPending}
+                      className="font-display rounded-full bg-amber-500 px-3 py-1.5 text-[12px] font-black text-white shadow-sm disabled:opacity-50"
+                    >
+                      📣 工事を応援する
+                    </button>
+                  </>
                 ) : (
                   <span className="text-[13px] font-bold">
                     {data.kaitaku.active
@@ -7211,8 +9600,27 @@ export function App() {
                   </span>
                 )}
               </div>
+              {data.kaitaku.house && data.build.current?.key === "cabin" && (
+                <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                  <span className="text-[11px] font-bold text-[var(--dim)]">
+                    🏠 おうち開発 {data.kaitaku.house.stage}/{data.kaitaku.house.total}段階
+                  </span>
+                  {data.kaitaku.house.stages.map((s, i) => {
+                    const hs = data.kaitaku.house?.stage ?? 0;
+                    return (
+                      <span
+                        key={s.name}
+                        className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${i < hs ? "bg-[var(--accent-soft)] text-[var(--accent)]" : i === hs ? "bg-amber-100 text-amber-900 dark:bg-amber-900/40 dark:text-amber-100" : "bg-[var(--surface2)] text-[var(--dim)]"}`}
+                      >
+                        {i < hs ? "✓ " : i === hs ? "🏗️ " : ""}{s.emoji} {s.name}
+                      </span>
+                    );
+                  })}
+                  <span className="text-[11px] text-[var(--dim)]">おうちは3段階で少しずつ育つよ（進捗バーは今の段階のもの）</span>
+                </div>
+              )}
               <div className="mt-1.5 flex flex-wrap gap-1">
-                {(data.kaitaku.active ? KAITAKU_LIST : BUILD_LIST).map((p, i) => (
+                {(data.kaitaku.active ? PROJECT_LIST_BY_THEME[data.kaitaku.theme] : BUILD_LIST).map((p, i) => (
                   <span
                     key={p.key}
                     className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${i < data.build.stage ? "bg-[var(--accent-soft)] text-[var(--accent)]" : i === data.build.stage ? "bg-amber-100 text-amber-900 dark:bg-amber-900/40 dark:text-amber-100" : "bg-[var(--surface2)] text-[var(--dim)]"}`}
@@ -7224,7 +9632,7 @@ export function App() {
               {Object.keys(data.build.designs).length > 0 && (
                 <p className="mt-1.5 text-[11px] text-[var(--dim)]">
                   完成した設計：
-                  {(data.kaitaku.active ? KAITAKU_LIST : BUILD_LIST).map((p, i) => {
+                  {(data.kaitaku.active ? PROJECT_LIST_BY_THEME[data.kaitaku.theme] : BUILD_LIST).map((p, i) => {
                     const d = data.build.designs[String(i)];
                     if (!d || i >= data.build.stage) return null;
                     const pc = CHAR[d.proposer];
@@ -7274,17 +9682,118 @@ export function App() {
                   </p>
                 </div>
               )}
+              {!data.build.current && data.kaitaku.active && (
+                <div className="mt-2 rounded-xl bg-[var(--surface2)] px-2.5 py-2">
+                  <p className="font-display text-[12px] font-black">🏡 暮らしの工事</p>
+                  {data.kaitaku.life.current ? (
+                    <p className="mt-1 text-[12px]">
+                      いま作っているのは
+                      <span className="font-bold">{data.kaitaku.life.current.emoji} {data.kaitaku.life.current.name}</span>
+                      （{CHAR[data.kaitaku.life.current.proposer]?.name ?? data.kaitaku.life.current.proposer}案）— {data.kaitaku.life.current.desc}。素材を集めて、みんなで少しずつ作っているよ。
+                    </p>
+                  ) : data.kaitaku.life.proposals.length > 0 ? (
+                    <p className="mt-1 text-[12px]">住民たちから、新しい工事の提案が来ているよ。どれか1つを選ぶと、工事が始まるよ。</p>
+                  ) : (
+                    <p className="mt-1 text-[12px]">開拓は終わったけど、暮らしは続くよ。しばらくすると、住民の誰かが「次はこれを作りたい」と提案してくれるよ。</p>
+                  )}
+                  {data.kaitaku.life.proposals.length > 0 && (
+                    <div className="mt-1.5 grid gap-1.5 sm:grid-cols-3">
+                      {data.kaitaku.life.proposals.map((p, i) => {
+                        const pc = CHAR[p.proposer];
+                        return (
+                          <div key={p.key} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5">
+                            <p className="text-[12px] font-bold">
+                              {p.emoji} {p.name}
+                              <span className="ml-1 text-[11px] font-normal" style={{ color: pc?.ink }}>{pc?.name ?? p.proposer}案</span>
+                            </p>
+                            <p className="mt-0.5 text-[11px] leading-snug text-[var(--dim)]">{p.desc}</p>
+                            <p className="mt-0.5 text-[11px] tabular-nums text-[var(--dim)]">
+                              {p.needs.map((n) => `${MATERIAL_UI[n.key]?.emoji ?? ""}${MATERIAL_UI[n.key]?.label ?? n.key} ${n.need}`).join("・")}
+                            </p>
+                            <button
+                              type="button"
+                              disabled={adoptLife.isPending || !!data.kaitaku.life.current}
+                              onClick={() => adoptLife.mutate(i)}
+                              aria-label={`${p.name}の工事を始める`}
+                              className="font-display mt-1 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-bold shadow-sm disabled:opacity-50"
+                            >
+                              この工事にする
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {data.kaitaku.life.current && data.kaitaku.life.proposals.length > 0 && (
+                    <p className="mt-1 text-[11px] text-[var(--dim)]">ほかの提案は、いまの工事が終わってから選べるよ。</p>
+                  )}
+                  {data.kaitaku.life.done.length > 0 && (
+                    <p className="mt-1.5 flex flex-wrap items-center gap-1">
+                      <span className="text-[11px] font-bold text-[var(--dim)]">この土地の施設：</span>
+                      {data.kaitaku.life.done.map((d) => (
+                        <span key={d.key} className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-bold text-[var(--accent)]">✓ {d.emoji} {d.name}</span>
+                      ))}
+                    </p>
+                  )}
+                </div>
+              )}
               {data.build.bgPending != null && (
                 <p role="status" className="mt-1.5 text-[11px] font-bold text-[var(--dim)]">
-                  🎨 {data.kaitaku.active && data.build.stage === 0 ? "新しい土地の絵を描いています…" : "完成した姿の絵を描き直しています…"}（少し時間がかかります）
+                  🎨 {data.build.bgRedrawing
+                    ? `今の土地の絵を描き直しています…${data.build.bgRedrawNote ? `（注文：${data.build.bgRedrawNote}）` : ""}できあがって検品と位置合わせが終わるまでは、今の絵のままだよ`
+                    : data.kaitaku.active && data.build.stage === 0 ? "新しい土地の絵を描いています…" : "完成した姿の絵を描き直しています…"}（少し時間がかかります）
                 </p>
               )}
+              {/* 背景の描き直し: repaint the current stage's painting.
+                  Until the new painting is adopted + anchor-measured,
+                  the current one stays — never a placeholder. */}
+              <div className="mt-2 rounded-xl bg-[var(--surface2)] px-2.5 py-2">
+                <p className="font-display text-[12px] font-black">🎨 背景の絵を描き直す</p>
+                <p className="mt-0.5 text-[11px] leading-snug text-[var(--dim)]">
+                  今の土地の絵が気に入らないときは描き直せるよ。新しい絵ができて、建物が全部残っているか検品して、位置合わせが終わるまでは今の絵のまま。注文は一言だけ付けられるよ（例：水の面積を狭く／砂浜を広く）。
+                </p>
+                {data.build.bgRedrawFailed && data.build.bgPending == null && (
+                  <p className="mt-1 text-[11px] font-bold text-[var(--dim)]">
+                    ⚠ 前回の描き直しは検品で見送りになったので、今の絵のままになっているよ。もう一度試せるよ。
+                  </p>
+                )}
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                  <label className="sr-only" htmlFor="redraw-note">描き直しの注文（一言・任意）</label>
+                  <input
+                    id="redraw-note"
+                    type="text"
+                    {...FIELDS.requestStageRepaint.note}
+                    value={redrawNote}
+                    onChange={(e) => setRedrawNote(e.target.value)}
+                    placeholder="注文（一言・任意）例：水の面積を狭く"
+                    disabled={data.build.bgPending != null || redrawPainting.isPending}
+                    className="min-w-0 flex-1 basis-48 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-[12px] disabled:opacity-50"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => redrawPainting.mutate(redrawNote.trim())}
+                    disabled={data.build.bgPending != null || redrawPainting.isPending}
+                    aria-label="今の土地の背景の絵を描き直す"
+                    className="font-display shrink-0 rounded-full bg-[var(--accent)] px-3 py-1.5 text-[12px] font-black text-[var(--on-accent)] shadow-sm disabled:opacity-50"
+                  >
+                    {redrawPainting.isPending ? "頼んでいる…" : data.build.bgRedrawing ? "🎨 描き直し中…" : "🎨 絵を描き直す"}
+                  </button>
+                </div>
+                {data.build.bgPending != null && !data.build.bgRedrawing && (
+                  <p className="mt-1 text-[11px] text-[var(--dim)]">いま別の絵を描いている最中だから、終わったら描き直せるよ。</p>
+                )}
+                {redrawMsg && (
+                  <p role="status" className="mt-1 text-[12px] font-bold">
+                    {redrawMsg}
+                  </p>
+                )}
+              </div>
               {data.kaitaku.active && (
                 <div className="mt-2 grid gap-1.5 rounded-xl bg-[var(--surface2)] px-2.5 py-2 text-[12px]">
                   <p className="flex flex-wrap gap-x-2.5 gap-y-1">
                     <span className="font-display font-black">素材</span>
                     {(["wood", "stone", "clay", "copper", "iron"] as const).map((m) => {
-                      const need = data.kaitaku.needs.find((n) => n.key === m);
+                      const need = (data.kaitaku.needs.length > 0 ? data.kaitaku.needs : (data.kaitaku.life.current?.needs ?? [])).find((n) => n.key === m);
                       const short = !!need && data.kaitaku.materials[m] < Math.ceil(need.need * 0.1);
                       return (
                         <span key={m} className={`tabular-nums ${short ? "font-black text-rose-700 dark:text-rose-300" : "font-bold"}`}>
@@ -7298,6 +9807,44 @@ export function App() {
                     <span className="font-bold tabular-nums">🧵糸 {data.kaitaku.cloth.thread}</span>
                     <span className="font-bold tabular-nums">布 {data.kaitaku.cloth.cloth}枚</span>
                   </p>
+                  {/* 醸造樽：3つまで作れて、樽ごとに麦からビール・山菜や木の実から栄養ドリンクを仕込める（発酵は一晩） */}
+                  <div>
+                    <p className="flex flex-wrap gap-x-2.5 gap-y-1">
+                      <span className="font-display font-black">醸造</span>
+                      {data.kaitaku.brew.barrels > 0 ? (
+                        <span className="font-bold tabular-nums">🛢️醸造樽 ×{data.kaitaku.brew.barrels}／{data.kaitaku.brew.maxBarrels}</span>
+                      ) : (
+                        <span className="font-bold">🛢️醸造樽はまだ<span className="font-normal text-[var(--dim)]">（作業台で木材10・粘土2）</span></span>
+                      )}
+                      {data.kaitaku.brew.fermenting.map((f, i) => (
+                        <span key={i} className="font-bold">
+                          {f.drink === "beer" ? "🍺ビール" : "🧃栄養ドリンク"}が発酵中
+                          <span className="font-normal text-[var(--dim)]">（明日できる）</span>
+                        </span>
+                      ))}
+                      {data.kaitaku.brew.drinks > 0 && (
+                        <span className="font-bold tabular-nums">🍶できあがり {data.kaitaku.brew.drinks}本（持ち物箱）</span>
+                      )}
+                    </p>
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      {[
+                        { label: "🛢️ 醸造樽を作って", phrase: "醸造樽を作って" },
+                        { label: "🍺 ビールを作って", phrase: "ビールを作って" },
+                        { label: "🧃 栄養ドリンクを作って", phrase: "栄養ドリンクを作って" },
+                      ].map((b) => (
+                        <button
+                          key={b.phrase}
+                          type="button"
+                          disabled={presetPost.isPending}
+                          onClick={() => postPreset(b.phrase)}
+                          aria-label={`声かけ「${b.phrase}」`}
+                          className="font-display rounded-full border border-[var(--border)] bg-[var(--surface2)] px-3 py-1.5 text-[13px] font-bold shadow-sm disabled:opacity-50"
+                        >
+                          {presetPost.isPending && presetPost.variables === b.phrase ? "届けてる…" : b.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                   {data.kaitaku.workJob && (
                     <p role="status" className="flex flex-wrap items-center gap-x-2 font-bold">
                       <span>
@@ -7334,20 +9881,20 @@ export function App() {
                     </span>
                   </p>
                   <p className="flex flex-wrap gap-x-2.5 gap-y-1">
-                    <span className="font-display font-black">洞窟</span>
-                    <span className="font-bold">いま行けるのは{CAVE_LAYER_UI[data.kaitaku.caveDepth]}まで</span>
+                    <span className="font-display font-black">{data.kaitaku.theme === "seaside" ? "海食洞窟と沖" : data.kaitaku.theme === "desert" ? "遺跡の発掘坑" : "洞窟"}</span>
+                    <span className="font-bold">いま行けるのは{data.kaitaku.theme === "seaside" && data.kaitaku.caveDepth >= 3 ? "沖の沈船" : (data.kaitaku.theme === "desert" ? CAVE_LAYER_UI_DESERT : CAVE_LAYER_UI)[data.kaitaku.caveDepth]}まで</span>
                     <span className="text-[11px] text-[var(--dim)]">
                       {data.kaitaku.caveDepth < 2
-                        ? "（焚き火ができたら松明で鉱脈層へ）"
+                        ? data.kaitaku.theme === "desert" ? "（焚き火ができたら松明で祭壇の間へ）" : "（焚き火ができたら松明で鉱脈層へ）"
                         : data.kaitaku.caveDepth < 3
-                          ? "（鉄のツルハシ＋坑道整備で最深部へ）"
-                          : "（地底湖と遺物スポットのある最深部まで行けるよ）"}
+                          ? data.kaitaku.theme === "seaside" ? "（鉄のツルハシ＋海食洞窟の整備で、船で沖の沈船へ）" : data.kaitaku.theme === "desert" ? "（鉄のツルハシ＋遺跡の整備で星図の間へ）" : "（鉄のツルハシ＋坑道整備で最深部へ）"
+                          : data.kaitaku.theme === "seaside" ? "（小舟で沖の沈船と遺物スポットまで行けるよ）" : data.kaitaku.theme === "desert" ? "（星図の間と遺物スポットまで行けるよ）" : "（地底湖と遺物スポットのある最深部まで行けるよ）"}
                     </span>
                     {data.kaitaku.relics.length > 0 && <span className="font-bold">🗝️ 遺物 {data.kaitaku.relics.length}点</span>}
                   </p>
                   <p className="flex flex-wrap gap-x-2.5 gap-y-1 text-[11px]">
                     {data.kaitaku.flood && (
-                      <span className="font-bold">🌊 川が増水中{data.build.unlocked.includes("bridge") ? "（丸太橋で対岸にも行ける）" : "（釣りは豊漁、対岸には渡れない）"}</span>
+                      <span className="font-bold">{data.kaitaku.theme === "seaside" ? <>🌊 満潮{data.build.unlocked.includes("bridge") ? "（桟橋で向こう岸にも行ける）" : "（釣りは豊漁、向こう岸には渡れない）"}</> : data.kaitaku.theme === "desert" ? <>🏜️ 砂嵐{data.build.unlocked.includes("bridge") ? "（水路で畑地へも行ける）" : "（泉の魚は豊漁、砂丘の向こうには行けない）"}</> : <>🌊 川が増水中{data.build.unlocked.includes("bridge") ? "（丸太橋で対岸にも行ける）" : "（釣りは豊漁、対岸には渡れない）"}</>}</span>
                     )}
                     {data.kaitaku.fireKeeper && (
                       <span className="font-bold">🔥 火守り当番：{CHAR[data.kaitaku.fireKeeper.id]?.name ?? data.kaitaku.fireKeeper.id}{data.kaitaku.fireKeeper.rain ? "（雨の夜、がんばった）" : ""}</span>
@@ -7365,7 +9912,7 @@ export function App() {
                       {data.kaitaku.fortune && <span className="font-bold">🔮 今日の占い：{data.kaitaku.fortune.label}が吉</span>}
                       {data.kaitaku.gadgets.length > 0 && <span>🔧 工作：{data.kaitaku.gadgets.join("・")}</span>}
                       {data.kaitaku.explored.length > 0 && (
-                        <span>🧭 探検済み：{data.kaitaku.explored.map((k) => EXPLORE_UI[k] ?? k).join("・")}</span>
+                        <span>🧭 探検済み：{data.kaitaku.explored.map((k) => (data.kaitaku.theme === "seaside" ? EXPLORE_UI_SEA : data.kaitaku.theme === "desert" ? EXPLORE_UI_DESERT : EXPLORE_UI)[k] ?? k).join("・")}</span>
                       )}
                     </p>
                   )}
@@ -7378,9 +9925,20 @@ export function App() {
                     : "住民たちは自分たちでも工事を進めるよ。庭の工事現場やこのボタンで応援すると進捗アップ、材料っぽいアイテム（木材セット・石と釘のセット等）を誰かにあげると大きく進むよ。"}
                 </p>
               )}
+              {/* 旅立ちの支度中: the departure is confirmed, and the move
+                  itself waits until the new land's painting + anchors
+                  are ready. Until then life here goes on as usual. */}
+              {data.kaitaku.departure && (
+                <div className="mt-2 rounded-xl border-2 border-sky-500/50 bg-sky-50 px-2.5 py-2 dark:bg-sky-950/30">
+                  <p className="font-display text-[12px] font-black">🧭 旅立ちの支度中…</p>
+                  <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--dim)]">
+                    行き先は{themeUi(data.kaitaku.departure.theme).emoji} {themeUi(data.kaitaku.departure.theme).name}。新しい土地の絵ができあがって、様子がはっきりしたら出発するよ。それまでは今の{data.kaitaku.active ? "土地" : "庭"}でいつも通り暮らせるよ。
+                  </p>
+                </div>
+              )}
               {/* 開拓に出る / 次の土地へ: offered once every project here is
                   finished, and only ever taken through this confirmation. */}
-              {data.kaitaku.unlocked && (
+              {data.kaitaku.unlocked && !data.kaitaku.departure && (
                 <div className="mt-2 rounded-xl border-2 border-emerald-500/50 bg-emerald-50 px-2.5 py-2 dark:bg-emerald-950/30">
                   {!departConfirm ? (
                     <div className="flex flex-wrap items-center gap-2">
@@ -7393,26 +9951,51 @@ export function App() {
                       </button>
                       <span className="text-[11px] text-[var(--dim)]">
                         {data.kaitaku.active
-                          ? "開拓が終わったよ。また新しい土地へ行くこともできる（行かなくても、ここで暮らし続けられるよ）。"
-                          : "庭が全部完成したよ。川と洞窟のある荒野へ、開拓に出ることもできる（行かなくても、この庭で暮らし続けられるよ）。"}
+                          ? "開拓が終わったよ。また新しい土地へ行くこともできる（行き先は森の土地・海辺の入江・砂漠とオアシスの土地から選べるよ。行かなくても、ここで暮らし続けられるよ）。"
+                          : "庭が全部完成したよ。開拓に出ることもできる（行き先は森の土地・海辺の入江・砂漠とオアシスの土地から選べるよ。行かなくても、この庭で暮らし続けられるよ）。"}
                       </span>
                     </div>
                   ) : (
                     <div role="alertdialog" aria-label="旅立ちの確認" className="text-[12px]">
                       <p className="font-display font-black">🧭 ほんとうに{data.kaitaku.active ? "次の土地へ旅立つ" : "開拓に出る"}？</p>
-                      <ul className="mt-1 list-disc pl-5 leading-relaxed">
+                      <div className="mt-1.5" role="radiogroup" aria-label="行き先を選ぶ">
+                        <p className="font-display font-black">行き先はどっちにする？</p>
+                        <div className="mt-1 grid gap-1.5 sm:grid-cols-3">
+                          {([
+                            { key: "forest", emoji: "🌲", name: "森の土地", desc: "川と洞窟のある荒野。工事は焚き火と野営地から星見のツリーハウスまで。川の増水と森の恵みが暮らしの軸。" },
+                            { key: "seaside", emoji: "🌊", name: "海辺の入江", desc: "港と灯台のある入江。工事は浜の野営地から灯台まで。潮の満ち引きと海の幸が暮らしの軸で、沖の沈船探検もあるよ。" },
+                            { key: "desert", emoji: "🏜", name: "砂漠とオアシスの土地", desc: "泉と遺跡のあるオアシス。工事はオアシスの野営地から星の塔まで。砂嵐とオアシスの恵みが暮らしの軸で、遺跡の発掘探検もあるよ。" },
+                          ] as const).map((t) => (
+                            <button
+                              key={t.key}
+                              type="button"
+                              role="radio"
+                              aria-checked={departTheme === t.key}
+                              disabled={depart.isPending}
+                              onClick={() => setDepartTheme(t.key)}
+                              className={`rounded-xl border-2 px-2.5 py-2 text-left shadow-sm disabled:opacity-50 ${departTheme === t.key ? "border-emerald-600 bg-emerald-100 dark:bg-emerald-900/40" : "border-[var(--border)] bg-[var(--surface)]"}`}
+                            >
+                              <span className="font-display text-[13px] font-black">{t.emoji} {t.name}{departTheme === t.key ? " ✓" : ""}</span>
+                              <span className="mt-0.5 block text-[11px] leading-relaxed text-[var(--dim)]">{t.desc}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <ul className="mt-1.5 list-disc pl-5 leading-relaxed">
                         <li>引き継ぐもの：住民5人・ステータス・仲の良さ・なつき度・ふれあい図鑑・思い出アルバム・世界の記録・持ち物箱・庭の図鑑・特技レベル{data.kaitaku.active ? "・遺物" : ""}</li>
                         <li>ゼロから：工事の進み具合・施設・台所の在庫（食料）・素材（木材・石・鉱石）・道具（石の段階から）</li>
+                        {data.kaitaku.active && <li>醸造樽と発酵中の仕込みは置いていくよ。瓶詰め済みの飲み物は持ち物箱の中だから、そのまま持っていけるよ。</li>}
+                        <li>出発は、新しい土地の絵ができあがってからになるよ（描きあがるまでは今の{data.kaitaku.active ? "土地" : "庭"}で暮らせるよ）。</li>
                         <li>{data.kaitaku.active ? "今の土地" : "今の庭"}の最後の姿は、アルバムの「前の庭」から見返せるよ。</li>
                       </ul>
                       <div className="mt-1.5 flex flex-wrap gap-2">
                         <button
                           type="button"
                           disabled={depart.isPending}
-                          onClick={() => depart.mutate()}
+                          onClick={() => depart.mutate(departTheme)}
                           className="font-display rounded-full bg-emerald-600 px-3 py-1.5 text-[12px] font-black text-white shadow-sm disabled:opacity-50"
                         >
-                          {depart.isPending ? "旅支度中…" : "旅立つ"}
+                          {depart.isPending ? "旅支度中…" : `${themeUi(departTheme).emoji} ${themeUi(departTheme).name}へ旅立つ`}
                         </button>
                         <button
                           type="button"
@@ -7439,7 +10022,7 @@ export function App() {
               <span className="font-display font-black">🍳 台所の在庫</span>
               {data.pantry.length === 0 ? (
                 <span className="text-[var(--dim)]">
-                  {data.kaitaku.active ? "まだ何もない（開拓地の食料はゼロから）。採集と川釣りで少しずつ貯まるよ。" : "まだ何もない。釣りや畑の収穫が入るよ。"}
+                  {data.kaitaku.active ? (data.kaitaku.theme === "seaside" ? "まだ何もない（開拓地の食料はゼロから）。採集と海釣りで少しずつ貯まるよ。" : data.kaitaku.theme === "desert" ? "まだ何もない（開拓地の食料はゼロから）。採集と泉の釣りで少しずつ貯まるよ。" : "まだ何もない（開拓地の食料はゼロから）。採集と川釣りで少しずつ貯まるよ。") : "まだ何もない。釣りや畑の収穫が入るよ。"}
                 </span>
               ) : (
                 data.pantry.map((p) => (
@@ -7450,7 +10033,7 @@ export function App() {
               )}
               <span className="text-[var(--dim)]">
                 {data.kaitaku.active
-                  ? `川の魚・採集の木の実やキノコが入るよ。${data.build.unlocked.includes("kitchen") ? "干し棚で保存食（🫙）にもなって、雨続きや冬の安心枠になるよ。" : "貯蔵庫と干し棚ができると保存食も作れるよ。"}`
+                  ? `${data.kaitaku.theme === "seaside" ? "海の魚・浜で採集した貝や海藻" : data.kaitaku.theme === "desert" ? "泉の魚・採集したヤシの実やデーツ" : "川の魚・採集の木の実やキノコ"}が入るよ。${data.build.unlocked.includes("kitchen") ? "干し棚で保存食（🫙）にもなって、雨続きや冬の安心枠になるよ。" : data.kaitaku.theme === "seaside" ? "塩蔵と干物棚ができると保存食も作れるよ。" : data.kaitaku.theme === "desert" ? "石蔵とデーツ干し棚ができると保存食も作れるよ。" : "貯蔵庫と干し棚ができると保存食も作れるよ。"}`
                   : data.build.unlocked.includes("pond")
                     ? "在庫があると、自炊のメニューに魚料理や畑の野菜料理が出るよ。"
                     : "池ができると釣った魚が、畑ができると収穫した野菜がここに入るよ。"}
@@ -7467,6 +10050,9 @@ export function App() {
                 const c = CHAR[r.id];
                 if (!c) return null;
                 const active = r.id === selected;
+                // 🌡️ 体温マーカー: only while the temperature is out
+                // of the comfort band — quiet the rest of the time.
+                const tempMark = r.temperature <= TEMP_COLD_C ? "🥶" : r.temperature >= TEMP_HOT_C ? "🥵" : null;
                 return (
                   <button
                     key={r.id}
@@ -7482,7 +10068,12 @@ export function App() {
                         and in the detail panel below); the full card from
                         sm up */}
                     <span className="flex flex-col items-center gap-1 sm:flex-row sm:gap-2">
-                      <img src={c.img} alt="" className="h-10 w-8 object-contain" />
+                      <CardPortrait charId={r.id} pixel={c.pixel} fallbackImg={c.img} state={cardPortraitState(r, data)} cellW={30} cellH={40} />
+                      {tempMark && (
+                        <span role="img" aria-label={tempMark === "🥶" ? "体温が低くてさむい" : "体温が高くてあつい"} className="shrink-0 text-[13px] leading-none">
+                          {tempMark}
+                        </span>
+                      )}
                       <span className="hidden min-w-0 text-center sm:block sm:text-left">
                         <span className="font-display block text-[12px] font-black leading-tight sm:text-[13px]" style={{ color: c.ink }}>{c.name}</span>
                         <span className="hidden text-[10px] text-[var(--dim)] sm:block">{c.role} ・ <span className="whitespace-nowrap">{r.location === "indoor" ? "🏠 おうちの中" : r.location === "tent" ? (data.kaitaku.active && data.kaitaku.tentTier === 0 ? "🌿 仮小屋の中" : "⛺ テントの中") : "🌳 庭"}</span>{r.cold ? <> ・ <span className="whitespace-nowrap">🤧 風邪気味</span></> : null}</span>
@@ -7507,21 +10098,135 @@ export function App() {
             {/* selected character detail */}
             <section aria-label={`${selChar.full}の様子`} className="mt-3 rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-4 shadow-sm">
               <div className="flex items-start gap-3">
-                <img src={selChar.img} alt={selChar.full} className="h-24 w-[4.5rem] shrink-0 object-contain" />
+                {/* The portrait follows the resident's live state
+                    (cardPortraitState): the watercolor illustration
+                    for the resolved category when one exists (通常・
+                    就寝・気絶・酔い・さむい/風邪・すねた・大泣き・
+                    ごきげん), the pixel-atlas pose otherwise — in the
+                    same 72x96 box the old standing portrait filled. */}
+                {(() => {
+                  const pState = cardPortraitState(sel, data);
+                  return (
+                    <span className={`shrink-0 ${pState === "dizzy" ? (sel.statusFx.some((s) => s.key === "drunk") ? "drunk-sway" : "tipsy-sway") : ""}`}>
+                      <CardPortrait charId={sel.id} pixel={selChar.pixel} fallbackImg={selChar.img} state={pState} cellW={72} cellH={96} />
+                    </span>
+                  );
+                })()}
                 <div className="min-w-0 flex-1">
                   <h2 className="font-display text-lg font-black" style={{ color: selChar.ink }}>
                     {selChar.full}
                     <span className="ml-2 align-middle text-xs font-bold text-[var(--dim)]">{selChar.role} ・ {faceOf(sel)}</span>
                   </h2>
+                  {/* おうちボタン: lives inside this resident's own
+                      character page （表示場所はキャラページの中） —
+                      one resident at a time, the one whose page this
+                      is. Awake, they want to go home and walk in
+                      themselves; asleep or collapsed, a friend (or
+                      せんせい) carries them home still asleep.
+                      Already-home and away-gathering states show why
+                      the button can't be pressed. */}
+                  {(() => {
+                    const homeDest = data.build.unlocked.includes("house")
+                      ? "indoor"
+                      : data.build.unlocked.includes("bonfire")
+                        ? "tent"
+                        : null;
+                    const homeDestName =
+                      homeDest === "indoor"
+                        ? "おうち"
+                        : homeDest === "tent"
+                          ? data.kaitaku.active && data.kaitaku.tentTier === 0
+                            ? "仮小屋"
+                            : "テント"
+                          : "";
+                    const awayCrew =
+                      data.kaitaku.workJob != null &&
+                      data.kaitaku.workJob.dueAt > Date.now() &&
+                      data.kaitaku.workJob.crew.includes(sel.id);
+                    const already = homeDest !== null && sel.location === homeDest;
+                    const collapsed = data.collapsed.some((cc) => cc.id === sel.id);
+                    const sleeping =
+                      collapsed ||
+                      sel.state === "asleep" ||
+                      data.napping.includes(sel.id) ||
+                      data.resting.includes(sel.id);
+                    const pendingThis = goHome.isPending && goHome.variables?.id === sel.id;
+                    const label = !homeDest
+                      ? "おうちボタン（まだ使えない）"
+                      : already
+                        ? `もう${homeDestName}の中 ✓`
+                        : awayCrew
+                          ? "作業中で帰れない"
+                          : pendingThis
+                            ? "帰ってる…"
+                            : sleeping
+                              ? `${selChar.name}を${homeDestName}へ運ぶ`
+                              : `${selChar.name}を${homeDestName}へ帰す`;
+                    const note = !homeDest
+                      ? "焚き火とテントができたら使えるよ。"
+                      : already
+                        ? `${selChar.name}はもう${homeDestName}の中にいるよ。`
+                        : awayCrew
+                          ? `${selChar.name}は作業で出かけていて、まだ帰ってこられないよ。`
+                          : sleeping
+                            ? `${selChar.name}は${collapsed ? "気絶してる" : "寝てる"}から、起きてる友だちかせんせいが${homeDestName}へ運ぶよ。`
+                            : `起きてる${selChar.name}は、${homeDestName}に行きたくなって自分で帰るよ。`;
+                    return (
+                      <div className="mt-2 max-w-md">
+                        <button
+                          type="button"
+                          disabled={goHome.isPending || !homeDest || already || awayCrew}
+                          onClick={() => {
+                            // Watch the homecoming from the garden:
+                            // switch the scene and scroll back up to
+                            // it, since the button now lives down in
+                            // the character page.
+                            setView("garden");
+                            document
+                              .getElementById("scene-switch")
+                              ?.scrollIntoView({ behavior: "smooth", block: "start" });
+                            goHome.mutate({
+                              id: sel.id as ResidentId,
+                              fromLoc: Object.fromEntries(
+                                data.residents.map((rr) => [rr.id, rr.location]),
+                              ),
+                            });
+                          }}
+                          aria-label={
+                            !homeDest
+                              ? `${selChar.name}のおうちボタンはまだ使えません（焚き火とテントの完成で解放）`
+                              : already
+                                ? `${selChar.name}はもう${homeDestName}の中にいます`
+                                : awayCrew
+                                  ? `${selChar.name}は作業で出かけていて、まだ帰ってこられません`
+                                  : sleeping
+                                    ? `${selChar.name}を${homeDestName}へ運ぶ（${collapsed ? "気絶している" : "寝ている"}ので、起きている友だちかせんせいが運びます）`
+                                    : `${selChar.name}を${homeDestName}へ帰す（起きているので、自分で${homeDestName}に行きたくなって帰ります）`
+                          }
+                          className={`font-display w-full max-w-xs rounded-xl px-3 py-2 text-[13px] font-black shadow-sm ${
+                            homeDest && !already && !awayCrew
+                              ? "bg-amber-500 text-white"
+                              : "cursor-not-allowed border border-[var(--border)] bg-[var(--surface2)] text-[var(--dim)]"
+                          } disabled:opacity-60`}
+                        >
+                          🏠 {label}
+                        </button>
+                        <p className="mt-1 text-[11px] leading-snug text-[var(--dim)]">{note}</p>
+                      </div>
+                    );
+                  })()}
                   <div className="mt-2 grid gap-1.5 sm:grid-cols-3 sm:gap-3">
                     <Meter label="お腹" value={sel.hunger} color="#e08a3c" icon="🍙" />
                     <Meter label="元気" value={sel.energy} color="#5b9bd5" icon="⚡" />
                     <Meter label="機嫌" value={sel.mood} color="#e06a8a" icon="💗" />
                   </div>
+                  <div className="mt-2 max-w-md">
+                    <TempGauge value={sel.temperature} />
+                  </div>
                   <details className="mt-1.5 text-[11px] text-[var(--dim)]">
                     <summary className="flex cursor-pointer list-none items-center font-bold underline decoration-dotted underline-offset-2 [&::-webkit-details-marker]:hidden">💡 ステータスのヒント</summary>
                     <p className="mt-1 leading-relaxed">
-                      ⚡ 元気は夜に寝ると回復するよ（お昼寝でも少し）。コーヒーや栄養ドリンクでも少しだけ（+5まで・満タンにはならない）回復するけど、基本は睡眠。夜はしっかり寝かせてあげてね。贈り物は品物によって効くステータスが変わるよ：ごはんはお腹、甘いものは機嫌、工具や本みたいな物はなつき、好物だとなお嬉しいみたい。
+                      ⚡ 元気は夜に寝ると回復するよ（お昼寝でも少し）。コーヒーでも少しだけ（+5まで・満タンにはならない）回復するけど、基本は睡眠。栄養ドリンクは別で、元気がしっかり回復して体もぽかぽか温まる（🧣あったか）よ。そのかわり夜ふかしにはならないから、今夜もふだん通りに眠れる。夜はしっかり寝かせてあげてね。贈り物は品物によって効くステータスが変わるよ：ごはんはお腹、甘いものは機嫌、工具や本みたいな物はなつき、好物だとなお嬉しいみたい。🌡️ 体温はゆっくり変わるよ：寒い日や雨・雪の日に外にいると少しずつ下がって、おうちやテントの中・毛布・焚き火のそば・🧣あったかであったまると36.5℃あたりに戻っていくよ。おうちやテントの中で寝たり休んだりしていると、戻りはもっと早くなるよ。寒すぎたり（35.0℃以下）暑すぎたり（37.5℃以上）すると元気が早く減っちゃうし、34.5℃以下・38.0℃以上の危険域ではもっと早く減るよ。体温だけでは倒れないけど、そのまま元気が尽きると寒さや暑さで倒れちゃうから、早めに温かい（涼しい）場所へ連れて行ってあげてね。
                     </p>
                   </details>
                   <div className="mt-2 max-w-xs">
@@ -7578,6 +10283,11 @@ export function App() {
                       </div>
                     );
                   })()}
+                  {(data.pillowGifts[selected] ?? []).length > 0 && (
+                    <p className="mt-2 max-w-md rounded-xl bg-amber-100 px-3 py-2 text-[12px] font-bold leading-relaxed text-amber-950 dark:bg-amber-950 dark:text-amber-100">
+                      🎁 枕元に贈り物が置いてある（{(data.pillowGifts[selected] ?? []).map((g) => (g.count > 1 ? `${g.itemName}×${g.count}` : g.itemName)).join("、")}）。まだ気づいていない——起きた瞬間に反応が見られるよ。今夜の夢に出てくるかも。
+                    </p>
+                  )}
                   <div className="mt-3">
                     <h3 className="text-[11px] font-bold text-[var(--dim)]">みんなとの仲の良さ</h3>
                     <ul className="mt-1 flex flex-wrap gap-x-3 gap-y-1">
@@ -7622,7 +10332,7 @@ export function App() {
                   </PanelFold>
                   <PanelFold id="touch-guide" title="🖐️ 庭でもテント・おうちの中でも直接さわれるよ" defaultOpen={false}>
                     <p className="mt-1 text-[12px] text-[var(--dim)]">
-                      タップでつつく、ドラッグでつまんで持ち上げ、頭を左右になでなで、体をこすってくすぐり、長押しで抱っこ、上にフリックでジャンプ。振り回すと目が回っちゃうから、ほどほどに。寝てる子も寝たまま振り回せるよ（置いた拍子にびっくりして起きちゃう）。誰かの頭の真上に下ろすと肩車タワーになるよ（崩れると全員目が回る）。テントやおうちの中で持ち上げた子を、画面の外へ放り投げると庭に放り出されるよ（寝てる子をそっと運び出せば、寝たまま外で寝ちゃう）。庭で池や川の水の上に置くと、水に落ちてバシャバシャ…びしょ濡れになっちゃう（寒い日は🥶さむい付き）。
+                      タップでつつく、ドラッグでつまんで持ち上げ、頭を左右になでなで、体をこすってくすぐり、長押しで抱っこ、上にフリックでジャンプ。振り回すと目が回っちゃうから、ほどほどに。寝てる子も寝たまま振り回せるよ（置いた拍子にびっくりして起きちゃう）。誰かの頭の真上に下ろすと肩車タワーになるよ（崩れると全員目が回る）。テントやおうちの中で持ち上げた子を、画面の外へ放り投げると庭に放り出されるよ（寝てる子をそっと運び出せば、寝たまま外で寝ちゃう）。庭で池や川の水の上に置くと、水に落ちてバシャバシャ…びしょ濡れになっちゃう（寒い日は🥶さむい付き）。「🏠 おうちボタン」はキャラページの中にあるよ（みんなタブで子を選ぶと、その子のページに出る）。押すとその子だけが帰るよ。起きてる子はおうちに行きたくなっててくてく帰っていくよ。寝てる子・気絶してる子は、起きてる友だちが背負って運んでくれる（運んだ友だちは元の場所へ戻るよ。誰も起きてないときは、せんせいがそっと運ぶよ）。
                     </p>
                   </PanelFold>
                 </div>
@@ -7826,7 +10536,7 @@ export function App() {
                 announces a letter waiting for a reply. The wrapper
                 keeps id="letters-section" as that chip's scroll target. */}
             <div id="letters-section" className="scroll-mt-4">
-            <MainFoldSection id="letters" label="せんせいへの手紙" title={`📮 せんせいへの手紙${data.letters.some((l) => l.unreplied) ? `（返事待ち ${data.letters.filter((l) => l.unreplied).length}）` : ""}`} defaultOpen={false} className="mt-5">
+            <MainFoldSection id="letters" label="せんせいへの手紙" title={`📮 せんせいへの手紙${data.lettersUnreplied > 0 ? `（返事待ち ${data.lettersUnreplied}）` : ""}`} defaultOpen={false} className="mt-5">
               <p className="mt-0.5 px-1 text-[12px] text-[var(--dim)]">住民が時々、ポストに手紙を入れてくれる。返事を書くと、その子のなつき度が上がって、翌日お礼の出来事が起きるかも。</p>
               {data.letters.length === 0 ? (
                 <p className="mt-2 rounded-2xl border border-dashed border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-[13px] text-[var(--dim)]">
@@ -7962,21 +10672,24 @@ export function App() {
                 ))}
               </div>
               <div className="mt-3 space-y-2">
-                {filteredLog.length === 0 && (
+                {filteredIndex.length === 0 && (
                   <p className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 text-center text-sm text-[var(--dim)]">
                     この種類の記録はまだないみたい。庭で何か起きるのを待ってみてね。
                   </p>
                 )}
-                {filteredLog.slice(0, logShown).map((e) => (
+                {shownLog.map((e) => (
                   <DiaryEntry key={e.id} e={e} />
                 ))}
-                {filteredLog.length > logShown && (
+                {logLoading && (
+                  <PagingStatus error={extraLog.isError} onRetry={() => void extraLog.refetch()} what="記録" />
+                )}
+                {filteredIndex.length > logShown && (
                   <button
                     type="button"
                     onClick={() => setLogShown((n) => n + LOG_PAGE * 2)}
                     className="font-display w-full rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[13px] font-bold shadow-sm"
                   >
-                    もっと前の記録を見る（残り{filteredLog.length - logShown}件）
+                    もっと前の記録を見る（残り{filteredIndex.length - logShown}件）
                   </button>
                 )}
               </div>
@@ -8049,6 +10762,12 @@ export function App() {
                   if (res.line) setTouchLine({ speaker: res.speaker, text: res.line, key: Date.now() });
                   setTantrumFx({ id: res.speaker, kind: res.tantrum, key: Date.now() });
                 }}
+                onPropFx={(res) => {
+                  if (res.line) setTouchLine({ speaker: res.speaker, text: res.line, key: Date.now() });
+                  setPropFx({ id: res.speaker, kind: res.prop, key: Date.now() });
+                }}
+                mapDebug={mapDebug}
+                onToggleMapDebug={() => setMapDebug((v) => !v)}
               />
             )}
 
@@ -8065,7 +10784,7 @@ export function App() {
                       <ul className="mt-1 space-y-1 text-[12px] leading-relaxed">
                         {data.creatureBook.map((c) => (
                           <li key={c.kind}>
-                            <span className="font-bold">{c.kind === "butterfly" ? "🦋 ちょうちょ" : c.kind === "bird" ? "🐦 小鳥" : c.kind === "frog" ? "🐸 カエル" : c.kind}</span>
+                            <span className="font-bold">{c.kind === "butterfly" ? "🦋 ちょうちょ" : c.kind === "bird" ? "🐦 小鳥" : c.kind === "frog" ? "🐸 カエル" : c.kind === "gull" ? "🕊️ カモメ" : c.kind === "hermit" ? "🐚 ヤドカリ" : c.kind === "crab" ? "🦀 カニ" : c.kind === "fennec" ? "🦊 フェネック" : c.kind === "lizard" ? "🦎 砂トカゲ" : c.kind === "sandbird" ? "🐦 砂漠の小鳥" : c.kind}</span>
                             ：{c.count}回（初：{c.firstDay}／最近：{c.lastDay}）
                           </li>
                         ))}
@@ -8137,25 +10856,28 @@ export function App() {
 
             {/* 思い出アルバム */}
             <MainFoldSection id="album" label="思い出アルバム" title="🖼️ 思い出アルバム" defaultOpen className="mt-6">
-              <p className="mt-0.5 px-1 text-[12px] text-[var(--dim)]">どんちゃん騒ぎ、仲直り、大物の釣果、雪だるま、タワー崩壊…名場面の記録。場面の思い出は7日で消えるよ（写真・開拓の節目・「前の庭」は残る）。</p>
-              {data.memories.length === 0 ? (
+              <p className="mt-0.5 px-1 text-[12px] text-[var(--dim)]">どんちゃん騒ぎ、仲直り、大物の釣果、雪だるま、タワー崩壊…名場面の記録。場面の思い出は7日で消えるよ（写真・イラスト・開拓の節目・「前の庭」は残る）。</p>
+              {data.albumIds.length === 0 ? (
                 <p className="mt-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 text-center text-sm text-[var(--dim)]">
                   まだ思い出がないみたい。名場面が生まれるのを待ってみてね。
                 </p>
               ) : (
                 <>
                   <div className="mt-3 grid gap-2 sm:grid-cols-2">
-                    {data.memories.slice(0, albumShown).map((m) => (
+                    {shownAlbum.map((m) => (
                       <MemoryCard key={m.id} m={m} onDelete={onDeleteMemory} />
                     ))}
                   </div>
-                  {data.memories.length > albumShown && (
+                  {albumLoading && (
+                    <PagingStatus error={extraAlbum.isError} onRetry={() => void extraAlbum.refetch()} what="思い出" />
+                  )}
+                  {data.albumIds.length > albumShown && (
                     <button
                       type="button"
                       onClick={() => setAlbumShown((n) => n + ALBUM_PAGE * 2)}
                       className="font-display mt-2 w-full rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[13px] font-bold shadow-sm"
                     >
-                      もっと前の思い出を見る（残り{data.memories.length - albumShown}件）
+                      もっと前の思い出を見る（残り{data.albumIds.length - albumShown}件）
                     </button>
                   )}
                 </>
