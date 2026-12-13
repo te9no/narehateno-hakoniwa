@@ -529,7 +529,7 @@ const KAITAKU_LIST: { key: string; name: string; emoji: string; desc: string; sx
   { key: "logbridge", name: "川の丸太橋", emoji: "🌉", desc: "増水の日も対岸へ渡れる", sx: 74, sy: 62, spot: "pondside" },
   { key: "field", name: "畑と柵", emoji: "🌱", desc: "畑と水やり・収穫・イノシシよけ", sx: 26, sy: 80, spot: "farm" },
   { key: "smithy", name: "鍛冶場", emoji: "⚒️", desc: "道具を銅・鉄に進化", sx: 37, sy: 49, spot: "smithy" },
-  { key: "cabin", name: "おうち", emoji: "🏠", desc: "室内ビューと布団", sx: 17, sy: 56, spot: "house" },
+  { key: "cabin", name: "おうち", emoji: "🛖", desc: "掘っ立て小屋→しっかりした小屋→豪華なおうち", sx: 17, sy: 56, spot: "house" },
   { key: "futondeck", name: "布団デッキ", emoji: "🛏️", desc: "外寝スポットの格上げ", sx: 13, sy: 88, spot: "deck" },
   { key: "mineshaft", name: "洞窟の坑道整備", emoji: "🕳️", desc: "最深部への道", sx: 27, sy: 44, spot: "cave" },
   { key: "stargazer", name: "星見のツリーハウス", emoji: "🌌", desc: "開拓地いちばんの星見スポット", sx: 61, sy: 53, spot: "treehouse" },
@@ -538,7 +538,7 @@ const KAITAKU_LIST: { key: string; name: string; emoji: string; desc: string; sx
 // cove sits where the river ran, the sea cave where the cave was),
 // with the shore's own spot labels.
 const SEASIDE_SPOTS: Record<string, { x: number; y: number; label: string }> = {
-  house: { x: 24, y: 60, label: "海の見える小屋" },
+  house: { x: 24, y: 60, label: "海の見えるおうち" },
   kitchen: { x: 40, y: 63, label: "塩蔵" },
   tree: { x: 60, y: 57, label: "大きな松" },
   pondside: { x: 69, y: 76, label: "浜辺" },
@@ -562,7 +562,7 @@ const SEASIDE_SPOTS: Record<string, { x: number; y: number; label: string }> = {
 // ruins' excavation where the cave was), with the oasis's own spot
 // labels.
 const DESERT_SPOTS: Record<string, { x: number; y: number; label: string }> = {
-  house: { x: 24, y: 60, label: "砂丘の見える小屋" },
+  house: { x: 24, y: 60, label: "砂丘の見えるおうち" },
   kitchen: { x: 40, y: 63, label: "石蔵" },
   tree: { x: 60, y: 57, label: "大きなヤシ" },
   pondside: { x: 69, y: 76, label: "泉のほとり" },
@@ -589,7 +589,7 @@ const DESERT_LIST: { key: string; name: string; emoji: string; desc: string; sx:
   { key: "logbridge", name: "井戸と水路", emoji: "🌉", desc: "砂嵐の日も畑地へ行ける", sx: 74, sy: 62, spot: "pondside" },
   { key: "field", name: "灌漑畑とデーツ干し場", emoji: "🌱", desc: "畑と水やり・収穫・デーツ干し", sx: 26, sy: 80, spot: "farm" },
   { key: "smithy", name: "鍛冶場（遺跡石の小屋）", emoji: "⚒️", desc: "遺跡石の小屋・道具を銅・鉄に進化", sx: 37, sy: 49, spot: "smithy" },
-  { key: "cabin", name: "砂丘の見える小屋", emoji: "🏠", desc: "室内ビューと布団", sx: 17, sy: 56, spot: "house" },
+  { key: "cabin", name: "砂丘の見えるおうち", emoji: "🛖", desc: "掘っ立て小屋→しっかりした小屋→豪華なおうち", sx: 17, sy: 56, spot: "house" },
   { key: "futondeck", name: "星見デッキの寝台", emoji: "🛏️", desc: "外寝スポットの格上げ", sx: 13, sy: 88, spot: "deck" },
   { key: "mineshaft", name: "遺跡の整備", emoji: "🕳️", desc: "星図の間への道", sx: 27, sy: 44, spot: "cave" },
   { key: "stargazer", name: "星の塔", emoji: "🌟", desc: "オアシスを見渡す、開拓完了の印", sx: 61, sy: 53, spot: "treehouse" },
@@ -602,7 +602,7 @@ const SEASIDE_LIST: { key: string; name: string; emoji: string; desc: string; sx
   { key: "logbridge", name: "桟橋", emoji: "🌉", desc: "満潮の日も向こう岸へ渡れる", sx: 74, sy: 62, spot: "pondside" },
   { key: "field", name: "潮風の畑と海藻干し場", emoji: "🌱", desc: "畑と水やり・収穫・海藻干し", sx: 26, sy: 80, spot: "farm" },
   { key: "smithy", name: "鍛冶場", emoji: "⚒️", desc: "貝殻と流木の小屋・道具を銅・鉄に進化", sx: 37, sy: 49, spot: "smithy" },
-  { key: "cabin", name: "海の見える小屋", emoji: "🏠", desc: "室内ビューと布団", sx: 17, sy: 56, spot: "house" },
+  { key: "cabin", name: "海の見えるおうち", emoji: "🛖", desc: "掘っ立て小屋→しっかりした小屋→豪華なおうち", sx: 17, sy: 56, spot: "house" },
   { key: "futondeck", name: "浜辺の布団デッキ", emoji: "🛏️", desc: "外寝スポットの格上げ", sx: 13, sy: 88, spot: "deck" },
   { key: "mineshaft", name: "海食洞窟の整備", emoji: "🕳️", desc: "沖の沈船への道", sx: 27, sy: 44, spot: "cave" },
   { key: "stargazer", name: "灯台", emoji: "🗼", desc: "入江の岬に立つ、開拓完了の印", sx: 61, sy: 53, spot: "treehouse" },
@@ -813,8 +813,8 @@ const FrontierBackdrop = memo(function FrontierBackdrop({
   // woven yet), 1 = the canvas tent.
   tentTier: number;
   // おうちの段階開発: the house's stage of growth on a staged land
-  // (0 = nothing yet, 1 = frame, 2 = walls and roof, 3 = finished),
-  // shown at the house site while the cabin is still being built.
+  // (0 = nothing yet, 1 = 掘っ立て小屋, 2 = しっかりした小屋,
+  // 3 = 豪華なおうち), shown at the house site.
   houseStage?: number;
   theme?: LandThemeKey;
 }) {
@@ -890,9 +890,17 @@ const FrontierBackdrop = memo(function FrontierBackdrop({
         .filter((m) => unlocked.includes(m.need))
         .map((m) => {
           const p = sp(m.k);
+          const e =
+            m.k === "house" && houseStage >= 1
+              ? houseStage === 1
+                ? "🛖"
+                : houseStage === 2
+                  ? "🏠"
+                  : "🏡"
+              : m.e;
           return (
             <span key={m.k} className="absolute -translate-x-1/2 -translate-y-full text-[18px] leading-none drop-shadow" style={{ left: `${p.x}%`, top: `${p.y - 2}%` }}>
-              {m.e}
+              {e}
             </span>
           );
         })}
@@ -903,7 +911,7 @@ const FrontierBackdrop = memo(function FrontierBackdrop({
       )}
       {houseStage >= 1 && !unlocked.includes("cabin") && (
         <span className="absolute -translate-x-1/2 -translate-y-full text-[20px] leading-none drop-shadow" style={{ left: `${sp("house").x}%`, top: `${sp("house").y - 2}%` }}>
-          {houseStage === 1 ? "🏗️" : houseStage === 2 ? "🧱" : "🏠"}
+          {houseStage === 1 ? "🛖" : houseStage === 2 ? "🏠" : "🏡"}
         </span>
       )}
       {pending && (
@@ -1054,15 +1062,15 @@ function nowArgs() {
   return { localHour: d.getHours(), localMinute: d.getMinutes(), localDate: fmtDate(d) };
 }
 
+// 状態ラベル: generated on the server (conditionOf in actions.ts)
+// from the resident's live combination of state / stats / body
+// temperature / status effects — すやすや, ぷんぷんすやすや,
+// あちあちぷんぷん, ぽかぽかるんるん… — and spelled into
+// illustration requests in the same words, so the panel and the
+// drawing describe the same child. faceOf is just its label; the
+// detail card also shows the emoji and the reason (condition.detail).
 function faceOf(r: Resident): string {
-  if (r.state === "asleep") return "すやすや";
-  if (r.state === "nightowl") return "夜更かし中";
-  if (r.state === "startled") return "びっくりして起きた";
-  if (r.hunger < 35) return "お腹ペコペコ";
-  if (r.energy < 30) return "ねむい";
-  if (r.mood < 35) return "ご機嫌ななめ";
-  if (r.mood >= 80) return "るんるん";
-  return "ごきげん";
+  return r.condition.label;
 }
 
 // ------------------------------------------------------------ mini icons
@@ -6996,12 +7004,35 @@ function IndoorScene({
   // canvas tent and the usual level paintings take over.
   const leanto = inTent && world.kaitaku.active && world.kaitaku.tentTier === 0;
   const tentSceneLabel = leanto ? "仮小屋の中" : "テントの中";
+  // おうちの段階開発: the room is named for the house's current
+  // dwelling stage, and its painting never outruns that stage —
+  // the 掘っ立て小屋 shows the bare futon room however furnished
+  // the (future) grand house's slot has become.
+  const houseStageNow = world.kaitaku.house?.stage ?? 0;
+  const houseSceneLabel =
+    houseStageNow === 1
+      ? "掘っ立て小屋の中"
+      : houseStageNow === 2
+        ? "しっかりした小屋の中"
+        : houseStageNow >= 3
+          ? "豪華なおうちの中"
+          : "おうちの中";
+  const houseSceneEmoji = houseStageNow === 1 ? "🛖" : houseStageNow >= 3 ? "🏡" : "🏠";
   // The room's painting follows its furnishing level; an adopted
   // generated interior for this world wins over the built-in one.
-  const furnishLevel = inTent ? world.furnish.tent : world.furnish.house;
+  const rawFurnishLevel = inTent ? world.furnish.tent : world.furnish.house;
+  const furnishCap =
+    !inTent && world.kaitaku.house ? (houseStageNow <= 1 ? 0 : houseStageNow === 2 ? 2 : 3) : 3;
+  const furnishLevel = Math.min(rawFurnishLevel, furnishCap);
+  const adoptedInteriorUrl =
+    furnishLevel === rawFurnishLevel
+      ? inTent
+        ? world.interiors.tentUrl
+        : world.interiors.houseUrl
+      : null;
   const interiorImg = leanto
     ? leantoInterior
-    : ((inTent ? world.interiors.tentUrl : world.interiors.houseUrl) ??
+    : (adoptedInteriorUrl ??
       (inTent ? TENT_INTERIORS[furnishLevel] : HOUSE_INTERIORS[furnishLevel]) ??
       (inTent ? tentInterior : houseInterior));
   const loc = inTent ? "tent" : "indoor";
@@ -7013,7 +7044,7 @@ function IndoorScene({
   // level applies. Either way the spots describe the picture the
   // viewer is actually looking at.
   const slotKey = `${inTent ? "tent" : "house"}-${furnishLevel}`;
-  const adoptedSleep = !leanto && (inTent ? world.interiors.tentUrl : world.interiors.houseUrl)
+  const adoptedSleep = !leanto && adoptedInteriorUrl
     ? world.interiors.anchors[slotKey]?.sleepSpots
     : undefined;
   const SLEEP_SPOTS_FOR = leanto
@@ -7930,7 +7961,7 @@ function IndoorScene({
   };
 
   return (
-    <section ref={sceneRef} aria-label={inTent ? tentSceneLabel : "おうちの中"} className="relative isolate overflow-hidden rounded-3xl border border-[var(--border)] shadow-sm" style={{ aspectRatio: "3 / 2", background: inTent ? "#8a7a52" : "#b98d5f" }}>
+    <section ref={sceneRef} aria-label={inTent ? tentSceneLabel : houseSceneLabel} className="relative isolate overflow-hidden rounded-3xl border border-[var(--border)] shadow-sm" style={{ aspectRatio: "3 / 2", background: inTent ? "#8a7a52" : "#b98d5f" }}>
       <img src={interiorImg} alt="" className="absolute inset-0 h-full w-full object-cover" draggable={false} />
       {/* phase light: the same room, relit by the time of day */}
       {phase === "morning" && <div className="pointer-events-none absolute inset-0 bg-amber-100/15" aria-hidden />}
@@ -7992,7 +8023,7 @@ function IndoorScene({
           <button
             key={r.id}
             type="button"
-            aria-label={`${c.full}（${faceOf(r)}・${inTent ? tentSceneLabel : "おうちの中"}）`}
+            aria-label={`${c.full}（${faceOf(r)}・${inTent ? tentSceneLabel : houseSceneLabel}）`}
             aria-pressed={selected === r.id}
             onClick={() => onSelect(r.id)}
             onPointerDown={onDown(r.id, resting)}
@@ -8146,7 +8177,7 @@ function IndoorScene({
       })()}
 
       <div className="absolute bottom-2 left-2 rounded-full bg-black/35 px-2.5 py-1 text-[11px] font-bold text-white backdrop-blur-sm">
-        {inTent ? (leanto ? "🌿 仮小屋の中" : "⛺ テントの中") : "🏠 おうちの中"}
+        {inTent ? (leanto ? "🌿 仮小屋の中" : "⛺ テントの中") : `${houseSceneEmoji} ${houseSceneLabel}`}
         {night ? " ・ 🌙 夜" : phase === "evening" ? " ・ 🌇 夕方" : phase === "morning" ? " ・ 🌅 朝" : " ・ ☀️ 昼"}
         {world.weather === "rain" ? (inTent ? " ・ 外は☔雨" : " ・ 窓の外は☔雨") : world.weather === "snow" ? (inTent ? " ・ 外は❄雪" : " ・ 窓の外は❄雪") : ""}
         {` ・ ${indoor.length}人いる`}
@@ -8389,8 +8420,12 @@ const COUNT_LABELS: { kind: string; label: string; icon: string }[] = [
 async function paintingToJpegBase64(url: string): Promise<string> {
   const img = await new Promise<HTMLImageElement>((resolve, reject) => {
     const im = new Image();
-    im.onload = () => resolve(im);
-    im.onerror = () => reject(new Error("painting load failed"));
+    // A load that neither succeeds nor errors (a stalled blob
+    // fetch) must not latch the painting driver forever: time out
+    // and let the driver's retry cycle come back for it.
+    const timer = setTimeout(() => reject(new Error("painting load timed out")), 30000);
+    im.onload = () => { clearTimeout(timer); resolve(im); };
+    im.onerror = () => { clearTimeout(timer); reject(new Error("painting load failed")); };
     im.src = url;
   });
   const scale = Math.min(1, 768 / Math.max(1, img.naturalWidth));
@@ -8650,6 +8685,14 @@ export function App() {
     mutationFn: async (index: number) => await api.chooseBuildDesign({ index, ...argsRef.current }),
     onSuccess: () => invalidate(),
     onError: () => setPhotoMsg("設計案を選べなかった…もう一度試してみてね。"),
+  });
+
+  // みんなの投票: hold the residents' design vote right now instead of
+  // waiting for completion — the tally stays on the panel afterwards.
+  const voteDesign = useMutation({
+    mutationFn: async () => await api.voteBuildDesign({ ...argsRef.current }),
+    onSuccess: () => invalidate(),
+    onError: () => setPhotoMsg("投票がうまくいかなかった…もう一度試してみてね。"),
   });
 
   // 暮らしの工事: adopt one of the residents' proposals on a
@@ -9102,6 +9145,12 @@ export function App() {
     return () => {
       cancelled = true;
       if (retryTimer) clearTimeout(retryTimer);
+      // Unlatch on cleanup: if this effect is torn down mid-cycle
+      // (the viewer context arriving, a dependency flip) the ref
+      // otherwise stays latched on this stage and the re-run
+      // returns early, leaving the painting pending forever
+      // while the page stays open.
+      if (paintingStageRef.current === pending) paintingStageRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data?.build.bgPending, paintRetryStage, viewerNotOwner]);
@@ -9218,6 +9267,8 @@ export function App() {
     return () => {
       cancelled = true;
       if (retryTimer) clearTimeout(retryTimer);
+      // Same unlatch as the stage driver above.
+      if (paintingSlotRef.current === pending) paintingSlotRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data?.interiors.pendingSlot, paintRetrySlot, viewerNotOwner]);
@@ -9380,7 +9431,7 @@ export function App() {
                 aria-pressed={view === "indoor" && data.build.unlocked.includes("house")}
                 disabled={!data.build.unlocked.includes("house")}
                 onClick={() => setView("indoor")}
-                aria-label={data.build.unlocked.includes("house") ? "おうちの中を見る" : "おうちはまだありません（建築プロジェクト「おうち」の完成で解放）"}
+                aria-label={data.build.unlocked.includes("house") ? "おうちの中を見る" : "おうちはまだありません（掘っ立て小屋ができたら入れるよ）"}
                 className={`font-display shrink-0 whitespace-nowrap rounded-full px-3.5 py-1.5 text-[13px] font-bold shadow-sm ${view === "indoor" && data.build.unlocked.includes("house") ? "bg-[var(--accent)] text-[var(--on-accent)]" : "border border-[var(--border)] bg-[var(--surface)]"} ${!data.build.unlocked.includes("house") ? "cursor-not-allowed opacity-50" : ""}`}
               >
                 {data.build.unlocked.includes("house") ? "🏠 おうちの中" : "🏠 おうち"}
@@ -9553,7 +9604,9 @@ export function App() {
                 {data.build.current ? (
                   <>
                     <span className="text-[13px] font-bold">
-                      {data.build.current.emoji} {data.build.current.name}
+                      {data.build.current.key === "cabin" && data.kaitaku.house && data.kaitaku.house.stage < data.kaitaku.house.total
+                        ? `${data.kaitaku.house.stages[data.kaitaku.house.stage]?.emoji ?? data.build.current.emoji} ${data.build.current.name}（${data.kaitaku.house.stage + 1}段階目・${data.kaitaku.house.stages[data.kaitaku.house.stage]?.name ?? ""}を作り中）`
+                        : `${data.build.current.emoji} ${data.build.current.name}`}
                       <span className="ml-1 text-[11px] font-normal text-[var(--dim)]">{data.build.current.desc}</span>
                     </span>
                     <span className="flex min-w-28 flex-1 items-center gap-2">
@@ -9600,23 +9653,32 @@ export function App() {
                   </span>
                 )}
               </div>
-              {data.kaitaku.house && data.build.current?.key === "cabin" && (
-                <div className="mt-1.5 flex flex-wrap items-center gap-1">
-                  <span className="text-[11px] font-bold text-[var(--dim)]">
-                    🏠 おうち開発 {data.kaitaku.house.stage}/{data.kaitaku.house.total}段階
-                  </span>
-                  {data.kaitaku.house.stages.map((s, i) => {
-                    const hs = data.kaitaku.house?.stage ?? 0;
-                    return (
-                      <span
-                        key={s.name}
-                        className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${i < hs ? "bg-[var(--accent-soft)] text-[var(--accent)]" : i === hs ? "bg-amber-100 text-amber-900 dark:bg-amber-900/40 dark:text-amber-100" : "bg-[var(--surface2)] text-[var(--dim)]"}`}
-                      >
-                        {i < hs ? "✓ " : i === hs ? "🏗️ " : ""}{s.emoji} {s.name}
-                      </span>
-                    );
-                  })}
-                  <span className="text-[11px] text-[var(--dim)]">おうちは3段階で少しずつ育つよ（進捗バーは今の段階のもの）</span>
+              {data.kaitaku.house && (
+                <div className="mt-1.5">
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="text-[11px] font-bold text-[var(--dim)]">
+                      🏡 おうち開発 {data.kaitaku.house.stage}/{data.kaitaku.house.total}段階
+                    </span>
+                    {data.kaitaku.house.stages.map((s, i) => {
+                      const hs = data.kaitaku.house?.stage ?? 0;
+                      const building = data.build.current?.key === "cabin" && i === hs;
+                      return (
+                        <span
+                          key={s.name}
+                          className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${i < hs ? "bg-[var(--accent-soft)] text-[var(--accent)]" : building ? "bg-amber-100 text-amber-900 dark:bg-amber-900/40 dark:text-amber-100" : "bg-[var(--surface2)] text-[var(--dim)]"}`}
+                        >
+                          {i < hs ? "✓ " : building ? "🏗️ " : ""}{s.emoji} {s.name}
+                        </span>
+                      );
+                    })}
+                  </div>
+                  <p className="mt-1 text-[11px] leading-snug text-[var(--dim)]">
+                    {data.kaitaku.house.stage === 0
+                      ? "おうちは掘っ立て小屋から始めて、3段階で豪華になるよ。1段階目から住めるんだ。"
+                      : data.kaitaku.house.stage < data.kaitaku.house.total
+                        ? `今は${data.kaitaku.house.stages[data.kaitaku.house.stage - 1]?.name}。${data.kaitaku.house.stages[data.kaitaku.house.stage - 1]?.desc}。次は${data.kaitaku.house.stages[data.kaitaku.house.stage]?.name}へ育つよ（進捗バーは今の段階のもの）。`
+                        : `今は${data.kaitaku.house.stages[data.kaitaku.house.total - 1]?.name}。${data.kaitaku.house.stages[data.kaitaku.house.total - 1]?.desc}。`}
+                  </p>
                 </div>
               )}
               <div className="mt-1.5 flex flex-wrap gap-1">
@@ -9625,7 +9687,7 @@ export function App() {
                     key={p.key}
                     className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${i < data.build.stage ? "bg-[var(--accent-soft)] text-[var(--accent)]" : i === data.build.stage ? "bg-amber-100 text-amber-900 dark:bg-amber-900/40 dark:text-amber-100" : "bg-[var(--surface2)] text-[var(--dim)]"}`}
                   >
-                    {i < data.build.stage ? "✓ " : i === data.build.stage ? "🏗️ " : ""}{p.emoji} {p.name}
+                    {i < data.build.stage ? "✓ " : i === data.build.stage ? "🏗️ " : ""}{p.key === "cabin" && data.kaitaku.house ? (data.kaitaku.house.stage >= 3 ? "🏡" : data.kaitaku.house.stage === 2 ? "🏠" : "🛖") : p.emoji} {p.name}
                   </span>
                 ))}
               </div>
@@ -9638,7 +9700,7 @@ export function App() {
                     const pc = CHAR[d.proposer];
                     return (
                       <span key={p.key} className="mr-2">
-                        {p.emoji}
+                        {p.key === "cabin" && data.kaitaku.house ? (data.kaitaku.house.stage >= 3 ? "🏡" : data.kaitaku.house.stage === 2 ? "🏠" : "🛖") : p.emoji}
                         {pc?.name ?? d.proposer}案『{d.name}』
                       </span>
                     );
@@ -9658,8 +9720,20 @@ export function App() {
                             <span style={{ color: pc?.ink }}>{pc?.name ?? p.proposer}案</span>『{p.name}』
                           </p>
                           <p className="mt-0.5 text-[11px] leading-snug text-[var(--dim)]">{p.desc}</p>
+                          {data.build.design?.votes && (
+                            <p className="mt-0.5 text-[11px] font-bold tabular-nums">
+                              🗳️ {data.build.design.votes[i] ?? 0}票
+                              {data.build.design.ballots && (
+                                <span className="ml-1 font-normal text-[var(--dim)]">
+                                  （{data.build.design.ballots.filter((b) => b.index === i).map((b) => CHAR[b.voter]?.name ?? b.voter).join("・") || "なし"}）
+                                </span>
+                              )}
+                            </p>
+                          )}
                           {adoptedHere ? (
-                            <p className="mt-1 text-[11px] font-black text-amber-700 dark:text-amber-300">✅ 採用案</p>
+                            <p className="mt-1 text-[11px] font-black text-amber-700 dark:text-amber-300">
+                              ✅ 採用案{data.build.design?.adoptedBy === "vote" ? "（みんなの投票）" : ""}
+                            </p>
                           ) : (
                             <button
                               type="button"
@@ -9675,10 +9749,23 @@ export function App() {
                       );
                     })}
                   </div>
+                  {data.build.design.adopted == null && (
+                    <button
+                      type="button"
+                      disabled={voteDesign.isPending || chooseDesign.isPending}
+                      onClick={() => voteDesign.mutate()}
+                      aria-label="設計案をみんなの投票で決める"
+                      className="font-display mt-1.5 rounded-full bg-[var(--accent)] px-3 py-1 text-[12px] font-black text-[var(--on-accent)] shadow-sm disabled:opacity-50"
+                    >
+                      {voteDesign.isPending ? "🗳️ 投票中…" : "🗳️ みんなの投票で決める"}
+                    </button>
+                  )}
                   <p className="mt-1 text-[11px] text-[var(--dim)]">
                     {data.build.design.adopted != null
-                      ? "採用案はこの案。完成すると、この姿で絵に描かれるよ。"
-                      : "選ばなければ、完成のときに住民たちの多数決で決まるよ。"}
+                      ? data.build.design.adoptedBy === "vote"
+                        ? "みんなの投票で決まった案だよ。完成すると、この姿で絵に描かれるよ。"
+                        : "採用案はこの案。完成すると、この姿で絵に描かれるよ。"
+                      : "せんせいが選ぶこともできるし、みんなの投票で今すぐ決めることもできるよ。どちらもしなければ、完成のときに住民たちの多数決で決まるよ。"}
                   </p>
                 </div>
               )}
@@ -10063,10 +10150,10 @@ export function App() {
                     className={`rounded-2xl border px-1 py-2 text-left shadow-sm transition sm:p-2.5 ${active ? "border-transparent ring-2" : "border-[var(--border)] bg-[var(--surface)]"}`}
                     style={active ? { background: "var(--surface)", ["--tw-ring-color" as string]: c.ink } : undefined}
                   >
-                    {/* phones: portrait with bare barometers under it, no
-                        text at all (name / mood word live in the aria-label
-                        and in the detail panel below); the full card from
-                        sm up */}
+                    {/* phones: portrait, the generated 状態ラベル under
+                        it, then bare barometers (the name lives in the
+                        aria-label and the detail panel below); the full
+                        card from sm up */}
                     <span className="flex flex-col items-center gap-1 sm:flex-row sm:gap-2">
                       <CardPortrait charId={r.id} pixel={c.pixel} fallbackImg={c.img} state={cardPortraitState(r, data)} cellW={30} cellH={40} />
                       {tempMark && (
@@ -10074,10 +10161,21 @@ export function App() {
                           {tempMark}
                         </span>
                       )}
+                      <span
+                        className={`font-display block text-center text-[9px] font-black leading-tight sm:hidden ${
+                          r.condition.tone === "debuff"
+                            ? "text-red-700 dark:text-red-300"
+                            : r.condition.tone === "buff"
+                              ? "text-emerald-700 dark:text-emerald-300"
+                              : "text-[var(--dim)]"
+                        }`}
+                      >
+                        {r.condition.emoji} {faceOf(r)}
+                      </span>
                       <span className="hidden min-w-0 text-center sm:block sm:text-left">
                         <span className="font-display block text-[12px] font-black leading-tight sm:text-[13px]" style={{ color: c.ink }}>{c.name}</span>
                         <span className="hidden text-[10px] text-[var(--dim)] sm:block">{c.role} ・ <span className="whitespace-nowrap">{r.location === "indoor" ? "🏠 おうちの中" : r.location === "tent" ? (data.kaitaku.active && data.kaitaku.tentTier === 0 ? "🌿 仮小屋の中" : "⛺ テントの中") : "🌳 庭"}</span>{r.cold ? <> ・ <span className="whitespace-nowrap">🤧 風邪気味</span></> : null}</span>
-                        <span className="font-display block text-[10px] font-bold leading-tight text-[var(--dim)] sm:text-[11px] sm:leading-normal sm:text-[var(--text)]">{faceOf(r)}</span>
+                        <span className="font-display block text-[10px] font-bold leading-tight text-[var(--dim)] sm:text-[11px] sm:leading-normal sm:text-[var(--text)]">{r.condition.emoji} {faceOf(r)}</span>
                       </span>
                     </span>
                     <span className="mt-1.5 flex w-full flex-col gap-1 sm:hidden" aria-hidden>
@@ -10115,8 +10213,26 @@ export function App() {
                 <div className="min-w-0 flex-1">
                   <h2 className="font-display text-lg font-black" style={{ color: selChar.ink }}>
                     {selChar.full}
-                    <span className="ml-2 align-middle text-xs font-bold text-[var(--dim)]">{selChar.role} ・ {faceOf(sel)}</span>
+                    <span className="ml-2 align-middle text-xs font-bold text-[var(--dim)]">{selChar.role}</span>
                   </h2>
+                  {/* 状態ラベル: generated from the live combination of
+                      state / stats / temperature / status effects, with
+                      the reason it came out that way. The same label is
+                      spelled into illustration requests. */}
+                  <p className="mt-1 flex max-w-md flex-wrap items-center gap-x-2 gap-y-1">
+                    <span
+                      className={`font-display rounded-full px-2.5 py-1 text-[12px] font-black ${
+                        sel.condition.tone === "debuff"
+                          ? "bg-red-100 text-red-900 dark:bg-red-950 dark:text-red-200"
+                          : sel.condition.tone === "buff"
+                            ? "bg-emerald-100 text-emerald-900 dark:bg-emerald-950 dark:text-emerald-200"
+                            : "bg-[var(--surface2)] text-[var(--text)]"
+                      }`}
+                    >
+                      {sel.condition.emoji} {sel.condition.label}
+                    </span>
+                    <span className="text-[11px] font-bold text-[var(--dim)]">{sel.condition.detail}</span>
+                  </p>
                   {/* おうちボタン: lives inside this resident's own
                       character page （表示場所はキャラページの中） —
                       one resident at a time, the one whose page this

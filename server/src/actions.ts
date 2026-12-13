@@ -105,6 +105,18 @@ const residentOutSchema = z.object({
   state: z.enum(["awake", "asleep", "nightowl", "startled"]),
   location: z.enum(["indoor", "tent", "outdoor"]),
   cold: z.boolean(), // 風邪気味 (caught sleeping out in the rain last night)
+  // 状態ラベル: generated from the resident's live combination of
+  // state / stats / temperature / status effects (conditionOf below)
+  // — すやすや, ぷんぷんすやすや, あちあちぷんぷん… — with the
+  // short reason it came out that way. The same label is spelled
+  // into illustration requests, so the status panel and the drawing
+  // always describe the same child.
+  condition: z.object({
+    label: z.string(),
+    emoji: z.string(),
+    tone: z.string(), // buff | debuff | neutral
+    detail: z.string(),
+  }),
   // Unified buff / debuff view (timed effects + today's gift
   // effects + a cold), for badges and the status panel.
   statusFx: z.array(
@@ -358,6 +370,13 @@ const worldResponse = z.object({
           z.object({ name: z.string(), desc: z.string(), proposer: z.string() }),
         ),
         adopted: z.number().nullable(),
+        // "sensei" | "vote" | null (not decided yet); votes/ballots
+        // carry the residents' tally once a vote has been held.
+        adoptedBy: z.string().nullable(),
+        votes: z.array(z.number()).nullable(),
+        ballots: z
+          .array(z.object({ voter: z.string(), index: z.number() }))
+          .nullable(),
       })
       .nullable(),
     // Adopted designs of completed projects, keyed by stage number.
@@ -515,7 +534,7 @@ const worldResponse = z.object({
       .object({
         stage: z.number(),
         total: z.number(),
-        stages: z.array(z.object({ name: z.string(), emoji: z.string() })),
+        stages: z.array(z.object({ name: z.string(), emoji: z.string(), desc: z.string() })),
       })
       .nullable(),
     gadgets: z.array(z.string()),
@@ -1431,7 +1450,7 @@ export const KAITAKU_PROJECTS: readonly KaitakuProjectDef[] = [
   { key: "logbridge", name: "川の丸太橋", emoji: "🌉", desc: "増水の日でも対岸の採集場へ渡れる", spot: "bridge", need: { wood: 20, stone: 4 } },
   { key: "field", name: "畑と柵", emoji: "🌱", desc: "畑と水やり・収穫。柵ができればイノシシも来ない", spot: "farm", need: { wood: 18, stone: 6 } },
   { key: "smithy", name: "鍛冶場", emoji: "⚒️", desc: "鉱石で斧・ツルハシ・釣り竿を銅や鉄に進化できる", spot: "smithy", need: { wood: 10, stone: 20, clay: 4 } },
-  { key: "cabin", name: "おうち", emoji: "🏠", desc: "室内ビューと布団。寝床がぐっと良くなる", spot: "house", need: { wood: 30, stone: 12, copper: 3 } },
+  { key: "cabin", name: "おうち", emoji: "🛖", desc: "掘っ立て小屋から始めて3段階で豪華なおうちに育つ。1段階目から住める", spot: "house", need: { wood: 30, stone: 12, copper: 3 } },
   { key: "futondeck", name: "布団デッキ", emoji: "🛏️", desc: "外寝スポットが立派な布団デッキに", spot: "deck", need: { wood: 20, stone: 4 } },
   { key: "mineshaft", name: "洞窟の坑道整備", emoji: "🕳️", desc: "坑道を補強。鉄のツルハシがあれば最深部へ行ける", spot: "cave", need: { wood: 16, stone: 10, iron: 4 } },
   { key: "stargazer", name: "星見のツリーハウス", emoji: "🌌", desc: "開拓地いちばんの星見スポット", spot: "treehouse", need: { wood: 34, stone: 6, copper: 4, iron: 4 } },
@@ -1484,7 +1503,7 @@ export const SEASIDE_PROJECTS: readonly KaitakuProjectDef[] = [
   { key: "logbridge", name: "桟橋", emoji: "🌉", desc: "満潮の日でも沖の岩場や入江の向こう岸へ渡れる", spot: "bridge", need: { wood: 20, stone: 4 } },
   { key: "field", name: "潮風の畑と海藻干し場", emoji: "🌱", desc: "畑と水やり・収穫。海藻干し場で海の幸も干せる", spot: "farm", need: { wood: 18, stone: 6 } },
   { key: "smithy", name: "鍛冶場", emoji: "⚒️", desc: "貝殻と流木の小屋の鍛冶場。鉱石で斧・ツルハシ・釣り竿を銅や鉄に進化できる", spot: "smithy", need: { wood: 10, stone: 20, clay: 4 } },
-  { key: "cabin", name: "海の見える小屋", emoji: "🏠", desc: "室内ビューと布団。波の音を聞きながら眠れる", spot: "house", need: { wood: 30, stone: 12, copper: 3 } },
+  { key: "cabin", name: "海の見えるおうち", emoji: "🛖", desc: "掘っ立て小屋から3段階で、波の音の聞こえる豪華なおうちに育つ。1段階目から住める", spot: "house", need: { wood: 30, stone: 12, copper: 3 } },
   { key: "futondeck", name: "浜辺の布団デッキ", emoji: "🛏️", desc: "外寝スポットが立派な布団デッキに", spot: "deck", need: { wood: 20, stone: 4 } },
   { key: "mineshaft", name: "海食洞窟の整備", emoji: "🕳️", desc: "海食洞窟を整備して安全に奥へ。鉄の道具と小舟で沖の沈船まで行ける", spot: "cave", need: { wood: 16, stone: 10, iron: 4 } },
   { key: "stargazer", name: "灯台", emoji: "🗼", desc: "入江の岬に立つ灯台。完成で開拓完了", spot: "treehouse", need: { wood: 34, stone: 6, copper: 4, iron: 4 } },
@@ -1504,7 +1523,7 @@ export const DESERT_PROJECTS: readonly KaitakuProjectDef[] = [
   { key: "logbridge", name: "井戸と水路", emoji: "🌉", desc: "井戸と水路が開通すると、砂嵐の日でも泉の向こうの畑地へ行ける", spot: "bridge", need: { wood: 20, stone: 4 } },
   { key: "field", name: "灌漑畑とデーツ干し場", emoji: "🌱", desc: "水路で潤う畑と水やり・収穫。デーツ干し場で実りも干せる", spot: "farm", need: { wood: 18, stone: 6 } },
   { key: "smithy", name: "鍛冶場（遺跡石の小屋）", emoji: "⚒️", desc: "遺跡の石で組んだ小屋の鍛冶場。鉱石で斧・ツルハシ・釣り竿を銅や鉄に進化できる", spot: "smithy", need: { wood: 10, stone: 20, clay: 4 } },
-  { key: "cabin", name: "砂丘の見える小屋", emoji: "🏠", desc: "室内ビューと布団。窓から砂丘と星空が見える", spot: "house", need: { wood: 30, stone: 12, copper: 3 } },
+  { key: "cabin", name: "砂丘の見えるおうち", emoji: "🛖", desc: "掘っ立て小屋から3段階で、窓から砂丘と星空が見える豪華なおうちに育つ。1段階目から住める", spot: "house", need: { wood: 30, stone: 12, copper: 3 } },
   { key: "futondeck", name: "星見デッキの寝台", emoji: "🛏️", desc: "外寝スポットが星空のいちばん近くの寝台デッキに", spot: "deck", need: { wood: 20, stone: 4 } },
   { key: "mineshaft", name: "遺跡の整備", emoji: "🕳️", desc: "遺跡の発掘坑を整備して安全に奥へ。鉄のツルハシがあれば星図の間へ行ける", spot: "cave", need: { wood: 16, stone: 10, iron: 4 } },
   { key: "stargazer", name: "星の塔", emoji: "🌟", desc: "遺跡の岩山のふもとに立つ星見の塔。完成で開拓完了", spot: "treehouse", need: { wood: 34, stone: 6, copper: 4, iron: 4 } },
@@ -1706,15 +1725,16 @@ interface KaitakuState {
   lifeDone: string[]; // LIFE_PROJECTS keys standing on this land
   lifeNextAt: number; // epoch ms: the next proposal may arrive at/after this
   lifeCursor: number; // next pool index to offer (the rotation)
-  // --- おうちの段階開発 (2026-12-09, せんせい's decision): on lands
-  // from cycle 3 on, the house (the cabin slot) is built in three
-  // stages — 土台と骨組み → 壁と屋根 → 内装と仕上げ — each with its
-  // own progress, material share and celebration, instead of
-  // standing finished the moment its project completes. houseStage
-  // counts the finished house stages (0..3); the current stage's
-  // progress rides on world_state.build_progress, exactly like a
-  // project's. Lands before cycle 3 (and the original garden) keep
-  // the one-shot house, exactly as they were built.
+  // --- おうちの段階開発 (2026-12-09, reworked 2026-12-13 at
+  // せんせい's word — 「おうちは3段階で豪華になるようにしたかった。
+  // 最初は掘っ立て小屋から」): on lands from cycle 3 on, the house
+  // (the cabin slot) grows in three dwelling stages — 掘っ立て小屋 →
+  // しっかりした小屋 → 豪華なおうち — each with its own progress,
+  // material share and celebration, and livable from the shack on.
+  // houseStage counts the finished house stages (0..3); the current
+  // stage's progress rides on world_state.build_progress, exactly
+  // like a project's. Lands before cycle 3 (and the original
+  // garden) keep the one-shot house, exactly as they were built.
   houseStage: number; // 0..3
 }
 
@@ -1874,10 +1894,15 @@ async function saveKaitaku(db: Db, kt: KaitakuState) {
 // screen. There is one world per space, so every request agrees.
 let ACTIVE_CYCLE = 0;
 let ACTIVE_THEME: LandTheme = "forest";
+// The staged house's finished stages on the active land (cycle 3+;
+// see HOUSE_STAGES). buildUnlocked reads it so the 掘っ立て小屋 of
+// stage 1 already counts as a livable house.
+let ACTIVE_HOUSE_STAGE = 0;
 
 function setActiveLand(kt: KaitakuState) {
   ACTIVE_CYCLE = kt.cycle;
   ACTIVE_THEME = kt.theme;
+  ACTIVE_HOUSE_STAGE = kt.houseStage;
 }
 
 // The theme of any past or present land, from the recorded history
@@ -2003,7 +2028,20 @@ function buildUnlocked(stage: number, key: string): boolean {
     if (key === "pond" || key === "river") return true;
     const mapped = KAITAKU_FACILITY_OF[key] ?? key;
     const idx = projectsOfTheme(ACTIVE_THEME).findIndex((p) => p.key === mapped);
-    return idx >= 0 && stage > idx;
+    if (idx < 0) return false;
+    if (stage > idx) return true;
+    // おうちの段階開発: on a staged land (cycle 3+) the house is a
+    // dwelling from its first stage — the 掘っ立て小屋 already has a
+    // roof, futons and an indoor view; stages 2 and 3 only make it
+    // sturdier and grander. So while the cabin slot is the current
+    // project and at least one house stage stands, "house" counts as
+    // built everywhere (sleep spots, shelter, the indoor scene).
+    return (
+      mapped === "cabin" &&
+      ACTIVE_CYCLE >= 3 &&
+      stage === idx &&
+      ACTIVE_HOUSE_STAGE >= 1
+    );
   }
   const idx = BUILD_PROJECTS.findIndex((p) => p.key === key);
   return idx >= 0 && stage > idx;
@@ -2554,6 +2592,179 @@ function statusFxView(
   return out;
 }
 
+// ------------------------------------------------------------ 状態ラベル
+// One generated condition label per resident, composed from the live
+// combination of things that are true right now — sleeping / napping
+// / resting / collapsed / crying, body temperature band, hunger /
+// energy / mood, a cold, and the unified status effects — instead of
+// a single fixed word per state. A plain sleeper is すやすや, but a
+// sulky one is ぷんぷんすやすや, a roasted one あちあちすやすや, a
+// warm happy one ぽかぽかすやすや; awake, the two loudest factors
+// stack （あちあちぷんぷん, ペコペコねむねむ, ぽかぽかるんるん).
+// `detail` carries the short reason （体温37.8℃・ぷんぷん中…) so the
+// panel can show WHY the label came out that way. This is the one
+// place the label is made: getWorld ships it on every resident for
+// the status display, and illustrateScene spells the same label into
+// the illustration request, so the panel and the drawing never
+// describe two different children.
+type ConditionOut = { label: string; emoji: string; tone: string; detail: string };
+
+function conditionOf(input: {
+  hunger: number;
+  energy: number;
+  mood: number;
+  temp: number; // hundredths of a degree, like ResidentRow.temp
+  state: "awake" | "asleep" | "nightowl" | "startled";
+  collapsed: boolean;
+  crying: boolean;
+  napping: boolean;
+  resting: boolean;
+  cold: boolean;
+  fx: StatusFxOut[];
+}): ConditionOut {
+  const fxHas = (key: string) => input.fx.some((s) => s.key === key);
+  const tempC = (input.temp / 100).toFixed(1);
+  const hot = input.temp >= TEMP_HOT || fxHas("hot");
+  const hotSevere = input.temp >= TEMP_DRAIN_HOT_SEVERE;
+  const chilly = input.temp <= TEMP_COLD || fxHas("chilly");
+  const coldSevere = input.temp <= TEMP_DRAIN_COLD_SEVERE;
+  const tempWhy = hot
+    ? `体温${tempC}℃（${hotSevere ? "危険な暑さ" : "あつい"}）`
+    : chilly
+      ? `体温${tempC}℃（${coldSevere ? "危険な冷え" : "さむい"}）`
+      : "";
+
+  if (input.collapsed) {
+    return {
+      label: "ぐったり気絶",
+      emoji: "💤",
+      tone: "debuff",
+      detail: ["元気切れで気絶中", tempWhy].filter(Boolean).join("・"),
+    };
+  }
+  if (input.crying) {
+    return {
+      label: "わんわん大泣き",
+      emoji: "😭",
+      tone: "debuff",
+      detail: [`機嫌${input.mood}`, tempWhy].filter(Boolean).join("・"),
+    };
+  }
+
+  // Sleeping (night sleep or an afternoon nap): すやすや with the
+  // loudest modifier in front of it.
+  if (input.state === "asleep" || input.napping) {
+    const where = input.napping ? "お昼寝中" : "眠っている";
+    const mods: { label: string; emoji: string; tone: string; why: string }[] = [
+      ...(hotSevere ? [{ label: "あちあち寝苦しそう", emoji: "🥵", tone: "debuff", why: tempWhy }] : []),
+      ...(hot && !hotSevere ? [{ label: "あちあちすやすや", emoji: "🥵", tone: "debuff", why: tempWhy }] : []),
+      ...(coldSevere ? [{ label: "ぶるぶる震え寝", emoji: "🥶", tone: "debuff", why: tempWhy }] : []),
+      ...(chilly && !coldSevere ? [{ label: "ぶるぶるすやすや", emoji: "🥶", tone: "debuff", why: tempWhy }] : []),
+      ...(fxHas("grumpy") ? [{ label: "ぷんぷんすやすや", emoji: "💢", tone: "debuff", why: "ぷんぷんしたまま寝た" }] : []),
+      ...(fxHas("drunk") ? [{ label: "べろべろすやすや", emoji: "🥴", tone: "neutral", why: "べろべろで寝落ち" }] : []),
+      ...(fxHas("tipsy") ? [{ label: "ほろ酔いすやすや", emoji: "🍺", tone: "buff", why: "ほろ酔いで寝た" }] : []),
+      ...(input.cold ? [{ label: "ぐずぐずすやすや", emoji: "🤧", tone: "debuff", why: "風邪気味" }] : []),
+      ...(fxHas("sulky") || input.mood < 35
+        ? [{ label: "しょんぼりすやすや", emoji: "😞", tone: "debuff", why: `機嫌${input.mood}` }]
+        : []),
+      ...(input.hunger < 35 ? [{ label: "ペコペコすやすや", emoji: "🍙", tone: "debuff", why: `お腹${input.hunger}` }] : []),
+      ...(fxHas("warm") ? [{ label: "ぽかぽかすやすや", emoji: "🧣", tone: "buff", why: "あったか" }] : []),
+      ...(input.mood >= 80 ? [{ label: "にこにこすやすや", emoji: "😊", tone: "buff", why: `機嫌${input.mood}` }] : []),
+      ...(input.energy < 30 ? [{ label: "ぐっすりすやすや", emoji: "💤", tone: "neutral", why: `元気${input.energy}` }] : []),
+    ];
+    const mod = mods[0];
+    if (mod) {
+      return { label: mod.label, emoji: mod.emoji, tone: mod.tone, detail: [where, mod.why].filter(Boolean).join("・") };
+    }
+    return { label: "すやすや", emoji: "💤", tone: "neutral", detail: where };
+  }
+
+  // Worn out and resting at home, still awake.
+  if (input.resting) {
+    if (hot) return { label: "あちあちひと休み", emoji: "🥵", tone: "debuff", detail: ["おうちで休憩中", tempWhy].join("・") };
+    if (chilly) return { label: "ぶるぶるひと休み", emoji: "🥶", tone: "debuff", detail: ["おうちで休憩中", tempWhy].join("・") };
+    return { label: "うとうとひと休み", emoji: "🏠", tone: "neutral", detail: `おうちで休憩中・元気${input.energy}` };
+  }
+
+  if (input.state === "startled") {
+    return { label: "びっくりぱっちり", emoji: "👀", tone: "neutral", detail: "びっくりして起きた" };
+  }
+
+  // Awake (a night owl included): stack the two loudest factors.
+  type Part = { word: string; emoji: string; tone: string; why: string };
+  const parts: Part[] = [];
+  const add = (cond: boolean, part: Part) => {
+    if (cond) parts.push(part);
+  };
+  add(fxHas("drunk"), { word: "べろべろ", emoji: "🥴", tone: "neutral", why: "べろべろ" });
+  add(hotSevere, { word: "あちあちぐったり", emoji: "🥵", tone: "debuff", why: tempWhy });
+  add(hot && !hotSevere, { word: "あちあち", emoji: "🥵", tone: "debuff", why: tempWhy });
+  add(coldSevere, { word: "ぶるぶるふらふら", emoji: "🥶", tone: "debuff", why: tempWhy });
+  add(chilly && !coldSevere, { word: "ぶるぶる", emoji: "🥶", tone: "debuff", why: tempWhy });
+  add(fxHas("grumpy"), { word: "ぷんぷん", emoji: "💢", tone: "debuff", why: "ぷんぷん中" });
+  add(input.cold, { word: "風邪ぐずぐず", emoji: "🤧", tone: "debuff", why: "風邪気味" });
+  add(fxHas("tummy"), { word: "お腹きゅるきゅる", emoji: "😣", tone: "debuff", why: "お腹の不調" });
+  add(fxHas("sulky") && !fxHas("grumpy"), { word: "しょんぼり", emoji: "😞", tone: "debuff", why: "しょんぼり中" });
+  add(fxHas("tipsy"), { word: "ほろ酔い", emoji: "🍺", tone: "buff", why: "ほろ酔い" });
+  add(fxHas("crash"), { word: "カフェイン切れ", emoji: "😩", tone: "debuff", why: "カフェイン切れ" });
+  add(!fxHas("crash") && (fxHas("sleepy") || input.energy < 30), {
+    word: "ねむねむ",
+    emoji: "🥱",
+    tone: "debuff",
+    why: fxHas("sleepy") ? "眠気" : `元気${input.energy}`,
+  });
+  add(input.hunger < 35, { word: "ペコペコ", emoji: "🍙", tone: "debuff", why: `お腹${input.hunger}` });
+  add(input.mood < 35 && !fxHas("grumpy") && !fxHas("sulky"), {
+    word: "ご機嫌ななめ",
+    emoji: "😤",
+    tone: "debuff",
+    why: `機嫌${input.mood}`,
+  });
+  add(fxHas("warm") && !hot, { word: "ぽかぽか", emoji: "🧣", tone: "buff", why: "あったか" });
+  add(fxHas("inspiration"), { word: "ひらめき", emoji: "💡", tone: "buff", why: "ひらめき中" });
+  add(fxHas("focus"), { word: "こつこつ集中", emoji: "🎯", tone: "buff", why: "集中中" });
+  add(fxHas("fragrant"), { word: "いい香り", emoji: "🌸", tone: "buff", why: "いい香り" });
+  add(fxHas("refreshed"), { word: "スッキリ", emoji: "✨", tone: "buff", why: "スッキリ" });
+  const luckFx = input.fx.find((s) => s.key === "luck");
+  add(!!luckFx, {
+    word: luckFx?.label === "不運" ? "不運" : "幸運",
+    emoji: "🍀",
+    tone: luckFx?.label === "不運" ? "debuff" : "buff",
+    why: luckFx?.label === "不運" ? "今日は不運" : "今日は幸運",
+  });
+  add(fxHas("reading"), { word: "没頭", emoji: "📖", tone: "neutral", why: "読み物に没頭中" });
+  add(input.mood >= 80, { word: "るんるん", emoji: "🎵", tone: "buff", why: `機嫌${input.mood}` });
+  add(input.energy >= 85, { word: "げんきいっぱい", emoji: "⚡", tone: "buff", why: `元気${input.energy}` });
+  add(input.hunger >= 85, { word: "まんぷく", emoji: "🍙", tone: "buff", why: `お腹${input.hunger}` });
+
+  const owl = input.state === "nightowl";
+  // A severe temperature already says it all; anything else stacks
+  // its top two factors, and a lone cheerful factor gets ごきげん
+  // behind it （ぽかぽかごきげん).
+  const chosen = hotSevere || coldSevere ? parts.slice(0, 1) : parts.slice(0, 2);
+  if (chosen.length === 1 && chosen[0]?.tone === "buff" && input.mood >= 65 && !owl) {
+    chosen.push({ word: "ごきげん", emoji: "😊", tone: "buff", why: `機嫌${input.mood}` });
+  }
+  if (chosen.length === 0) {
+    if (owl) return { label: "夜更かし中", emoji: "🦉", tone: "neutral", detail: "夜更かししている" };
+    if (input.mood >= 65) return { label: "ごきげん", emoji: "😊", tone: "buff", detail: `機嫌${input.mood}` };
+    if (input.mood >= 45) return { label: "のほほん", emoji: "🌿", tone: "neutral", detail: `機嫌${input.mood}` };
+    return { label: "ぼんやり", emoji: "🫧", tone: "neutral", detail: `機嫌${input.mood}` };
+  }
+  const label = chosen.map((p) => p.word).join("") + (owl ? "夜更かし" : "");
+  const tone = chosen.some((p) => p.tone === "debuff")
+    ? "debuff"
+    : chosen.some((p) => p.tone === "buff")
+      ? "buff"
+      : "neutral";
+  return {
+    label,
+    emoji: chosen[0]?.emoji ?? "🌿",
+    tone,
+    detail: [...chosen.map((p) => p.why), ...(owl ? ["夜更かし中"] : [])].join("・"),
+  };
+}
+
 // ------------------------------------------------------------ item box
 // What each resident tends to find and bring back on their rounds —
 // a tendency, not a rule: sometimes they bring something off-type.
@@ -2895,6 +3106,14 @@ interface MiscState {
   // blankets once and stamps this true, so blankets woven on THIS
   // land afterwards are never touched by it.
   blanketCarryoverRepairDone: boolean;
+  // One-time stamp for せんせい's 2026-12-13 decision 「今のお家も
+  // 第一段階に戻そう」: the desert land's house — finished before
+  // the dwelling-stage rework and counted as the grand house — is
+  // put back to stage 1 （掘っ立て小屋） exactly once, so it grows
+  // through the stages like every later land's house. The stamp
+  // makes the reset idempotent forever: once the house has grown
+  // grand again, the action can never rewind it a second time.
+  houseShackResetDone: boolean;
   // Wet-nap shelter: a napper whose place is the indoor sleeping
   // spot — carried in out of the rain/snow by a friend (the wet-nap
   // rescue / cold carry in runTick, or a carry instruction), or put
@@ -3362,6 +3581,7 @@ function parseMiscFields(text: string | null | undefined): MiscState {
       : [],
     tentSleepRepairDone: raw.tentSleepRepairDone === true,
     blanketCarryoverRepairDone: raw.blanketCarryoverRepairDone === true,
+    houseShackResetDone: raw.houseShackResetDone === true,
     thrownOut: Array.isArray(raw.thrownOut)
       ? raw.thrownOut
           .filter(
@@ -5124,9 +5344,10 @@ async function celebrateCompletion(
 }
 
 // ------------------------------------------------------------ おうちの段階開発
-// One stage of the staged house finishes (frame / walls / finish is
-// NOT celebrated here — the third stage completes the cabin project
-// itself and takes the ordinary celebrateCompletion path). The
+// One stage of the staged house finishes (the shack / the sturdy
+// cabin — the third stage, the grand house, is NOT celebrated here:
+// it completes the cabin project itself and takes the ordinary
+// celebrateCompletion path). The
 // celebration mirrors a project completion at a smaller scale: a
 // generated diary scene (kind "building"), an album memory filed
 // against the stage the builders are standing on (its painting is
@@ -5150,14 +5371,14 @@ async function celebrateHouseStage(
   const cast = participants.length > 0 ? participants : [];
   const out = await genEventDialogue(ctx, {
     participants: cast.slice(0, 4),
-    situation: `開拓地で段階的に作っている「${houseName}」の工事が、${stageIndex + 1}段階目の「${def.name}」まで進んだ場面。${def.desc}。おうちはまだ完成ではないけれど、一段ずつ形になっていく手応えと、次の段階へのワクワクを込めて、お祝いの会話を2〜3行。`,
+    situation: `開拓地で段階的に育てている「${houseName}」が、${stageIndex + 1}段階目の「${def.name}」になった場面。${def.desc}。${stageIndex === 0 ? "今日から屋根の下で眠れる喜びと、" : "住み心地が一段良くなった手応えと、"}次の段階でさらに豪華になるワクワクを込めて、お祝いの会話を2〜3行。`,
     phase,
     weather,
     fallback: {
-      narration: `${houseName}の工事が一歩進んで、${def.name}ができた。${def.desc}。`,
+      narration: `${houseName}が一歩育って、${def.name}になった。${def.desc}。`,
       lines: [
-        { speaker: "mozuku", text: `${def.name}、できたよー！おうち、だんだん形になってきたね！` },
-        { speaker: "mekabu", text: "やったー！ぼくも材料運んだんだよ！次はもっと育つね！" },
+        { speaker: "mozuku", text: stageIndex === 0 ? `${def.name}、できたよー！今日から屋根の下で眠れるね！` : `${def.name}になったよー！おうち、だんだん豪華になってきたね！` },
+        { speaker: "mekabu", text: "やったー！ぼくも材料運んだんだよ！次はもっと豪華になるね！" },
       ],
     },
   });
@@ -5438,6 +5659,7 @@ async function applyBuildProgress(
       }
       if (p >= 100 && hsNow === HOUSE_STAGE_TOTAL - 1) {
         kt.houseStage = HOUSE_STAGE_TOTAL;
+        setActiveLand(kt);
         await saveKaitaku(db, kt);
         for (const f of finished) {
           await celebrateHouseStage(ctx, db, kt, f, participants, phase, weather, localDate);
@@ -5446,6 +5668,7 @@ async function applyBuildProgress(
         progressAmount = p - 100;
       } else {
         kt.houseStage = hsNow;
+        setActiveLand(kt);
         await patchWorld(db, { buildProgress: p });
         await saveKaitaku(db, kt);
         for (const f of finished) {
@@ -5457,28 +5680,14 @@ async function applyBuildProgress(
   }
   const calc = calcProgress(stage, progressBase, progressAmount);
   const done = calc.done[0] ?? null;
-  // 移行ゲート: on a frontier land, a completion whose next-stage
-  // painting is not yet adopted + anchor-measured does NOT advance
-  // the stage. The work itself is finished (progress rests at 100,
-  // the project is returned as done), the painting is queued, and
-  // processStageGates performs the transition — celebration
-  // included — once the picture is ready. The original garden is
-  // exempt: its stages all have built-in paintings.
-  if (done && ACTIVE_CYCLE > 0) {
-    const bg = parseBgState(st.buildBg);
-    const targetGid = gidOf(stage + 1); // the first stage this completion would move to
-    if (bg.gate && bg.gate.toGid !== targetGid) {
-      // Another transition is already waiting on its painting:
-      // extra progress has nowhere to go yet.
-      return done;
-    }
-    if (!paintingGateReady(bg, targetGid)) {
-      bg.gate = { toGid: targetGid };
-      queueGatePainting(bg, targetGid);
-      await patchWorld(db, { buildStage: stage, buildProgress: 100, buildBg: JSON.stringify(bg) });
-      return done;
-    }
-  }
+  // 工事と絵は切り離す: a finished project advances the stage at
+  // once, even on a frontier land whose next-stage painting is
+  // still being generated / verified. The painting catches up
+  // asynchronously (settleDesignOnCompletion queues it inside the
+  // celebration, and the client keeps the newest adopted painting
+  // on screen meanwhile) — holding the whole construction queue
+  // hostage to a vision check left finished work sitting at 100%
+  // for as long as candidates kept failing verification.
   await patchWorld(db, { buildStage: calc.stage, buildProgress: calc.progress });
   if (done) await celebrateCompletion(ctx, db, done, participants, phase, weather, undefined, localDate);
   return done;
@@ -5679,12 +5888,16 @@ async function applyKaitakuDeparture(
   return entry;
 }
 
-// The transition gate's engine, run at the top of every tick:
-// completes a gated stage transition whose painting + anchors are
-// ready (a building completion, or a prepared departure), and keeps
-// gate-critical paintings re-queued — a give-up on one of those is
-// a cooldown, never a dead end, and the lived land's own arrival
-// painting heals the same way if it ever failed.
+// The transition gate's engine, run at the top of every tick. A
+// prepared departure still waits for the new land's bare painting
+// (there is no earlier painting of that land to stand on), and
+// gate-critical paintings stay re-queued — a give-up on one of
+// those is a cooldown, never a dead end. A building completion no
+// longer waits here: a legacy gate left by the old rule is settled
+// on the spot (the stage advances, the celebration runs, and the
+// painting job carries on asynchronously), and the current
+// stage's own missing painting heals the same way the arrival
+// painting does.
 async function processStageGates(ctx: Ctx, db: Db, opts: TickOpts): Promise<void> {
   const st = await loadWorld(db);
   if (!st || (st.buildInitialized ?? 0) === 0) return;
@@ -5740,14 +5953,19 @@ async function processStageGates(ctx: Ctx, db: Db, opts: TickOpts): Promise<void
   // the placeholder backdrop with a give-up record).
   if (kt.cycle > 0) requeue(gidOf(0));
 
-  // --- a building completion waiting on its painting.
+  // --- a building completion left waiting on its painting by the
+  // old gate rule: settle it now. The work is finished; the stage
+  // advances and the celebration runs whether or not the painting
+  // has passed verification yet, and the painting job (pending /
+  // candidate / retryMissing) is preserved for the client driver
+  // to finish asynchronously.
   if (bg.gate) {
     const gid = bg.gate.toGid;
     const land = landOfGid(gid);
     if (land.cycle !== kt.cycle || land.stage < 1 || land.stage > activeProjects().length) {
       bg.gate = null; // stale gate (debug jump / reset): drop it
       bgDirty = true;
-    } else if (paintingGateReady(bg, gid)) {
+    } else {
       const project = activeProjects()[land.stage - 1] as BuildProject;
       bg.gate = null;
       await patchWorld(db, { buildStage: land.stage, buildProgress: 0, buildBg: JSON.stringify(bg) });
@@ -5756,10 +5974,17 @@ async function processStageGates(ctx: Ctx, db: Db, opts: TickOpts): Promise<void
         st.weatherKey === opts.localDate && st.weather ? (st.weather as Weather) : "sunny";
       const residents = await loadResidents(db);
       await celebrateCompletion(ctx, db, project, residents, phase, weather, undefined, opts.localDate);
-    } else {
-      requeue(gid);
+      return; // the tick continues on the new stage
     }
   }
+
+  // --- the current stage's own painting heals if it is missing:
+  // a completion painting that gave up (or whose job was lost)
+  // is queued again after its cooldown, so the picture catches
+  // up with the construction instead of the stage living forever
+  // on an earlier stage's painting. Stages whose painting stands
+  // (keys present) are untouched, as is a job already in flight.
+  if (kt.cycle > 0 && (st.buildStage ?? 0) >= 1) requeue(gidOf(st.buildStage ?? 0));
   await saveBg();
 }
 
@@ -5780,6 +6005,15 @@ interface BuildDesignState {
   forStage: number;
   proposals: DesignProposal[];
   adopted: number | null;
+  // How the adopted proposal was decided: せんせい's pick, or the
+  // residents' vote (held on request from the panel, or at completion
+  // time). Absent on meetings stored before voting could be called
+  // early — those read as せんせい's pick when adopted is set.
+  adoptedBy?: "sensei" | "vote";
+  // The vote's tally per proposal and who backed what, kept so the
+  // panel can show the result (「もづく案 3票」) after the vote.
+  votes?: number[];
+  ballots?: { voter: string; index: number }[];
 }
 interface AdoptedDesign {
   name: string;
@@ -5816,7 +6050,7 @@ interface TerrainTemplate {
 interface BuildBgState {
   keys: Record<string, string>; // stage -> adopted painting blob key
   pending: number | null; // stage awaiting generate + verify
-  candidate: { stage: number; key: string; attempt: number } | null;
+  candidate: { stage: number; key: string; attempt: number; houseFormV?: number } | null;
   failed: Record<string, boolean>; // stage -> verification gave up
   retryMissing: string[]; // landmark keys the last candidate lacked
   anchors: Record<string, BgAnchors>; // stage -> measured layout of its adopted painting
@@ -5872,8 +6106,8 @@ interface BuildBgState {
   // おうちの段階開発: the house stage (0..3 — see houseStageOf) each
   // adopted painting of the cabin slot's stage was verified at, keyed
   // by global stage id. A painting whose house stage no longer
-  // matches the land's (a finished house before its frame was ever
-  // raised, a bare frame after the walls went up) shows the wrong
+  // matches the land's (a grand house while only the shack stands,
+  // a shack after the sturdy cabin went up) shows the wrong
   // house, so the live garden stops using it and the tick re-queues
   // a repaint — the tent-tier rule, one slot later. Only paintings
   // of the cabin-construction stage on cycle 3+ lands are recorded.
@@ -5882,6 +6116,14 @@ interface BuildBgState {
   // gave up: a stage advance after a failure is a new painting job
   // and may retry; a failure at the current stage stays given up.
   houseFailedStage: Record<string, number>; // global stage id -> 0..3
+  // The house-form version (HOUSE_FORM_VERSION) each adopted
+  // painting past the cabin slot was generated under, keyed by
+  // global stage id. A painting from before the dwelling-stage
+  // rework (version 1, absent here) shows the plain one-shot cabin
+  // where the grand house should stand, so the tick queues one
+  // repaint for the current stage; the old painting stays on screen
+  // until the grand-house candidate is adopted.
+  houseFormV: Record<string, number>; // global stage id -> version
   // Stage transition gate （絵ができてから移行する）: on a frontier
   // land, a project completion whose next-stage painting is not yet
   // adopted AND anchor-measured does not advance the stage. The work
@@ -6126,10 +6368,29 @@ function parseDesignState(text: string | null | undefined): BuildDesignState | n
     )
     .slice(0, 3);
   if (proposals.length < 2) return null;
+  const adopted =
+    typeof raw.adopted === "number" && raw.adopted >= 0 && raw.adopted < proposals.length
+      ? raw.adopted
+      : null;
   return {
     forStage: raw.forStage,
     proposals,
-    adopted: typeof raw.adopted === "number" && raw.adopted >= 0 && raw.adopted < proposals.length ? raw.adopted : null,
+    adopted,
+    adoptedBy: adopted == null ? undefined : raw.adoptedBy === "vote" ? "vote" : "sensei",
+    votes:
+      Array.isArray(raw.votes) && raw.votes.length === proposals.length
+        ? raw.votes.map((v) => (typeof v === "number" && Number.isFinite(v) ? Math.max(0, Math.floor(v)) : 0))
+        : undefined,
+    ballots: Array.isArray(raw.ballots)
+      ? raw.ballots.filter(
+          (b): b is { voter: string; index: number } =>
+            !!b &&
+            typeof b.voter === "string" &&
+            typeof b.index === "number" &&
+            b.index >= 0 &&
+            b.index < proposals.length,
+        )
+      : undefined,
   };
 }
 
@@ -6156,7 +6417,12 @@ function parseBgState(text: string | null | undefined): BuildBgState {
     pending: typeof raw.pending === "number" ? raw.pending : null,
     candidate:
       raw.candidate && typeof raw.candidate.stage === "number" && typeof raw.candidate.key === "string"
-        ? { stage: raw.candidate.stage, key: raw.candidate.key, attempt: typeof raw.candidate.attempt === "number" ? raw.candidate.attempt : 1 }
+        ? {
+            stage: raw.candidate.stage,
+            key: raw.candidate.key,
+            attempt: typeof raw.candidate.attempt === "number" ? raw.candidate.attempt : 1,
+            houseFormV: typeof raw.candidate.houseFormV === "number" ? raw.candidate.houseFormV : undefined,
+          }
         : null,
     failed: raw.failed && typeof raw.failed === "object" ? (raw.failed as Record<string, boolean>) : {},
     retryMissing: Array.isArray(raw.retryMissing) ? raw.retryMissing.filter((x): x is string => typeof x === "string") : [],
@@ -6192,6 +6458,15 @@ function parseBgState(text: string | null | undefined): BuildBgState {
       if (raw.houseFailedStage && typeof raw.houseFailedStage === "object") {
         for (const [k, v] of Object.entries(raw.houseFailedStage as Record<string, unknown>)) {
           if (typeof v === "number" && v >= 0 && v <= 3) out[k] = Math.floor(v);
+        }
+      }
+      return out;
+    })(),
+    houseFormV: ((): Record<string, number> => {
+      const out: Record<string, number> = {};
+      if (raw.houseFormV && typeof raw.houseFormV === "object") {
+        for (const [k, v] of Object.entries(raw.houseFormV as Record<string, unknown>)) {
+          if (typeof v === "number" && v >= 0) out[k] = Math.floor(v);
         }
       }
       return out;
@@ -7057,8 +7332,8 @@ const PROJECT_DESIGN_FEATURES: Record<string, { name: string; desc: string }[]> 
     { name: "ふいごの鍛冶場", desc: "大きな革のふいごが自慢の鍛冶場。壁に道具がずらりと掛かる。" },
   ],
   cabin: [
-    { name: "丸太小屋", desc: "自分たちで伐った丸太を積んだ小屋。窓辺に干し草の花かご。" },
-    { name: "石と木の家", desc: "下半分を川原の石、上を板張りにした家。煙突から細い煙。" },
+    { name: "丸太の大窓の家", desc: "掘っ立て小屋から育てて、最後は丸太壁に大きな窓とベランダのある豪華なおうちに。窓辺に干し草の花かご。" },
+    { name: "石と木の豪邸", desc: "下半分を川原の石、上を板張りにした二階建て。煙突とベランダつきの、土地いちばんの家。" },
   ],
   futondeck: [
     { name: "川見デッキ", desc: "川のせせらぎが聞こえる向きに張り出した布団デッキ。" },
@@ -7104,8 +7379,8 @@ const SEASIDE_DESIGN_FEATURES: Record<string, { name: string; desc: string }[]> 
     { name: "ふいごの鍛冶場", desc: "大きな革のふいごが自慢の鍛冶場。壁に道具がずらりと掛かる。" },
   ],
   cabin: [
-    { name: "海見の小屋", desc: "丸い窓から入江が見える小屋。窓辺に貝殻のモビール。" },
-    { name: "石と流木の家", desc: "下半分を浜の石、上を流木の板張りにした家。煙突から細い煙。" },
+    { name: "海見の大窓の家", desc: "掘っ立て小屋から育てて、最後は入江に面したベランダと大きな窓のある豪華なおうちに。窓辺に貝殻のモビール。" },
+    { name: "石と流木の豪邸", desc: "下半分を浜の石、上を流木の板張りにした二階建て。煙突とベランダつきの、入江いちばんの家。" },
   ],
   futondeck: [
     { name: "波音デッキ", desc: "波の音が聞こえる向きに張り出した布団デッキ。" },
@@ -7152,8 +7427,8 @@ const DESERT_DESIGN_FEATURES: Record<string, { name: string; desc: string }[]> =
     { name: "ふいごの鍛冶場", desc: "大きな革のふいごが自慢の鍛冶場。壁に道具がずらりと掛かる。" },
   ],
   cabin: [
-    { name: "砂丘見の小屋", desc: "大きな窓から砂丘が見える小屋。窓辺に星図の石板のかけら。" },
-    { name: "石とヤシの家", desc: "下半分を遺跡の石、上をヤシの板張りにした家。煙突から細い煙。" },
+    { name: "砂丘見の大窓の家", desc: "掘っ立て小屋から育てて、最後は大きな窓から砂丘と星空が見える豪華なおうちに。窓辺に星図の石板のかけら。" },
+    { name: "石とヤシの豪邸", desc: "下半分を遺跡の石、上をヤシの板張りにした二階建て。煙突と日よけベランダつきの、オアシスいちばんの家。" },
   ],
   futondeck: [
     { name: "星見デッキ", desc: "星空のいちばん近くに張り出した寝台デッキ。手すりに星座盤。" },
@@ -7286,19 +7561,24 @@ function campSceneDesc(tier: 0 | 1, theme: LandTheme = "forest"): string {
 
 // ------------------------------------------------------------ おうちの段階開発
 // From the third land on (cycle >= 3 — the desert land is the first),
-// the house develops in stages like the rest of the frontier work
-// (せんせい's decision, 2026-12-09): the cabin slot's construction is
-// split into three sequential stages, each with its own progress
-// (riding on build_progress while the cabin is the current project),
-// its own share of the cabin's material need, its own diary
-// celebration and journal page, and its own form in the land's
-// painting (bare frame → walls and roof → the finished house),
-// repainted through the same verified gate as the tent tier. The
-// house's functions (indoor view, beds, a roof overhead) still unlock
-// only when the third stage completes the cabin project — the stages
-// are the DEVELOPMENT growing, not partial unlocks. The seaside
-// house (cycle 2) and every earlier land keep the one-shot build:
-// houseStageOf answers 0 there and every staged path stays inert.
+// the house grows in three dwelling stages (せんせい, 2026-12-13:
+// 「おうちは3段階で豪華になるようにしたかった。最初は掘っ立て小屋
+// から」): ①掘っ立て小屋 → ②しっかりした小屋 → ③豪華なおうち.
+// Each stage has its own progress (riding on build_progress while
+// the cabin is the current project), its own share of the cabin's
+// material need (the shack is cheap, the grand house dear), its own
+// diary celebration and journal page, and its own form in the
+// land's painting, repainted through the same verified gate as the
+// tent tier. The house is LIVABLE from stage 1 — the shack already
+// unlocks the indoor view, futons and a roof overhead (see
+// buildUnlocked); stages 2 and 3 make it sturdier, then grand.
+// The seaside house (cycle 2) and every earlier land keep the
+// one-shot build: houseStageOf answers 0 there and every staged
+// path stays inert. The desert land's house already stood finished
+// when this rework landed and at first counted as stage 3, the
+// grand house; せんせい then decided 「今のお家も第一段階に戻そう」
+// (2026-12-13), so resetHouseToShack puts it back to stage 1 once
+// and it regrows through the stages like any later land's house.
 interface HouseStageDef {
   key: string;
   name: string;
@@ -7307,10 +7587,18 @@ interface HouseStageDef {
 }
 const HOUSE_STAGE_TOTAL = 3;
 const HOUSE_STAGES: readonly HouseStageDef[] = [
-  { key: "frame", name: "土台と骨組み", emoji: "🏗️", desc: "おうちの土台を固めて、柱と梁を組み上げたところ。家の輪郭が見えてきた" },
-  { key: "walls", name: "壁と屋根", emoji: "🧱", desc: "壁と屋根がついて、おうちらしい姿になった。雨風はしのげるけど、内側はまだこれから" },
-  { key: "finish", name: "内装と仕上げ", emoji: "🏠", desc: "内装と仕上げが済めば、おうちの完成" },
+  { key: "shack", name: "掘っ立て小屋", emoji: "🛖", desc: "丸太と板を寄せ集めた掘っ立て小屋。すきま風はあるけど、屋根の下で布団を敷いて眠れる、最初のおうち" },
+  { key: "sturdy", name: "しっかりした小屋", emoji: "🏠", desc: "壁と屋根をしっかり直して、窓と扉がついた小屋。雨風をしのいで、ほっとできるおうちに" },
+  { key: "grand", name: "豪華なおうち", emoji: "🏡", desc: "ベランダと煙突、大きな窓のある豪華なおうち。暮らしの中心になる、みんなの自慢のおうち" },
 ];
+// The house-form version paintings are generated under: 1 = the old
+// construction phases (frame / walls / plain finished cabin), 2 =
+// the dwelling stages above (shack / sturdy cabin / grand house).
+// A candidate records the version its prompt was composed under, an
+// adopted painting keeps it (bg.houseFormV), and the tick queues one
+// repaint for a staged land past the cabin whose current painting
+// still shows the old plain cabin instead of the grand house.
+const HOUSE_FORM_VERSION = 2;
 function houseStagedLand(kt: KaitakuState): boolean {
   return kt.cycle >= 3;
 }
@@ -7331,19 +7619,23 @@ function houseStageOf(kt: KaitakuState, buildStage: number): number {
 function houseStageDef(stage: number): HouseStageDef {
   return HOUSE_STAGES[Math.max(0, Math.min(HOUSE_STAGE_TOTAL - 1, stage))] as HouseStageDef;
 }
-// One stage's share of the cabin project's material need: the need
-// split into thirds (earlier stages take the remainder), so the
-// three stages together consume exactly the one-shot amount.
+// One stage's share of the cabin project's material need: the shack
+// is cobbled together cheaply, the grand house takes the most —
+// 20% / 35% / 45% of the need, the last stage taking the remainder
+// so the three stages together consume exactly the one-shot amount.
+const HOUSE_STAGE_SHARE = [0.2, 0.35, 0.45] as const;
 function houseStageNeed(kt: KaitakuState, stage: number): Partial<Record<MaterialKey, number>> {
   const cabin = projectsOfTheme(kt.theme).find((p) => p.key === "cabin") as KaitakuProjectDef | undefined;
   const out: Partial<Record<MaterialKey, number>> = {};
   if (!cabin) return out;
+  const shareOf = (total: number, i: number): number =>
+    i >= HOUSE_STAGE_TOTAL - 1
+      ? total - shareOf(total, 0) - shareOf(total, 1)
+      : Math.max(total > 0 ? 1 : 0, Math.round(total * (HOUSE_STAGE_SHARE[i] ?? 0)));
   for (const m of MATERIAL_KEYS) {
     const total = cabin.need[m] ?? 0;
     if (total <= 0) continue;
-    const base = Math.floor(total / HOUSE_STAGE_TOTAL);
-    const rem = total - base * HOUSE_STAGE_TOTAL;
-    out[m] = base + (stage < rem ? 1 : 0);
+    out[m] = Math.max(0, shareOf(total, Math.max(0, Math.min(HOUSE_STAGE_TOTAL - 1, stage))));
   }
   return out;
 }
@@ -7367,23 +7659,32 @@ function consumeForHouseProgress(kt: KaitakuState, want: number): number {
   }
   return allowed;
 }
-// How the house's current form reads in a stage painting (and in its
-// verification): stage 1 = the bare frame, 2 = walls and roof up,
-// 3 = the finished house (the cabin project's own scene).
+// How the house's current form reads in a stage painting (and in
+// its verification): stage 1 = the ramshackle 掘っ立て小屋 the
+// residents already live in, stage 2 = the sturdy little cabin,
+// stage 3 = the grand house, the finest home on the land. The
+// adopted design (the meeting's pick for the cabin slot) is woven
+// in by the painting prompt on top of the stage-3 form.
 function houseSceneDesc(stage: number, theme: LandTheme): string {
   if (stage <= 1) {
     return theme === "desert"
-      ? "the stone foundation and bare palm-trunk frame of a small house under construction — sun-dried brick footings, upright posts and roof beams, no walls yet"
+      ? "a rough makeshift shack hut cobbled together from palm trunks, scrap planks and sun-dried mud bricks in the left background, with a slightly crooked palm-frond roof, a cloth curtain for a doorway and one small crooked window — clearly a humble, ramshackle first dwelling, but lived-in, with futons and a lantern visible at its doorway"
       : theme === "seaside"
-        ? "the foundation and bare driftwood frame of a small house under construction — stone footings, upright posts and roof beams, no walls yet"
-        : "the foundation and bare wooden frame of a small house under construction — stone footings, upright posts and roof beams, no walls yet";
+        ? "a rough makeshift shack hut cobbled together from driftwood planks and weathered boards in the left background, with a slightly crooked patched-sailcloth roof, a cloth curtain for a doorway and one small crooked window — clearly a humble, ramshackle first dwelling, but lived-in, with futons and a lantern visible at its doorway"
+        : "a rough makeshift shack hut cobbled together from rough logs and scrap planks in the left background, with a slightly crooked shingle roof, a cloth curtain for a doorway and one small crooked window — clearly a humble, ramshackle first dwelling, but lived-in, with futons and a lantern visible at its doorway";
   }
   if (stage === 2) {
     return theme === "desert"
-      ? "a small house with sun-dried brick walls and a finished roof, brand new and plain outside, its interior still unfinished"
-      : "a small house with finished walls and a roof, brand new and plain outside, its interior still unfinished";
+      ? "a sturdy, well-built small cabin in the left background with straight sun-dried brick walls, a proper pitched roof, a real wooden door and glass windows with flower boxes — cozy and solid against the desert wind, but still modest in size"
+      : theme === "seaside"
+        ? "a sturdy, well-built small cabin in the left background with straight plank walls, a proper pitched roof, a real wooden door and glass windows with flower boxes, facing the sea — cozy and solid against the sea breeze, but still modest in size"
+        : "a sturdy, well-built small log cabin in the left background with straight walls, a proper pitched roof, a real wooden door and glass windows with flower boxes — cozy and solid, but still modest in size";
   }
-  return sceneDescOf(theme, "cabin") ?? "a small cozy house";
+  return theme === "desert"
+    ? "a grand, luxurious two-story house in the left background — by far the finest home on the land — with whitewashed adobe walls, a wide shaded veranda porch, a stone chimney, large glowing windows facing the sand dunes, a handsome steep roof with a small dormer, lanterns by the door and a tidy stone garden path"
+    : theme === "seaside"
+      ? "a grand, luxurious two-story house in the left background — by far the finest home on the land — with a wide veranda porch facing the sea, a stone chimney, large glowing windows, a handsome steep roof with a small dormer, lanterns by the door and a tidy stone garden path"
+      : "a grand, luxurious two-story house in the left background — by far the finest home on the land — with a wide veranda porch, a stone chimney, large glowing windows, a handsome steep roof with a small dormer, lanterns by the door and a tidy stone garden path";
 }
 
 function landOfGid(gid: number): { cycle: number; stage: number } {
@@ -7401,17 +7702,25 @@ function stageLandmarks(gid: number, tentTier: 0 | 1 = 1, lifeDone: string[] = [
     const out = [...baseLandmarksOf(theme)];
     for (let i = 0; i < stage && i < projects.length; i++) {
       const p = projects[i] as KaitakuProjectDef;
-      out.push({ key: p.key, desc: p.key === "camp" ? campSceneDesc(tentTier, theme) : (sceneDescOf(theme, p.key) ?? p.name) });
+      out.push({
+        key: p.key,
+        desc:
+          p.key === "camp"
+            ? campSceneDesc(tentTier, theme)
+            : p.key === "cabin" && cycle >= 3
+              ? houseSceneDesc(HOUSE_STAGE_TOTAL, theme)
+              : (sceneDescOf(theme, p.key) ?? p.name),
+      });
     }
     // おうちの段階開発: on a staged land (cycle 3+), the painting of
     // the stage the builders are standing on — the cabin slot still
     // under construction — must also show the house's current form:
-    // the bare frame, the walled house, or (once the last stage's
+    // the 掘っ立て小屋, the sturdy cabin, or (once the last stage's
     // work is done, while the completion painting is still being
-    // prepared) the finished house itself.
+    // prepared) the grand house itself.
     if (cycle >= 3 && stage === cabinIndexOf(theme) && houseStage >= 1 && houseStage <= HOUSE_STAGE_TOTAL) {
       out.push({
-        key: houseStage === 1 ? "cabinframe" : houseStage === 2 ? "cabinwalls" : "cabin",
+        key: houseStage === 1 ? "cabinshack" : houseStage === 2 ? "cabinsturdy" : "cabin",
         desc: houseSceneDesc(houseStage, theme),
       });
     }
@@ -7744,6 +8053,17 @@ async function ensureDesignProposals(
   // The meeting is keyed by the global stage id, so the frontier's
   // first project never collides with the garden's first one.
   if (cur && cur.forStage === gidOf(stage)) return;
+  // A meeting standing for a LATER project is kept, not overwritten:
+  // when construction rewound behind it (the house put back to its
+  // first stage, 2026-12-13, while the next project's meeting was
+  // already held), that meeting simply waits off-panel until its
+  // project becomes current again, proposals and vote intact.
+  if (cur && cur.forStage > gidOf(stage)) return;
+  // A project whose design already stands adopted (the rewound
+  // house, whose final-form design was settled before the rewind)
+  // does not convene a second meeting: the adopted design is the
+  // form it grows back into.
+  if (parseDesigns(st.buildDesigns)[String(gidOf(stage))]) return;
   const project = activeProjects()[stage] as BuildProject;
   const start = stage % RESIDENT_IDS.length;
   // The meeting is a face-to-face gathering: the three proposers must
@@ -7821,12 +8141,18 @@ async function ensureDesignProposals(
 
 // The residents' vote: everyone backs their own proposal first; the
 // rest back the proposal whose proposer they are closest to (hash
-// jitter breaks exact ties deterministically).
-async function voteForDesign(db: Db, proposals: DesignProposal[]): Promise<number> {
+// jitter breaks exact ties deterministically). Returns the winner
+// with the full tally and each resident's ballot, so the panel and
+// the diary can show how the vote went.
+async function voteForDesign(
+  db: Db,
+  proposals: DesignProposal[],
+): Promise<{ winner: number; tally: number[]; ballots: { voter: string; index: number }[] }> {
   const affRows = await db.select().from(schema.affinities);
   const aff = (x: string, y: string) =>
     affRows.find((p) => (p.a === x && p.b === y) || (p.a === y && p.b === x))?.value ?? 60;
   const tally = proposals.map(() => 0);
+  const ballots: { voter: string; index: number }[] = [];
   for (const r of RESIDENT_IDS) {
     let best = -1;
     let bestScore = -Infinity;
@@ -7837,11 +8163,14 @@ async function voteForDesign(db: Db, proposals: DesignProposal[]): Promise<numbe
         best = i;
       }
     });
-    if (best >= 0) tally[best] = (tally[best] ?? 0) + 1;
+    if (best >= 0) {
+      tally[best] = (tally[best] ?? 0) + 1;
+      ballots.push({ voter: r, index: best });
+    }
   }
   let winner = 0;
   for (let i = 1; i < tally.length; i++) if ((tally[i] ?? 0) > (tally[winner] ?? 0)) winner = i;
-  return winner;
+  return { winner, tally, ballots };
 }
 
 // Settle the design of a project that just completed: adopt the chosen
@@ -7853,11 +8182,36 @@ async function settleDesignOnCompletion(db: Db, projectIndex: number): Promise<A
   if (!st) return null;
   setActiveLand(parseKaitaku(st.kaitakuState));
   const cur = parseDesignState(st.buildDesign);
-  if (!cur || cur.forStage !== gidOf(projectIndex) || cur.proposals.length < 2) return null;
+  if (!cur || cur.forStage !== gidOf(projectIndex) || cur.proposals.length < 2) {
+    // Re-completion: the project's design already stands adopted
+    // from before a rewind (the house regrown to its grand form,
+    // 2026-12-13), and the standing meeting — if any — belongs to
+    // the NEXT project, so it is left exactly as it is. The adopted
+    // design is named in the celebration again, and the completion
+    // painting is queued unless one already stands adopted for the
+    // new stage (a grand-house painting verified before the rewind
+    // is still the right picture).
+    const standing = parseDesigns(st.buildDesigns)[String(gidOf(projectIndex))];
+    if (!standing) return null;
+    const bg = parseBgState(st.buildBg);
+    const targetGid = gidOf(projectIndex + 1);
+    if (!bg.keys[String(targetGid)]) {
+      const keepCandidate = bg.pending === targetGid && bg.candidate?.stage === targetGid;
+      bg.pending = targetGid;
+      if (!keepCandidate) {
+        bg.candidate = null;
+        bg.retryMissing = [];
+      }
+      delete bg.failed[String(targetGid)];
+      if (bg.redraw && bg.redraw.gid !== bg.pending) bg.redraw = null;
+      await patchWorld(db, { buildBg: JSON.stringify(bg) });
+    }
+    return standing;
+  }
   let idx = cur.adopted;
-  let by: "sensei" | "vote" = "sensei";
+  let by: "sensei" | "vote" = cur.adoptedBy ?? "sensei";
   if (idx == null || !cur.proposals[idx]) {
-    idx = await voteForDesign(db, cur.proposals);
+    idx = (await voteForDesign(db, cur.proposals)).winner;
     by = "vote";
   }
   const w = cur.proposals[idx] as DesignProposal;
@@ -7865,9 +8219,19 @@ async function settleDesignOnCompletion(db: Db, projectIndex: number): Promise<A
   const designs = parseDesigns(st.buildDesigns);
   designs[String(gidOf(projectIndex))] = winner;
   const bg = parseBgState(st.buildBg);
-  bg.pending = gidOf(projectIndex + 1);
-  bg.candidate = null;
-  bg.retryMissing = [];
+  const targetGid = gidOf(projectIndex + 1);
+  // A candidate already generated for this very stage (the work
+  // finished while its painting was being prepared) is kept, with
+  // the landmarks its first attempt missed: discarding it here
+  // would throw away a painting the client is about to verify and
+  // restart the whole generate → verify cycle from zero.
+  const keepCandidate = bg.pending === targetGid && bg.candidate?.stage === targetGid;
+  bg.pending = targetGid;
+  if (!keepCandidate) {
+    bg.candidate = null;
+    bg.retryMissing = [];
+  }
+  delete bg.failed[String(targetGid)];
   // The completion painting takes over the pending slot: a redraw
   // queued for the stage that just finished is superseded.
   if (bg.redraw && bg.redraw.gid !== bg.pending) bg.redraw = null;
@@ -7946,17 +8310,20 @@ function stagePaintingPrompt(
         // the cloth tent to come, so it is NOT woven in here.
         parts.push(`Include ${campSceneDesc(0, theme)}.`);
       } else {
-        parts.push(
-          d
-            ? `Include ${sceneDescOf(theme, p.key) ?? p.name}, designed as "${d.name}": ${d.desc}`
-            : `Include ${sceneDescOf(theme, p.key) ?? p.name}.`,
-        );
+        // おうちの段階開発: on a staged land the completed cabin is
+        // the grand house (stage 3), with the adopted design woven
+        // into that grand form — never the plain one-shot cabin.
+        const base =
+          p.key === "cabin" && land.cycle >= 3
+            ? houseSceneDesc(HOUSE_STAGE_TOTAL, theme)
+            : (sceneDescOf(theme, p.key) ?? p.name);
+        parts.push(d ? `Include ${base}, designed as "${d.name}": ${d.desc}` : `Include ${base}.`);
       }
     }
-    // おうちの段階開発: while the house is being built in stages,
-    // its current form stands at the house site (the frame, the
-    // walled house, or the just-finished house on the completion
-    // stage's own painting).
+    // おうちの段階開発: while the house is growing in stages, its
+    // current form stands at the house site (the 掘っ立て小屋, the
+    // sturdy cabin, or the just-finished grand house on the
+    // completion stage's own painting).
     if (frontier?.houseScene) {
       parts.push(`Include ${frontier.houseScene}.`);
     }
@@ -7967,7 +8334,7 @@ function stagePaintingPrompt(
     }
     if (missing.length > 0) {
       const names = missing
-        .map((k) => (k === "camp" ? campSceneDesc(tentTier, theme) : k === "cabinframe" ? houseSceneDesc(1, theme) : k === "cabinwalls" ? houseSceneDesc(2, theme) : k.startsWith("life_") ? (lifeDef(k.slice(5))?.scene ?? k) : (sceneDescOf(theme, k) ?? baseLandmarksOf(theme).find((l) => l.key === k)?.desc ?? k)))
+        .map((k) => (k === "camp" ? campSceneDesc(tentTier, theme) : k === "cabinshack" ? houseSceneDesc(1, theme) : k === "cabinsturdy" ? houseSceneDesc(2, theme) : k === "cabin" && land.cycle >= 3 ? houseSceneDesc(HOUSE_STAGE_TOTAL, theme) : k.startsWith("life_") ? (lifeDef(k.slice(5))?.scene ?? k) : (sceneDescOf(theme, k) ?? baseLandmarksOf(theme).find((l) => l.key === k)?.desc ?? k)))
         .join("; ");
       parts.push(`Very important, do not omit: ${names}.`);
     }
@@ -9565,9 +9932,10 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
   // --- おうちの段階開発: house-form repaint. The same rule as the
   // tent tier, one slot later: when the house's stage of growth and
   // the adopted painting of the cabin slot's stage disagree (the
-  // painting shows no house but the frame already stands — or a
-  // frame after the walls went up), queue a repaint of the current
-  // stage through the usual generate → verify gate. The mismatched
+  // painting shows no house but the shack already stands — or a
+  // shack after the sturdy cabin went up), queue a repaint of the
+  // current stage through the usual generate → verify gate. The
+  // mismatched
   // painting stops being served for the live garden immediately
   // (buildWorld filters by house stage); until the repaint is
   // adopted, the frontier's fallback backdrop shows the house's
@@ -9589,6 +9957,34 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       bgH.retryMissing = [];
       delete bgH.failed[String(gidH)];
       await patchWorld(db, { buildBg: JSON.stringify(bgH) });
+    }
+  }
+
+  // --- おうちの段階開発: grand-house repaint. A staged land already
+  // past the cabin slot whose current painting was generated before
+  // the dwelling-stage rework (houseFormV < HOUSE_FORM_VERSION)
+  // shows the plain one-shot cabin where the 豪華なおうち should
+  // stand. Queue one repaint of the current stage through the usual
+  // gate; unlike the slot-stage repaint above, the old painting
+  // stays on screen until the grand-house candidate is adopted
+  // (buildWorld does not withhold it). The version is marked at
+  // queue time so a failed repaint is never re-queued in a loop —
+  // the next stage's painting is composed grand from the start.
+  if (frontier && houseStagedLand(kt) && buildStage > cabinIndexOf(kt.theme)) {
+    const gidG = gidOf(buildStage);
+    const freshState = await loadWorld(db);
+    const bgG = parseBgState(freshState?.buildBg);
+    if (
+      bgG.keys[String(gidG)] &&
+      (bgG.houseFormV[String(gidG)] ?? 1) < HOUSE_FORM_VERSION &&
+      bgG.pending == null &&
+      !bgG.candidate
+    ) {
+      bgG.pending = gidG;
+      bgG.retryMissing = [];
+      bgG.houseFormV[String(gidG)] = HOUSE_FORM_VERSION;
+      delete bgG.failed[String(gidG)];
+      await patchWorld(db, { buildBg: JSON.stringify(bgG) });
     }
   }
 
@@ -14013,9 +14409,6 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
   const doBuilding = async () => {
     // The building site is in the garden: every worker must be outside.
     if (buildStage >= activeProjects().length || phase === "night" || outdoorAwake.length === 0) return false;
-    // While a completion waits on its painting （移行ゲート）, the
-    // site stands finished: no more work sessions on it.
-    if (frontier && parseBgState(state.buildBg).gate) return false;
     const project = activeProjects()[buildStage] as BuildProject;
     // おうちの段階開発: on a staged land (cycle 3+), work on the
     // cabin slot is work on the house's current stage of growth —
@@ -14065,31 +14458,22 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       } else if (hsNow < HOUSE_STAGE_TOTAL - 1) {
         houseDoneStage = hsNow;
         kt.houseStage = hsNow + 1;
+        setActiveLand(kt);
         ktDirty = true;
         calc = { stage: buildStage, progress: total - 100, done: [] };
         completed = undefined;
       } else {
         kt.houseStage = HOUSE_STAGE_TOTAL;
+        setActiveLand(kt);
         ktDirty = true;
         calc = calcProgress(buildStage, 100, total - 100);
         completed = calc.done[0];
       }
     }
-    // 移行ゲート: a frontier completion whose next-stage painting is
-    // not yet adopted + anchor-measured holds the stage — the work
-    // is done (progress rests at 100, the session logs as work) and
-    // processStageGates performs the transition, celebration
-    // included, once the picture is ready.
-    let gated = false;
-    if (completed && frontier && !paintingGateReady(parseBgState(state.buildBg), gidOf(buildStage + 1))) {
-      gated = true;
-      const bgT = parseBgState(state.buildBg);
-      bgT.gate = { toGid: gidOf(buildStage + 1) };
-      queueGatePainting(bgT, gidOf(buildStage + 1));
-      await patchWorld(db, { buildBg: JSON.stringify(bgT) });
-      buildProgress = 100; // buildStage stays where it was
-    }
-    if (completed && !gated) {
+    // 工事と絵は切り離す: a completion advances the stage at once;
+    // its painting is queued by the celebration and catches up
+    // asynchronously while the previous painting stays on screen.
+    if (completed) {
       buildStage = calc.stage;
       buildProgress = calc.progress;
       await celebrateCompletion(ctx, db, completed, workers, phase, weather, frontier ? kt : undefined, opts.localDate);
@@ -14101,10 +14485,8 @@ async function runTickInner(ctx: Ctx, db: Db, opts: TickOpts): Promise<TickResul
       buildProgress = calc.progress;
       await celebrateHouseStage(ctx, db, kt, houseDoneStage, workers, phase, weather, opts.localDate);
     } else {
-      if (!gated) {
-        buildStage = calc.stage;
-        buildProgress = calc.progress;
-      }
+      buildStage = calc.stage;
+      buildProgress = calc.progress;
       const w0 = workers[0] as ResidentRow;
       const w1 = workers[1];
       const workLine = (r: ResidentRow, carry: boolean): string => {
@@ -16996,6 +17378,22 @@ async function buildWorld(db: Db, tick: TickResult, localDate: string, ctx?: Ctx
         temperature: Math.round(r.temp / 10) / 10, // hundredths → ℃ at 0.1 precision
         state,
         cold: tick.coldIds.includes(r.id),
+        // 状態ラベル: generated here, from this same tick state, so
+        // the status strip / detail card and the illustration
+        // request (which recomputes it from its own tick) agree.
+        condition: conditionOf({
+          hunger: r.hunger,
+          energy: r.energy,
+          mood: r.mood,
+          temp: r.temp,
+          state,
+          collapsed: !!collapsedEntry,
+          crying: tick.crying.some((c) => c.id === r.id),
+          napping: tick.napping.includes(r.id),
+          resting: restingHere,
+          cold: tick.coldIds.includes(r.id),
+          fx: tick.statusFx[r.id] ?? [],
+        }),
         statusFx: [
           ...(tick.statusFx[r.id] ?? []),
           ...(collapsedEntry
@@ -17116,14 +17514,14 @@ async function buildWorld(db: Db, tick: TickResult, localDate: string, ctx?: Ctx
         })(),
         tentTier: tentTierOf(kt), // 0 = branch-and-leaf lean-to, 1 = canvas tent
         // おうちの段階開発: on a staged land (cycle 3+), how far the
-        // house's staged development has come (stage = finished
-        // stages of 3; the panel names the one under construction).
+        // house has grown (stage = finished stages of 3: 掘っ立て
+        // 小屋 → しっかりした小屋 → 豪華なおうち).
         house:
           kt.cycle > 0 && houseStagedLand(kt)
             ? {
                 stage: houseStageOf(kt, tick.buildStage),
                 total: HOUSE_STAGE_TOTAL,
-                stages: HOUSE_STAGES.map((s) => ({ name: s.name, emoji: s.emoji })),
+                stages: HOUSE_STAGES.map((s) => ({ name: s.name, emoji: s.emoji, desc: s.desc })),
               }
             : null,
         gadgets: kt.gadgets,
@@ -17180,7 +17578,7 @@ async function buildWorld(db: Db, tick: TickResult, localDate: string, ctx?: Ctx
       const tierNow = tentTierOf(tick.kaitaku);
       // おうちの段階開発: the same withholding for the house's form —
       // a painting of the cabin slot's stage verified at a different
-      // house stage (no house yet, the bare frame, the walled house)
+      // house stage (no house yet, the shack, the sturdy cabin)
       // than the land's current one is not served to the live garden
       // either; the tick re-queues its repaint and the fallback
       // backdrop bridges the gap.
@@ -17285,7 +17683,13 @@ async function buildWorld(db: Db, tick: TickResult, localDate: string, ctx?: Ctx
         completedNames: activeProjects().slice(0, tick.buildStage).map((p) => p.name),
         design:
           design && design.forStage === gidOf(tick.buildStage)
-            ? { proposals: design.proposals, adopted: design.adopted }
+            ? {
+                proposals: design.proposals,
+                adopted: design.adopted,
+                adoptedBy: design.adoptedBy ?? null,
+                votes: design.votes ?? null,
+                ballots: design.ballots ?? null,
+              }
             : null,
         designs: Object.fromEntries(
           Object.entries(designs)
@@ -24648,7 +25052,7 @@ export const Actions = bustWorldCacheAfterWrites({
   }),
 
   illustrateScene: defineAction({
-    description: "File an illustration request for the scene currently on screen: the client sends the displayed figures (the same snapshot as takePhoto); the server records the moment in the diary (world_log kind \"illustrate\") — view, who is in frame and in what pose, each resident's real status spelled out as an explicit label from the tick state (collapsed = 気絶， status effects, naps, rests), phase, weather and the latest event — so もづく can draw the picture outside the app with the canon reference sheets in hand. Nothing is generated in-app. A repeat tap within 30 seconds returns the just-filed request instead of filing a second one.",
+    description: "File an illustration request for the scene currently on screen: the client sends the displayed figures (the same snapshot as takePhoto); the server records the moment in the diary (world_log kind \"illustrate\") — view, who is in frame and in what pose, each resident's real status spelled out as an explicit label from the tick state (collapsed = 気絶， status effects, naps, rests) plus the same generated 状態ラベル the status panel shows (conditionOf: すやすや / ぷんぷんすやすや / あちあちぷんぷん…, with its reason), phase, weather and the latest event — so もづく can draw the picture outside the app with the canon reference sheets in hand. Nothing is generated in-app. A repeat tap within 30 seconds returns the just-filed request instead of filing a second one.",
     request: z.object({
       localHour: z.number().int().min(0).max(23),
       localMinute: z.number().int().min(0).max(59).optional(),
@@ -24736,11 +25140,45 @@ export const Actions = bustWorldCacheAfterWrites({
       // word never stands alone for them); anyone else keeps their
       // pose / activity wording, with any live status appended.
       // Ordinary sleep stays 「眠っている」 and ordinary activity
-      // keeps its action name, exactly as before.
-      const figureStatus = (id: string): { faintText: string; labels: string[] } => {
-        const none = { faintText: "", labels: [] as string[] };
+      // keeps its action name, exactly as before. On top of that,
+      // each resident carries the same generated 状態ラベル the
+      // status panel shows (conditionOf: すやすや / ぷんぷんすやすや
+      // / あちあちぷんぷん…), with its reason, so the drawing's
+      // expression and posture match the label せんせい saw.
+      const figureStatus = (id: string): { faintText: string; labels: string[]; conditionText: string } => {
+        const none = { faintText: "", labels: [] as string[], conditionText: "" };
         if (!(RESIDENT_IDS as readonly string[]).includes(id)) return none;
+        const row = tick.residents.find((r) => r.id === id);
         const collapsedEntry = tick.collapsed.find((c) => c.id === id);
+        const conditionText = row
+          ? (() => {
+              const state = (collapsedEntry
+                ? "asleep"
+                : tick.phase === "night"
+                  ? tick.owls.includes(id)
+                    ? "nightowl"
+                    : tick.startled.includes(id)
+                      ? "startled"
+                      : "asleep"
+                  : tick.morningSleepers.includes(id)
+                    ? "asleep"
+                    : "awake") as "awake" | "asleep" | "nightowl" | "startled";
+              const cond = conditionOf({
+                hunger: row.hunger,
+                energy: row.energy,
+                mood: row.mood,
+                temp: row.temp,
+                state,
+                collapsed: !!collapsedEntry,
+                crying: tick.crying.some((c) => c.id === id),
+                napping: tick.napping.includes(id),
+                resting: tick.resting.includes(id),
+                cold: tick.coldIds.includes(id),
+                fx: tick.statusFx[id] ?? [],
+              });
+              return `状態ラベル「${cond.emoji}${cond.label}」（${cond.detail}）の表情・姿勢で`;
+            })()
+          : "";
         if (collapsedEntry) {
           const carried = collapsedEntry.carriedBy
             ? `${collapsedEntry.carriedBy === "sensei" ? "せんせい" : (NAMES[collapsedEntry.carriedBy as ResidentId] ?? "友だち")}に運ばれてきた`
@@ -24748,6 +25186,7 @@ export const Actions = bustWorldCacheAfterWrites({
           return {
             faintText: `気絶して眠っている：元気切れで倒れ、${carried}。安らかな寝顔ではなく、苦しそうな表情で`,
             labels: [],
+            conditionText,
           };
         }
         const labels: string[] = [];
@@ -24773,7 +25212,7 @@ export const Actions = bustWorldCacheAfterWrites({
             labels.push("熱っぽくぼーっとしている（あつい）");
           }
         }
-        return { faintText: "", labels };
+        return { faintText: "", labels, conditionText };
       };
       const figureText =
         figures.length === 0
@@ -24783,10 +25222,10 @@ export const Actions = bustWorldCacheAfterWrites({
                 const name =
                   f.id === "kuroneko" ? "くろねこ" : f.id === "tsukurobot" ? "つくろボット" : NAMES[f.id as ResidentId] ?? f.id;
                 const side = f.x < 36 ? "画面の左寄り" : f.x > 64 ? "画面の右寄り" : "画面の中央";
-                const { faintText, labels } = figureStatus(f.id);
-                if (faintText) return `${name}（${faintText}、${side}）`;
+                const { faintText, labels, conditionText } = figureStatus(f.id);
+                if (faintText) return `${name}（${faintText}${conditionText ? `。${conditionText}` : ""}、${side}）`;
                 const pose = SCENE_POSE_JA[f.state] ?? "立っている";
-                return `${name}（${pose}、${side}${labels.length > 0 ? `。状態：${labels.join("・")}` : ""}）`;
+                return `${name}（${pose}、${side}${conditionText ? `。${conditionText}` : ""}${labels.length > 0 ? `。状態：${labels.join("・")}` : ""}）`;
               })
               .join("、");
       const narration = [
@@ -25454,6 +25893,9 @@ export const Actions = bustWorldCacheAfterWrites({
         return { ok: true as const, entry: null };
       }
       cur.adopted = args.index;
+      cur.adoptedBy = "sensei";
+      delete cur.votes;
+      delete cur.ballots;
       await patchWorld(db, { buildDesign: JSON.stringify(cur) });
       const chosen = cur.proposals[args.index] as DesignProposal;
       const project = activeProjects()[tick.buildStage] as BuildProject;
@@ -25479,6 +25921,91 @@ export const Actions = bustWorldCacheAfterWrites({
       const entry = await addLog(db, "design", `${project.name}の設計が決まった`, out.narration, out.lines, [chosen.proposer, friend.id]);
       ctx.invalidateQueries();
       return { ok: true as const, entry };
+    },
+  }),
+
+  voteBuildDesign: defineAction({
+    description: "Hold the residents' vote on the current project's design proposals （設計会議の投票) right now, instead of waiting for completion: all five residents vote (proposers back their own案, the rest back the proposer they are closest to), the winning案 is adopted as the design, the tally is kept for the panel, and a diary entry records the vote. If the project already stands complete waiting at the painting gate, the next stage's painting is (re)queued so it is generated with the winning design woven in. No-op when no meeting is standing or a design is already adopted.",
+    request: z.object({
+      localHour: z.number().int().min(0).max(23),
+      localDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      entry: logEntrySchema.nullable(),
+      winner: z.number().nullable(),
+      votes: z.array(z.number()).nullable(),
+    }),
+    async handler(
+      ctx,
+      args,
+    ): Promise<{ ok: true; entry: LogEntryOut | null; winner: number | null; votes: number[] | null }> {
+      // Owner, or a viewer-less system call (the one-time vote the
+      // owner asked for, run by the platform after the build that
+      // added this action); an identified non-owner is refused.
+      requireOwnerOrSystem(ctx);
+      ctx = withHandlerInferenceTimeout(ctx);
+      const db = getDb(ctx);
+      const tick = await runTickLocked(ctx, db, { localHour: args.localHour, localDate: args.localDate });
+      const st = await loadWorld(db);
+      const cur = parseDesignState(st?.buildDesign);
+      if (!cur || cur.forStage !== gidOf(tick.buildStage) || cur.adopted != null) {
+        return { ok: true as const, entry: null, winner: cur?.adopted ?? null, votes: cur?.votes ?? null };
+      }
+      const { winner, tally, ballots } = await voteForDesign(db, cur.proposals);
+      cur.adopted = winner;
+      cur.adoptedBy = "vote";
+      cur.votes = tally;
+      cur.ballots = ballots;
+      // The work may already stand complete at the painting gate
+      // (progress 100, design undecided until now): the next stage's
+      // painting must be generated with the winning design woven in,
+      // so (re)queue it — a candidate generated before the vote does
+      // not show the design and is discarded. An already-adopted
+      // painting is never touched (preservation rule).
+      const bg = parseBgState(st?.buildBg);
+      let bgChanged = false;
+      if (bg.gate && bg.gate.toGid === gidOf(tick.buildStage + 1) && !bg.keys[String(bg.gate.toGid)]) {
+        queueGatePainting(bg, bg.gate.toGid);
+        delete bg.retryAfter[String(bg.gate.toGid)];
+        bgChanged = true;
+      }
+      await patchWorld(db, {
+        buildDesign: JSON.stringify(cur),
+        ...(bgChanged ? { buildBg: JSON.stringify(bg) } : {}),
+      });
+      const chosen = cur.proposals[winner] as DesignProposal;
+      const project = activeProjects()[tick.buildStage] as BuildProject;
+      const tallyText = cur.proposals
+        .map((pr, i) => `${NAMES[pr.proposer as ResidentId]}案『${pr.name}』${tally[i] ?? 0}票`)
+        .join("、");
+      const ballotText = ballots
+        .map((b) => `${NAMES[b.voter as ResidentId]}→${NAMES[(cur.proposals[b.index] as DesignProposal).proposer as ResidentId]}案`)
+        .join("、");
+      const cast = tick.residents;
+      // The vote is already stored; only the diary entry follows, so
+      // the scene is generated outside the world lock.
+      const out = await outsideWorldLock(ctx, () =>
+        genEventDialogue(ctx, {
+          participants: cast.slice(0, 4),
+          situation: `「${project.name}」の設計を、住民5人全員の投票で決める場面。開票結果は${tallyText}で、${NAMES[chosen.proposer as ResidentId]}案『${chosen.name}』（${chosen.desc}）が採用された。投票の内訳は${ballotText}。提案者の喜びと、負けた案の提案者の前向きな一言を短く2〜3行。`,
+          phase: tick.phase,
+          weather: tick.weather,
+          fallback: {
+            narration: `「${project.name}」の設計は、みんなの投票で決まった。${tallyText}で、${NAMES[chosen.proposer as ResidentId]}案『${chosen.name}』が採用された。${chosen.desc}`,
+            lines: [
+              { speaker: chosen.proposer, text: `みんな、ありがとう！『${chosen.name}』、絶対いいものにするね！` },
+              { speaker: "mozuku", text: "投票で決まったねー！完成が楽しみだよー！" },
+            ],
+          },
+        }),
+      );
+      const entry = await addLog(
+        db, "design", `🗳️ ${project.name}の設計は投票で決まった`,
+        out.narration, out.lines, [...RESIDENT_IDS],
+      );
+      ctx.invalidateQueries();
+      return { ok: true as const, entry, winner, votes: tally };
     },
   }),
 
@@ -25576,6 +26103,27 @@ export const Actions = bustWorldCacheAfterWrites({
         return { ok: true as const, status: "none" as const, stage: null, url: null, attempt: 0 };
       }
       const designs = parseDesigns(st?.buildDesigns);
+      // A completion waiting at the painting gate has not settled its
+      // design meeting yet (that happens in the celebration, after the
+      // gate opens) — but if the design is already decided (せんせい's
+      // pick or the residents' vote), the painting being generated for
+      // the next stage must already show it, so weave the standing
+      // meeting's adopted proposal in alongside the settled designs.
+      const standing = parseDesignState(st?.buildDesign);
+      if (
+        standing &&
+        standing.adopted != null &&
+        standing.proposals[standing.adopted] &&
+        !designs[String(standing.forStage)]
+      ) {
+        const w = standing.proposals[standing.adopted] as DesignProposal;
+        designs[String(standing.forStage)] = {
+          name: w.name,
+          desc: w.desc,
+          proposer: w.proposer,
+          by: standing.adoptedBy ?? "sensei",
+        };
+      }
       const attempt = bg.retryMissing.length > 0 ? 2 : 1;
       const ktNow = parseKaitaku(st?.kaitakuState);
       // A departure being prepared paints the NEXT land's bare
@@ -25661,7 +26209,7 @@ export const Actions = bustWorldCacheAfterWrites({
       if (terrain && stageLand.cycle > 0 && !cur.terrain[String(stageLand.cycle)]) {
         cur.terrain[String(stageLand.cycle)] = terrain;
       }
-      cur.candidate = { stage, key: media.blobKey, attempt };
+      cur.candidate = { stage, key: media.blobKey, attempt, houseFormV: HOUSE_FORM_VERSION };
       await patchWorld(db, { buildBg: JSON.stringify(cur) });
       ctx.invalidateQueries();
       return { ok: true as const, status: "candidate" as const, stage, url: media.url, key: media.blobKey, attempt };
@@ -25726,6 +26274,16 @@ export const Actions = bustWorldCacheAfterWrites({
       // A painting a stage transition is waiting on （移行ゲート）
       // is never given up on for good (see the give-up branch).
       const criticalGid = gateCriticalGid(bg, ktVerify);
+      // The current stage's own painting, when none has been
+      // adopted for it yet, is critical the same way a gate
+      // painting is: construction has already moved on, so a
+      // give-up here must be a cooldown retry, not a permanent
+      // failure that leaves the stage on an older painting.
+      const currentStagePainting =
+        landVerify.cycle > 0 &&
+        landVerify.cycle === ktVerify.cycle &&
+        args.stage === landVerify.cycle * GID_STRIDE + (st?.buildStage ?? -1) &&
+        !bg.keys[String(args.stage)];
       const tierVerify: 0 | 1 =
         landVerify.cycle > 0 && landVerify.cycle === ktVerify.cycle ? tentTierOf(ktVerify) : 1;
       // 暮らしの工事 facilities are checked too when the candidate
@@ -25736,7 +26294,7 @@ export const Actions = bustWorldCacheAfterWrites({
           : [];
       // おうちの段階開発: a candidate for the cabin slot's stage on
       // the lived staged land is also checked for the house's
-      // current form (frame / walls / finished house).
+      // current form (shack / sturdy cabin / grand house).
       const themeVerify = themeForCycle(ktVerify, landVerify.cycle);
       const houseVerify =
         landVerify.cycle > 0 && landVerify.cycle === ktVerify.cycle && houseStagedLand(ktVerify) &&
@@ -25764,8 +26322,17 @@ export const Actions = bustWorldCacheAfterWrites({
             },
           ),
         );
-        const present = new Map(out.checks.map((c) => [c.key, c.present]));
-        missing = landmarks.filter((l) => present.get(l.key) !== true).map((l) => l.key);
+        const present = new Map(
+          out.checks.map((c) => [c.key.trim().toLowerCase(), c.present] as const),
+        );
+        // An answer that names none of the landmark keys is not a
+        // verdict on the painting at all (the vision pass went
+        // sideways): treat it like a failed verification instead of
+        // recording every landmark as missing, which poisoned the
+        // retry prompt with the whole checklist.
+        missing = landmarks.some((l) => present.has(l.key))
+          ? landmarks.filter((l) => present.get(l.key) !== true).map((l) => l.key)
+          : null;
       } catch (e) {
         noteSilentFailure("verifyStagePainting", e);
         // Verification itself failed: never adopt an unverified
@@ -25819,11 +26386,18 @@ export const Actions = bustWorldCacheAfterWrites({
             cur.tentTiers[sk] = tierVerify;
             delete cur.tentFailedTier[sk];
             // おうちの段階開発: record the house stage this painting
-            // was verified at, so the live garden can tell a frame
-            // painting from a walls one (see buildWorld's filter).
+            // was verified at, so the live garden can tell a shack
+            // painting from a sturdy-cabin one (see buildWorld's
+            // filter); past the cabin slot, record the house-form
+            // version its prompt was composed under, so a pre-rework
+            // plain-cabin painting can be repainted as the grand
+            // house exactly once (see the tick's repaint queue).
             if (houseStagedLand(ktVerify) && landVerify.stage === cabinIndexOf(themeVerify)) {
               cur.houseStages[sk] = houseVerify;
               delete cur.houseFailedStage[sk];
+            }
+            if (houseStagedLand(ktVerify) && landVerify.stage > cabinIndexOf(themeVerify)) {
+              cur.houseFormV[sk] = bg.candidate?.houseFormV ?? 1;
             }
           }
           // A redraw that made it here is done: its note must not
@@ -25895,12 +26469,13 @@ export const Actions = bustWorldCacheAfterWrites({
           });
           return { ok: true as const, status: won ? ("failed" as const) : ("none" as const), missing: miss };
         }
-        if (criticalGid === args.stage) {
-          // 移行ゲート: a transition is waiting on this painting, so
-          // giving up is a cooldown, not a dead end — the job stays
-          // pending and generation retries once the cooldown passes
-          // (processStageGates also re-queues it). The garden keeps
-          // living on the previous stage meanwhile.
+        if (criticalGid === args.stage || currentStagePainting) {
+          // A transition (or the current stage itself) is waiting
+          // on this painting, so giving up is a cooldown, not a
+          // dead end — the job stays pending and generation
+          // retries once the cooldown passes (processStageGates
+          // also re-queues it). The garden keeps living on the
+          // previous painting meanwhile.
           const won = await commit((cur) => {
             cur.candidate = null;
             cur.retryMissing = [];
@@ -26752,6 +27327,7 @@ export const Actions = bustWorldCacheAfterWrites({
         kt.lifeDone = [];
         kt.lifeNextAt = 0;
         kt.lifeCursor = 0;
+        kt.houseStage = 0; // おうちも掘っ立て小屋から育て直し
         await patchWorld(db, {
           buildStage: 0, buildProgress: 0, buildInitialized: 1, buildDesign: null,
           buildDesigns: JSON.stringify(designs), buildBg: JSON.stringify(bg), kaitakuState: JSON.stringify(kt),
@@ -26901,6 +27477,77 @@ export const Actions = bustWorldCacheAfterWrites({
     },
   }),
 
+  resetHouseToShack: defineAction({
+    description: "One-time reset at せんせい's word (2026-12-13: 「今のお家も第一段階に戻そう」): on a staged land (cycle 3+) whose house already stands finished past the cabin slot, put the house back to its first dwelling stage （掘っ立て小屋， livable as it is) so it grows through しっかりした小屋 to 豪華なおうち again — construction returns to the cabin slot with the next stage at 0%, and later projects wait their turn again. The adopted final-form design, the next project's standing design meeting, materials, residents, the diary and the album are all kept; a painting job for a future stage is set aside so the shack's own repaint goes first. A stamp in misc_state (houseShackResetDone) makes it idempotent forever — once regrown, the house is never rewound again.",
+    request: z.object({}),
+    response: z.object({ ok: z.literal(true), reset: z.boolean(), houseStage: z.number(), buildStage: z.number() }),
+    async handler(ctx): Promise<{ ok: true; reset: boolean; houseStage: number; buildStage: number }> {
+      if (!isOwnerOrSystemCtx(ctx)) return { ok: true as const, reset: false, houseStage: 0, buildStage: 0 };
+      const db = getDb(ctx);
+      await ensureSeeded(db);
+      const st = await loadWorld(db);
+      if (!st) return { ok: true as const, reset: false, houseStage: 0, buildStage: 0 };
+      const misc = parseMisc(st.miscState);
+      const kt = parseKaitaku(st.kaitakuState);
+      setActiveLand(kt);
+      const buildStage = st.buildStage ?? 0;
+      const cabinIdx = cabinIndexOf(kt.theme);
+      // Already done, not a staged land, or the house has not
+      // finished yet (nothing to put back): leave the world exactly
+      // as it is. The stamp is only written when the reset actually
+      // lands, so an early call can never spend it.
+      if (misc.houseShackResetDone || !houseStagedLand(kt) || cabinIdx < 0 || buildStage <= cabinIdx) {
+        return { ok: true as const, reset: false, houseStage: houseStageOf(kt, buildStage), buildStage };
+      }
+      const cabin = projectsOfTheme(kt.theme)[cabinIdx] as KaitakuProjectDef;
+      const design = parseDesigns(st.buildDesigns)[String(gidOf(cabinIdx))];
+      // Painting state: a job for a stage beyond the cabin slot (the
+      // completion painting of the house as it stood) is set aside —
+      // its picture belongs to a stage the land has rewound behind,
+      // and the tick's house-form repaint of the cabin slot (the
+      // shack) must not queue behind it. Adopted paintings and
+      // anchors are never touched: the grand-house painting, if one
+      // already stands, is simply served again once the house has
+      // regrown. The cabin slot's own give-up record is cleared so
+      // its shack repaint always queues.
+      const bg = parseBgState(st.buildBg);
+      const cabinGid = gidOf(cabinIdx);
+      if (bg.pending != null && bg.pending > cabinGid) {
+        bg.pending = null;
+        bg.candidate = null;
+        bg.retryMissing = [];
+      }
+      if (bg.gate && bg.gate.toGid > cabinGid) bg.gate = null;
+      if (bg.redraw && bg.redraw.gid > cabinGid) bg.redraw = null;
+      delete bg.failed[String(cabinGid)];
+      delete bg.houseFailedStage[String(cabinGid)];
+      delete bg.retryAfter[String(cabinGid)];
+      kt.houseStage = 1;
+      setActiveLand(kt);
+      misc.houseShackResetDone = true;
+      await patchWorld(db, {
+        buildStage: cabinIdx,
+        buildProgress: 0,
+        buildBg: JSON.stringify(bg),
+        kaitakuState: JSON.stringify(kt),
+        misc,
+      });
+      await addLog(
+        db, "building",
+        `🛖 ${cabin.name}を掘っ立て小屋から育て直すことにした`,
+        `せんせいの提案で、${cabin.name}は第一段階の掘っ立て小屋に戻して、そこから一段ずつ育て直すことになった。すきま風はあるけど、屋根の下で布団を敷いて眠れる最初のおうちだ。次はしっかりした小屋、その次は豪華なおうちへ。${design ? `最終形の設計${NAMES[design.proposer as ResidentId]}案『${design.name}』は、そのまま目指す姿として残っている。` : ""}後ろの工事は、おうちが育ちきるまで少しお休みだ。`,
+        [
+          { speaker: "mozuku", text: "掘っ立て小屋から育て直すんだねー！一段ずつ豪華になるの、楽しみー！" },
+          { speaker: "mekabu", text: "材料運びは任せて。しっかりした小屋、ぼくががっちり作るからね。" },
+          { speaker: "rakasha", text: "日誌にも書いておきますね。おうちが育っていく記録、また増えますね。" },
+        ],
+        [...RESIDENT_IDS],
+      );
+      ctx.invalidateQueries();
+      return { ok: true as const, reset: true, houseStage: 1, buildStage: cabinIdx };
+    },
+  }),
+
   debugKaitakuUnlock: defineAction({
     description: "Debug: force the 「開拓に出る」 unlock flag on or off (null = back to the natural rule: all ten projects complete). Never departs by itself — the departure still needs the user's confirmed startKaitaku.",
     request: z.object({ force: z.boolean().nullable() }),
@@ -26993,6 +27640,9 @@ export const Actions = bustWorldCacheAfterWrites({
         kt.lifeNextAt = 0;
         kt.lifeCursor = 0;
       }
+      // おうちの段階もジャンプ先に合わせる: cabin 以前は未着工、
+      // cabin の工事中は掘っ立て小屋から、完成後は豪華なおうち。
+      kt.houseStage = args.stage > cabinIndexOf(kt.theme) ? HOUSE_STAGE_TOTAL : 0;
       await patchWorld(db, { buildStage: args.stage, buildProgress: 0, buildDesign: null, buildBg: JSON.stringify(bg), kaitakuState: JSON.stringify(kt) });
       await debugLog(db, `開拓段階を ${args.stage}/10 にジャンプした。`);
       ctx.invalidateQueries();
