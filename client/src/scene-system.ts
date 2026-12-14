@@ -739,7 +739,9 @@ export function useResidentTouch(opts: ResidentTouchOpts) {
       const speed = stepDist / dtMs; // stage px per ms
       if (speed > 0.55) g.swing += (speed - 0.55) * dtMs * 0.06;
       else g.swing = Math.max(0, g.swing - dtMs * 0.01);
-      setHeld({ id, x: o.snapPx(p.x - g.grabDX), y: o.snapPx(p.y - g.grabDY) });
+      const x = o.snapPx(p.x - g.grabDX);
+      const y = o.snapPx(p.y - g.grabDY);
+      setHeld((prev) => prev?.id === id && prev.x === x && prev.y === y ? prev : { id, x, y });
       if (Math.abs(dx) > 1 && o.onHeldDrag) o.onHeldDrag(id, dx);
       if (g.swing > 100 && !dizzyNow(id) && !o.isFrozen(id)) {
         if (g.liftSleeping) {

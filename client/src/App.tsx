@@ -2251,7 +2251,7 @@ function pickGrumble(pool: string[]): string | undefined {
 // expedition map (cave / explore / hunt / onsen) run the same
 // system, so the cave can never drift into its own dialect or its
 // own heavy timer （せんせい 2026-12-14).
-function ResidentFigure({
+const ResidentFigure = memo(function ResidentFigure({
   r,
   world,
   state,
@@ -2498,7 +2498,7 @@ function ResidentFigure({
       )}
     </>
   );
-}
+});
 
 // The visiting companion's figure, shared the same way: ground
 // shadow, sprite and coloured name tag beside its owner's feet.
@@ -2531,7 +2531,7 @@ const isBlizzard = (world: World): boolean =>
 // residents — the snow blows past them, not behind them — but
 // pointer-events-none and translucent enough that faces, name tags
 // and speech bubbles stay readable through it.
-function BlizzardLayer({ className = "" }: { className?: string }) {
+const BlizzardLayer = memo(function BlizzardLayer({ className = "" }: { className?: string }) {
   return (
     <div className={`pointer-events-none absolute inset-0 overflow-hidden ${className}`} aria-hidden>
       <div className="absolute inset-0 bg-white/15" />
@@ -2560,7 +2560,7 @@ function BlizzardLayer({ className = "" }: { className?: string }) {
       <div className="absolute inset-x-0 bottom-0 h-[14%] bg-white/30" style={{ maskImage: "linear-gradient(to top, black, transparent)" }} />
     </div>
   );
-}
+});
 
 function Garden({
   world,
@@ -2958,7 +2958,10 @@ function Garden({
         if (stackMembers(base).length < 2) clearStackTimers(base);
       }
     },
-    onHeldDrag: (id, dx) => setFacing((f) => ({ ...f, [id]: dx < 0 ? -1 : 1 })),
+    onHeldDrag: (id, dx) => {
+      const dir = dx < 0 ? -1 : 1;
+      setFacing((f) => (f[id] ?? 1) === dir ? f : { ...f, [id]: dir });
+    },
     onLiftRelease: (id, { frozen }) => {
       // Letting go ends any held-over-the-fire span right now (the
       // watcher interval would catch it within a beat, but the
@@ -7353,7 +7356,10 @@ function ExpeditionScene({
     onGestureEnd: (id) => {
       if (grabbingRef.current === id) grabbingRef.current = null;
     },
-    onHeldDrag: (id, dx) => setFacing((f) => ({ ...f, [id]: dx < 0 ? -1 : 1 })),
+    onHeldDrag: (id, dx) => {
+      const dir = dx < 0 ? -1 : 1;
+      setFacing((f) => (f[id] ?? 1) === dir ? f : { ...f, [id]: dir });
+    },
     landingSpot: (id, feetPct) => {
       // The map floor is continuous (no garden spots): a resident
       // lands where they were dropped, clamped to the walkable
@@ -8291,8 +8297,17 @@ function IndoorScene({
           if (landed) landed();
         }
       }
-      renderedRef.current = next;
-      setRendered(next);
+      // Like the shared outdoor glide: do not reconcile the room
+      // again when this frame lands on the same device pixels.
+      const prevRendered = renderedRef.current;
+      if (Object.keys(next).some((id) => {
+        const before = prevRendered[id];
+        const after = next[id];
+        return !before || !after || before.x !== after.x || before.y !== after.y;
+      })) {
+        renderedRef.current = next;
+        setRendered(next);
+      }
       setMoving((prev) => {
         const pk = Object.keys(prev).filter((k) => prev[k]).sort().join(",");
         const nk = Object.keys(stillMoving).sort().join(",");
@@ -8698,8 +8713,13 @@ function IndoorScene({
       const speed = stepDist / dtMs;
       if (speed > 0.55) g.swing += (speed - 0.55) * dtMs * 0.06;
       else g.swing = Math.max(0, g.swing - dtMs * 0.01);
-      setHeld({ id, x: snapPx(p.x - g.grabDX), y: snapPx(p.y - g.grabDY) });
-      if (Math.abs(dx) > 1) setFacing((f) => ({ ...f, [id]: dx < 0 ? -1 : 1 }));
+      const x = snapPx(p.x - g.grabDX);
+      const y = snapPx(p.y - g.grabDY);
+      setHeld((prev) => prev?.id === id && prev.x === x && prev.y === y ? prev : { id, x, y });
+      if (Math.abs(dx) > 1) {
+        const dir = dx < 0 ? -1 : 1;
+        setFacing((f) => (f[id] ?? 1) === dir ? f : { ...f, [id]: dir });
+      }
       if (g.swing > 100 && !dizzyNowI(id) && !isFrozenI(id)) {
         if (g.liftSleeping) {
           // No mid-air wake: the startled wake + dizzy lands with
