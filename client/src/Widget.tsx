@@ -14,6 +14,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { api, type ApiResponse } from "./api";
+import { expeditionAway } from "./away";
 import { widgetId, widgetSize } from "./spaceTarget";
 import { PIXEL_ATLASES } from "./pixel-data";
 import mekabuPixel from "./assets/mekabu-pixel.webp";
@@ -187,7 +188,11 @@ function GardenBand({
     return "idle";
   };
 
-  const byLocation = (loc: string) => data.residents.filter((r) => r.location === loc);
+  // 探検に出ている子は庭にいない (the main space's rule): the away
+  // party is not drawn on the garden band.
+  const awayIds = expeditionAway(data).ids;
+  const byLocation = (loc: string) =>
+    data.residents.filter((r) => r.location === loc && !awayIds.includes(r.id));
   const placed: { id: string; state: string; x: number; bottom: number; z: number }[] = [];
   const place = (group: WorldData["residents"], spots: { x: number; y: number }[]) => {
     group.forEach((r, i) => {
@@ -206,11 +211,14 @@ function GardenBand({
 
   const phase = data.phase;
   const theme = data.kaitaku.theme;
+  // 🌨️ the blizzard is its own roll, separate from the sky's weather
+  // (snow land + flood flag) — it blows even under a sunny sky.
+  const blizzard = data.kaitaku.active && theme === "snow" && data.kaitaku.flood;
 
   return (
     <div
       role="img"
-      aria-label={`今の庭の様子（${PHASE_LABEL[phase] ?? ""}・${WEATHER[data.weather]?.label ?? ""}）`}
+      aria-label={`今の庭の様子（${PHASE_LABEL[phase] ?? ""}・${blizzard ? "吹雪" : WEATHER[data.weather]?.label ?? ""}）`}
       className={`relative isolate shrink-0 overflow-hidden rounded-[var(--radius)] bg-[#79a95c] ${narrow ? "w-[78%] self-center" : "w-full"}`}
       style={{ height }}
     >
@@ -235,6 +243,8 @@ function GardenBand({
                   ? "linear-gradient(to bottom, #1c2440 0%, #2c3a5e 55%, #3d4a3a 56%, #2e4423 100%)"
                   : theme === "desert"
                     ? "linear-gradient(to bottom, #aee3f5 0%, #f7e3ac 55%, #ecd28f 56%, #d9b96a 100%)"
+                    : theme === "snow"
+                      ? "linear-gradient(to bottom, #b8d4ea 0%, #e8f1f8 55%, #f4f8fb 56%, #d7e5ef 100%)"
                     : theme === "seaside"
                       ? "linear-gradient(to bottom, #aee3f5 0%, #cdeffd 45%, #7fc4de 56%, #e8d9a0 72%, #9db873 100%)"
                       : "linear-gradient(to bottom, #aee3f5 0%, #dff3d8 55%, #a8cc8a 56%, #79a95c 100%)",
@@ -245,13 +255,13 @@ function GardenBand({
             <span className="absolute text-[11px]" style={{ left: "22%", bottom: "12%" }}>🔥</span>
           )}
           <span className="absolute text-[13px]" style={{ left: "58%", bottom: "30%" }}>
-            {theme === "desert" ? "🌵" : theme === "seaside" ? "🌴" : "🌲"}
+            {theme === "desert" ? "🌵" : theme === "seaside" ? "🌴" : theme === "snow" ? "🌲" : "🌲"}
           </span>
           <span className="absolute text-[11px]" style={{ left: "76%", bottom: "24%" }}>
-            {theme === "desert" ? "🏜️" : theme === "seaside" ? "🌊" : "🌳"}
+            {theme === "desert" ? "🏜️" : theme === "seaside" ? "🌊" : theme === "snow" ? "♨️" : "🌳"}
           </span>
           <span className="absolute text-[10px]" style={{ left: "88%", bottom: "34%" }}>
-            {theme === "desert" ? "🌵" : theme === "seaside" ? "🐚" : "🌲"}
+            {theme === "desert" ? "🌵" : theme === "seaside" ? "🐚" : theme === "snow" ? "🏔️" : "🌲"}
           </span>
         </div>
       )}
@@ -269,7 +279,7 @@ function GardenBand({
       )}
 
       {/* weather over the painting */}
-      {data.weather === "rain" && (
+      {data.weather === "rain" && !blizzard && (
         <div className="pointer-events-none absolute inset-0" aria-hidden>
           {Array.from({ length: 10 }, (_, i) => (
             <span
@@ -280,7 +290,7 @@ function GardenBand({
           ))}
         </div>
       )}
-      {data.weather === "snow" && (
+      {data.weather === "snow" && !blizzard && (
         <div className="pointer-events-none absolute inset-0" aria-hidden>
           {Array.from({ length: 8 }, (_, i) => (
             <span
@@ -293,8 +303,27 @@ function GardenBand({
           ))}
         </div>
       )}
-      {data.rainbow && (
+      {data.rainbow && !blizzard && (
         <span aria-hidden className="absolute text-[13px]" style={{ right: "4%", top: "6%" }}>🌈</span>
+      )}
+      {/* 🌨️ wind-driven streaks in front of everyone, as in the garden */}
+      {blizzard && (
+        <div className="pointer-events-none absolute inset-0 z-[110] overflow-hidden" aria-hidden>
+          <div className="absolute inset-0 bg-white/15" />
+          {Array.from({ length: 22 }, (_, i) => (
+            <span
+              key={i}
+              className="blizzard-streak"
+              style={{
+                left: `${((i * 41) % 115) - 18}%`,
+                top: `${(i * 29) % 94}%`,
+                width: 22 + (i % 4) * 12,
+                animationDelay: `${-((i * 0.31) % 1.4)}s`,
+                animationDuration: `${0.8 + (i % 3) * 0.16}s`,
+              }}
+            />
+          ))}
+        </div>
       )}
       {data.snowman && (
         <span aria-hidden className="absolute text-[12px]" style={{ right: "5%", bottom: "6%" }}>⛄</span>
@@ -340,9 +369,16 @@ export function Widget() {
   const isLarge = widgetSize === "large";
   const isRound = widgetSize === "watch_round";
 
-  // Where everyone is right now (counts only).
+  // Where everyone is right now (counts only). The expedition party
+  // is out of the garden, so it counts apart from 庭.
   const residents = data?.residents ?? [];
-  const inGarden = residents.filter((r) => r.location === "outdoor").length;
+  const awayInfo = data ? expeditionAway(data) : null;
+  const awaySet = new Set(awayInfo ? awayInfo.ids : []);
+  const awayCount = awaySet.size;
+  // Away in the cave only to shelter from the cold: say so, not 探検.
+  const awayWord = awayInfo?.kind === "shelter" ? "洞窟に避難" : "探検";
+  const awayMark = awayInfo?.kind === "shelter" ? "⛄" : "🧭";
+  const inGarden = residents.filter((r) => r.location === "outdoor" && !awaySet.has(r.id)).length;
   const inTent = residents.filter((r) => r.location === "tent").length;
   const inHouse = residents.filter((r) => r.location === "indoor").length;
 
@@ -356,14 +392,19 @@ export function Widget() {
   const latestToday = todaysEvents[0];
 
   // One short line about the weather / the garden's air.
-  const weather = data ? (WEATHER[data.weather] ?? { emoji: "☀", label: "晴れ" }) : null;
+  const blizzardNow = !!data && data.kaitaku.active && data.kaitaku.theme === "snow" && data.kaitaku.flood;
+  const weather = data
+    ? blizzardNow
+      ? { emoji: "🌨️", label: "吹雪" }
+      : (WEATHER[data.weather] ?? { emoji: "☀", label: "晴れ" })
+    : null;
   const weatherLine = data && weather
     ? isSmall
       ? `${weather.emoji} ${weather.label}・${PHASE_LABEL[data.phase] ?? ""}${
-          data.rainbow ? "・虹" : data.snowman ? "・雪だるま" : data.puddle ? "・水たまり" : ""
+          !blizzardNow && data.rainbow ? "・虹" : data.snowman ? "・雪だるま" : !blizzardNow && data.puddle ? "・水たまり" : ""
         }`
       : `${weather.emoji} ${weather.label}・${PHASE_LABEL[data.phase] ?? ""}の庭${
-          data.rainbow ? "・虹が出ているよ" : data.snowman ? "・雪だるまがいるよ" : data.puddle ? "・水たまりが残ってる" : ""
+          !blizzardNow && data.rainbow ? "・虹が出ているよ" : data.snowman ? "・雪だるまがいるよ" : !blizzardNow && data.puddle ? "・水たまりが残ってる" : ""
         }`
     : "";
 
@@ -445,11 +486,12 @@ export function Widget() {
           {isSmall ? (
             <p
               className={`mt-auto whitespace-nowrap font-bold ${isRound ? "text-center" : ""} text-[13px]`}
-              aria-label={`庭に${inGarden}人、テントの中に${inTent}人、おうちに${inHouse}人`}
+              aria-label={`庭に${inGarden}人、テントの中に${inTent}人、おうちに${inHouse}人${awayCount > 0 ? `、${awayWord}${awayWord === "探検" ? "に" : ""}${awayCount}人` : ""}`}
             >
               <span aria-hidden>🌳</span>{inGarden}人{" "}
               <span aria-hidden>⛺</span>{inTent}人{" "}
               <span aria-hidden>🏠</span>{inHouse}人
+              {awayCount > 0 && <>{" "}<span aria-hidden>{awayMark}</span>{awayCount}人</>}
             </p>
           ) : (
             <div className="mt-auto flex flex-wrap gap-1.5">
@@ -462,6 +504,11 @@ export function Widget() {
               <span className="rounded-full bg-[var(--surface2)] px-2.5 py-1 text-[13px] font-bold leading-none">
                 🏠 おうち {inHouse}人
               </span>
+              {awayCount > 0 && (
+                <span className="rounded-full bg-[var(--surface2)] px-2.5 py-1 text-[13px] font-bold leading-none">
+                  {awayMark} {awayWord} {awayCount}人
+                </span>
+              )}
             </div>
           )}
 

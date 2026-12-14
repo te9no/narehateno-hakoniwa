@@ -36,6 +36,7 @@ export const worldState = sqliteTable("world_state", {
   snowmanDate: text("snowman_date"), // localDate a snowman was built on (snow days)
   weatherOverride: text("weather_override"), // debug: sunny | rain | snow | null (auto)
   phaseOverride: text("phase_override"), // debug: morning | day | evening | night | null (auto)
+  blizzardOverride: integer("blizzard_override"), // debug: 1 = blizzard forced on (snow land), null = auto (the daily roll)
   sleepSpots: text("sleep_spots"), // JSON {residentId: "indoor" | "outdoor"} for the current night
   healthState: text("health_state"), // JSON {caughtKey, caughtIds, coldDay, coldIds, care, rolledDay} — rain-caught sleepers and next-day colds
   miscState: text("misc_state"), // JSON {fishMisses, prevWeather, rainbowDay, wakeDay} — fishing rescue counter, rainbow transition, wake-greeting guard

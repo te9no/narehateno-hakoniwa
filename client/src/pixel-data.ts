@@ -1,7 +1,7 @@
 // Pixel-art sprite state tables for ALL five residents.
 // Atlases are derived programmatically from each character's canon chibi
-// reference and state-specific animation keyframes. The v8 resident atlases use:
-// 20 cols x 35 rows (96x128 native cells); row order and frame counts match the atlas files
+// reference and state-specific animation keyframes. The v11 resident atlases use:
+// 20 cols x 37 rows (96x128 native cells); row order and frame counts match the atlas files
 // (<id>-pixel.webp). Display uses image-rendering: pixelated.
 
 export type PixelStateDef = {
@@ -22,7 +22,7 @@ export type PixelAtlasDef = {
 
 const SHARED: PixelAtlasDef = {
   cols: 20,
-  rows: 35,
+  rows: 37,
   states: {
     idle: { row: 0, frames: 12, frameMs: 180 },
     runR: { row: 1, frames: 16, frameMs: 110 },
@@ -97,6 +97,11 @@ const SHARED: PixelAtlasDef = {
     held: { row: 32, frames: 16, frameMs: 110 },
     chilled: { row: 33, frames: 8, frameMs: 120 },
     overheated: { row: 34, frames: 8, frameMs: 160 },
+    // Row 35: swimwear （海辺の軽装) and row 36: frozen （氷漬け) —
+    // the v10/v11 additions. Frozen keeps the ice-block pose while
+    // snow streams past and the ice glints (~0.96 s loop).
+    swimwear: { row: 35, frames: 8, frameMs: 150 },
+    frozen: { row: 36, frames: 8, frameMs: 120 },
   },
 };
 

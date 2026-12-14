@@ -4,6 +4,17 @@ import { SafeAreaTopScrim, setFailureNoticeText, useSpaceViewer } from "@hatch/s
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
+import { expeditionAway, expeditionLabel, NOBODY_AWAY } from "./away";
+import { actorPose, arriveActor, EXP_BOUNDS, expireActor, expeditionObjects, spawnActors, walkSpeedPct, type ExpActor, type ExpObject } from "./expedition-stage";
+import {
+  fallDurMs,
+  staleEventKey,
+  useResidentTouch,
+  useSceneMeasure,
+  useSteppedGlide,
+  type FxState,
+  type TouchKind,
+} from "./scene-system";
 
 import mekabuImg from "./assets/mekabu.png";
 import mozukuImg from "./assets/mozuku.png";
@@ -87,12 +98,22 @@ import gardenStage10 from "./assets/garden-stage10.webp";
 import houseInterior from "./assets/house-interior.webp";
 import tentInterior from "./assets/tent-interior.webp";
 import leantoInterior from "./assets/leanto-interior.webp";
+import leantoInteriorSnow from "./assets/leanto-interior-snow.webp";
 import tentInterior0 from "./assets/tent-interior-0.webp";
 import tentInterior1 from "./assets/tent-interior-1.webp";
 import tentInterior2 from "./assets/tent-interior-2.webp";
 import houseInterior0 from "./assets/house-interior-0.webp";
 import houseInterior1 from "./assets/house-interior-1.webp";
 import houseInterior2 from "./assets/house-interior-2.webp";
+import tentInteriorSnow0 from "./assets/tent-interior-snow-0.webp";
+import tentInteriorSnow1 from "./assets/tent-interior-snow-1.webp";
+import tentInteriorSnow2 from "./assets/tent-interior-snow-2.webp";
+import tentInteriorSnow3 from "./assets/tent-interior-snow-3.webp";
+import houseInteriorSnow0 from "./assets/house-interior-snow-0.webp";
+import houseInteriorSnow1 from "./assets/house-interior-snow-1.webp";
+import houseInteriorSnow2 from "./assets/house-interior-snow-2.webp";
+import houseInteriorSnow3 from "./assets/house-interior-snow-3.webp";
+import caveIceBg from "./assets/cave-ice-bg.webp";
 import { PIXEL_ATLASES, COMPANION_ATLASES, type PixelAtlasDef } from "./pixel-data";
 
 // Interior paintings per furnishing level: the tent / house start
@@ -102,6 +123,14 @@ import { PIXEL_ATLASES, COMPANION_ATLASES, type PixelAtlasDef } from "./pixel-da
 // on top of these when one has been adopted for the current level.
 const TENT_INTERIORS = [tentInterior0, tentInterior1, tentInterior2, tentInterior];
 const HOUSE_INTERIORS = [houseInterior0, houseInterior1, houseInterior2, houseInterior];
+// Snow-country versions of the same eight paintings (せんせい
+// 2026-12-14: 「テントもおうちも雪国仕様に直して」): identical
+// composition, furnishings and sleeping-bag / futon positions, but
+// packed snow underfoot in the tent and a snow-mountain / onsen-steam
+// view through the house window, so the shared sleep-spot tables
+// still land. On the snow land these replace the green paintings.
+const TENT_INTERIORS_SNOW = [tentInteriorSnow0, tentInteriorSnow1, tentInteriorSnow2, tentInteriorSnow3];
+const HOUSE_INTERIORS_SNOW = [houseInteriorSnow0, houseInteriorSnow1, houseInteriorSnow2, houseInteriorSnow3];
 
 // One generated backdrop per build stage: each stage's painting is the
 // previous one redrawn with the newly finished project built into the
@@ -594,6 +623,43 @@ const DESERT_LIST: { key: string; name: string; emoji: string; desc: string; sx:
   { key: "mineshaft", name: "遺跡の整備", emoji: "🕳️", desc: "星図の間への道", sx: 27, sy: 44, spot: "cave" },
   { key: "stargazer", name: "星の塔", emoji: "🌟", desc: "オアシスを見渡す、開拓完了の印", sx: 61, sy: 53, spot: "treehouse" },
 ];
+// 雪山と温泉の土地: the same layout geometry as the other frontier
+// lands (the steaming onsen pool sits where the river / cove /
+// spring ran, the ice cave where the cave was), with the snow
+// country's own spot labels.
+const SNOW_SPOTS: Record<string, { x: number; y: number; label: string }> = {
+  house: { x: 24, y: 60, label: "雪山の見えるおうち" },
+  kitchen: { x: 40, y: 63, label: "雪室" },
+  tree: { x: 60, y: 57, label: "大きな針葉樹" },
+  pondside: { x: 69, y: 76, label: "湯だまりのほとり" },
+  plaza: { x: 47, y: 76, label: "温泉のほとりの野営地" },
+  flowers: { x: 53, y: 67, label: "雪原" },
+  bench: { x: 55, y: 88, label: "針葉樹の作業台" },
+  gate: { x: 40, y: 92, label: "雪原の小道" },
+  meadow: { x: 48, y: 60, label: "雪原" },
+  bonfire: { x: 32, y: 71, label: "焚き火" },
+  farm: { x: 22, y: 84, label: "温泉熱の畑" },
+  deck: { x: 14, y: 90, label: "雪見デッキ" },
+  bridge: { x: 83, y: 66, label: "湯の水路と丸太橋" },
+  treehouse: { x: 61, y: 51, label: "オーロラの塔" },
+  cave: { x: 23, y: 42, label: "氷の洞窟の入口" },
+  forest: { x: 9, y: 62, label: "針葉樹の林" },
+  smithy: { x: 37, y: 52, label: "鍛冶場" },
+  farshore: { x: 95, y: 72, label: "雪原の向こう" },
+};
+// 雪山と温泉の土地の十件 (mirrors SNOW_PROJECTS on the server).
+const SNOW_LIST: { key: string; name: string; emoji: string; desc: string; sx: number; sy: number; spot: string }[] = [
+  { key: "camp", name: "温泉のほとりの野営地", emoji: "🔥", desc: "湯だまりのほとりのテントと焚き火・温泉に浸かれる", sx: 30, sy: 68, spot: "bonfire" },
+  { key: "kbench", name: "針葉樹の作業台", emoji: "🔨", desc: "以後の工事が少し速くなる", sx: 58, sy: 84, spot: "bench" },
+  { key: "storehouse", name: "雪室と干し棚", emoji: "🧺", desc: "保存食づくり・調理場", sx: 42, sy: 58, spot: "kitchen" },
+  { key: "logbridge", name: "湯の水路と丸太橋", emoji: "🌉", desc: "吹雪の日も雪原の向こうへ行ける", sx: 74, sy: 62, spot: "pondside" },
+  { key: "field", name: "温泉熱の畑と干し場", emoji: "🌱", desc: "畑と水やり・収穫・干し場", sx: 26, sy: 80, spot: "farm" },
+  { key: "smithy", name: "鍛冶場（石造りの小屋）", emoji: "⚒️", desc: "石造りの小屋・道具を銅・鉄に進化", sx: 37, sy: 49, spot: "smithy" },
+  { key: "cabin", name: "雪山の見えるおうち", emoji: "🛖", desc: "イグルー→丸太小屋→温泉宿みたいな豪華なおうち", sx: 17, sy: 56, spot: "house" },
+  { key: "futondeck", name: "雪見デッキの寝台", emoji: "🛏️", desc: "外寝スポットの格上げ", sx: 13, sy: 88, spot: "deck" },
+  { key: "mineshaft", name: "氷の洞窟の整備", emoji: "🕳️", desc: "地底温泉の間への道", sx: 27, sy: 44, spot: "cave" },
+  { key: "stargazer", name: "オーロラの塔", emoji: "🌠", desc: "雪原を見渡す、開拓完了の印", sx: 61, sy: 53, spot: "treehouse" },
+];
 // 海辺の入江の十件 (mirrors SEASIDE_PROJECTS on the server).
 const SEASIDE_LIST: { key: string; name: string; emoji: string; desc: string; sx: number; sy: number; spot: string }[] = [
   { key: "camp", name: "浜の野営地", emoji: "🔥", desc: "流木の焚き火とテントの輪・松明", sx: 30, sy: 68, spot: "bonfire" },
@@ -609,20 +675,24 @@ const SEASIDE_LIST: { key: string; name: string; emoji: string; desc: string; sx
 ];
 // Land themes, for the panels that name the current land and list
 // its projects.
-type LandThemeKey = "forest" | "seaside" | "desert";
+type LandThemeKey = "forest" | "seaside" | "desert" | "snow";
 const PROJECT_LIST_BY_THEME: Record<LandThemeKey, typeof KAITAKU_LIST> = {
   forest: KAITAKU_LIST,
   seaside: SEASIDE_LIST,
   desert: DESERT_LIST,
+  snow: SNOW_LIST,
 };
 const THEME_UI: Record<LandThemeKey, { emoji: string; name: string }> = {
   forest: { emoji: "🏕️", name: "森の土地" },
   seaside: { emoji: "🌊", name: "海辺の入江" },
   desert: { emoji: "🏜️", name: "砂漠とオアシスの土地" },
+  snow: { emoji: "🏔️", name: "雪山と温泉の土地" },
 };
 const themeUi = (theme: string): { emoji: string; name: string } => THEME_UI[theme as LandThemeKey] ?? THEME_UI.forest;
 const CAVE_LAYER_UI_DESERT = ["—", "入口の広間", "祭壇の間", "星図の間"];
 const EXPLORE_UI_DESERT: Record<string, string> = { forest: "ヤシの林", upstream: "水源の岩場", farshore: "砂丘の向こう", hill: "遺跡の高台" };
+const CAVE_LAYER_UI_SNOW = ["—", "氷柱の間", "氷晶の間", "地底温泉の間"];
+const EXPLORE_UI_SNOW: Record<string, string> = { forest: "針葉樹の林", upstream: "湯気の岩場", farshore: "雪原の向こう", hill: "雪山の高台" };
 const MATERIAL_UI: Record<string, { label: string; emoji: string }> = {
   wood: { label: "木材", emoji: "🪵" },
   stone: { label: "石", emoji: "🪨" },
@@ -756,8 +826,9 @@ function frontierLayout(variant: number, theme: LandThemeKey = "forest"): LandLa
   if (cached) return cached;
   const sea = theme === "seaside";
   const desert = theme === "desert";
+  const snow = theme === "snow";
   const base: LandLayout = {
-    spots: sea ? SEASIDE_SPOTS : desert ? DESERT_SPOTS : FRONTIER_SPOTS,
+    spots: sea ? SEASIDE_SPOTS : desert ? DESERT_SPOTS : snow ? SNOW_SPOTS : FRONTIER_SPOTS,
     water: FRONTIER_RIVER,
     tentSpots: TENT_SPOTS,
     grassSleep: GRASS_SLEEP_SPOTS.map((p) => ({ x: Math.min(p.x, 64), y: p.y })),
@@ -768,7 +839,7 @@ function frontierLayout(variant: number, theme: LandThemeKey = "forest"): LandLa
     farmPlots: FARM_PLOTS,
     hideSpots: FRONTIER_HIDE_SPOTS,
     tentTap: { left: 10, top: 56, width: 20, height: 16 },
-    projects: sea ? SEASIDE_LIST : desert ? DESERT_LIST : KAITAKU_LIST,
+    projects: sea ? SEASIDE_LIST : desert ? DESERT_LIST : snow ? SNOW_LIST : KAITAKU_LIST,
   };
   const out: LandLayout =
     variant % 2 === 1
@@ -820,6 +891,7 @@ const FrontierBackdrop = memo(function FrontierBackdrop({
 }) {
   const sea = theme === "seaside";
   const desert = theme === "desert";
+  const snow = theme === "snow";
   const L = frontierLayout(variant, theme);
   const flip = variant % 2 === 1;
   const dense = variant === 2 ? 1.25 : variant === 1 ? 0.7 : 1;
@@ -840,7 +912,7 @@ const FrontierBackdrop = memo(function FrontierBackdrop({
     { k: "smithy", e: "⚒️", need: "smithy" },
     { k: "house", e: "🏠", need: "cabin" },
     { k: "deck", e: "🛏️", need: "futondeck" },
-    { k: "treehouse", e: sea ? "🗼" : desert ? "🌟" : "🌌", need: "stargazer" },
+    { k: "treehouse", e: sea ? "🗼" : desert ? "🌟" : snow ? "🌠" : "🌌", need: "stargazer" },
   ];
   const cave = sp("cave");
   const w = L.water;
@@ -853,12 +925,12 @@ const FrontierBackdrop = memo(function FrontierBackdrop({
             <stop offset="1" stopColor="#e7efd9" />
           </linearGradient>
           <linearGradient id="fr-ground" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0" stopColor={sea ? "#b5ac72" : desert ? "#e0c07c" : variant === 3 ? "#a9b86a" : "#8fae5f"} />
-            <stop offset="1" stopColor={sea ? "#8f8a52" : desert ? "#bd9250" : variant === 3 ? "#8c9c4e" : "#6f9447"} />
+            <stop offset="0" stopColor={sea ? "#b5ac72" : desert ? "#e0c07c" : snow ? "#eef3f8" : variant === 3 ? "#a9b86a" : "#8fae5f"} />
+            <stop offset="1" stopColor={sea ? "#8f8a52" : desert ? "#bd9250" : snow ? "#cfdde8" : variant === 3 ? "#8c9c4e" : "#6f9447"} />
           </linearGradient>
           <linearGradient id="fr-water" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0" stopColor={sea ? "#6fb3d9" : desert ? "#5fc4b5" : "#7fb4cf"} />
-            <stop offset="1" stopColor={sea ? "#2f6f9f" : desert ? "#2f7f78" : "#4f8fb3"} />
+            <stop offset="0" stopColor={sea ? "#6fb3d9" : desert ? "#5fc4b5" : snow ? "#8fd8d2" : "#7fb4cf"} />
+            <stop offset="1" stopColor={sea ? "#2f6f9f" : desert ? "#2f7f78" : snow ? "#3d9a94" : "#4f8fb3"} />
           </linearGradient>
         </defs>
         <rect x="0" y="0" width="100" height="30" fill="url(#fr-sky)" />
@@ -922,27 +994,6 @@ const FrontierBackdrop = memo(function FrontierBackdrop({
     </div>
   );
 });
-
-type TouchKind =
-  | "poke" | "angry" | "lift" | "landGentle" | "landHard" | "pet"
-  | "dizzyPet" | "tickle" | "hug" | "jump" | "dizzy" | "sleepyTouch" | "found"
-  | "splash" | "splashWake";
-
-// One-shot whole-device-pixel offsets driven by the touch FX loop (poke
-// hop, jump arc, hug bob, tickle wiggle, dizzy sway). Always integers of
-// device pixels — the anti-shimmer rule applies to effects too.
-interface FxState {
-  dx: number;
-  dy: number;
-  pose?: string; // pixel-atlas state override while the effect runs
-  hearts?: boolean;
-  dizzyStars?: boolean;
-  splash?: boolean; // 💦 burst while a pond / river dunking plays out
-  dust?: boolean; // 💨 dust burst at the feet on a crash landing
-  stars?: boolean; // ⭐ impact stars flying on a hard landing
-  crashText?: string; // onomatopoeia pop (ストンッ / ガシャーン！) over the head
-  squash?: boolean; // sprite squashes flat and rebounds on impact
-}
 
 const KIND_META: Record<string, { label: string; chip: string }> = {
   genesis: { label: "はじまり", chip: "✦" },
@@ -1015,6 +1066,11 @@ const KIND_META: Record<string, { label: string; chip: string }> = {
   fortune: { label: "占い", chip: "🔮" },
   lifework: { label: "暮らしの工事", chip: "🏡" },
   bath: { label: "露天風呂", chip: "♨️" },
+  sheep: { label: "羊毛", chip: "🐑" },
+  merchant: { label: "行商人", chip: "🧳" },
+  hunt: { label: "狩り", chip: "🏹" },
+  equipment: { label: "装備", chip: "🧰" },
+  frozen: { label: "氷漬け", chip: "🧊" },
 };
 
 const FILTERS: { key: string; label: string; kinds: string[] | null }[] = [
@@ -1025,7 +1081,7 @@ const FILTERS: { key: string; label: string; kinds: string[] | null }[] = [
   { key: "party", label: "パーティー", kinds: ["party"] },
   { key: "play", label: "あそび・畑", kinds: ["fishing", "hideandseek", "tag", "farm", "snowman", "tower", "companion", "nap", "puddle", "waterplay", "lostitem", "creature", "promise"] },
   { key: "build", label: "庭づくり", kinds: ["building", "genesis", "design", "remodel"] },
-  { key: "kaitaku", label: "開拓", kinds: ["kaitaku", "logging", "forage", "cave", "smithing", "preserve", "river", "boar", "firekeeper", "relic", "meal", "hut", "craft", "weave", "fiber", "brew", "explore", "fortune", "lifework", "bath"] },
+  { key: "kaitaku", label: "開拓", kinds: ["kaitaku", "logging", "forage", "cave", "smithing", "preserve", "river", "boar", "firekeeper", "relic", "meal", "hut", "craft", "weave", "fiber", "brew", "explore", "fortune", "lifework", "bath", "sheep", "merchant", "hunt", "equipment", "frozen"] },
   { key: "night", label: "夜", kinds: ["sleep", "sleepover", "nightowl", "shelter", "cold", "wake", "shootingstar", "collapse"] },
   { key: "dream", label: "夢", kinds: ["dream"] },
   { key: "letter", label: "お手紙", kinds: ["letter"] },
@@ -1513,6 +1569,8 @@ const ATLAS_STATE_LABELS: Record<string, string> = {
   held: "つままれた（足バタバタ）",
   chilled: "冷え",
   overheated: "暑さばて",
+  swimwear: "海辺の軽装",
+  frozen: "氷漬け",
 };
 
 type AtlasPose = { state: string; label: string; row: number; frames: number; frameMs: number; loopFrom?: number };
@@ -1825,6 +1883,11 @@ function pixelStateFor(
     crying?: boolean; // mid big-cry （大泣き）: sitting down sobbing, tears streaming
   },
 ): string {
+  // 氷漬けのスプライトは v11 アトラスの frozen 行（行36）そのまま
+  // (せんせいの訂正 2026-12-14)。寒い絵と一緒なのはキャラカードの
+  // 顔写真だけ（cardPortraitState）。動けない・喋れないことは
+  // 場面側の凍結ガードが守る。
+  if (r.frozen) return "frozen";
   if (opts.collapsed) return "faint";
   if (opts.crying) return "cry";
   if (opts.sleeping) return opts.groundSleep ? "sleepGround" : "sleep";
@@ -1849,7 +1912,21 @@ function pixelStateFor(
         // A completion entry is a cheer, not work: はしゃぐ.
         return opts.eventTitle?.includes("完成") ? "frolic" : "build";
       case "bath":
-        return "happy"; // 露天風呂でほっこり
+        return "swimwear"; // 温泉・露天風呂の軽装
+      case "hunt":
+        return "build"; // 狩りの構え
+      case "sheep":
+      case "merchant":
+        return "farm";
+      case "equipment":
+        return "build";
+      case "frozen":
+        // A frozen EVENT's participants are the frozen resident AND
+        // their rescuer (or the carrier who thawed them) — only the
+        // actually-frozen body wears the ice (r.frozen above). The
+        // rescuer speaking 「すぐ溶けるからね」 inside an ice sprite
+        // at 36.5℃ was this case forcing frozen on everyone.
+        return opts.isSpeaker ? "speak" : "listen";
       case "remodel":
         return "frolic"; // 模様替えの完成お祝い
       case "snowman":
@@ -1918,6 +1995,10 @@ function pixelStateFor(
 // change the portrait by themselves.
 function cardPortraitState(r: Resident, world: World): string {
   const fxHas = (key: string) => r.statusFx.some((s) => s.key === key);
+  // 氷漬けのカード顔写真は「寒い」(chilled) と同じ絵。庭・屋内の
+  // スプライトは frozen 行のまま（pixelStateFor）— せんせいの訂正
+  // 2026-12-14。
+  if (r.frozen) return "chilled";
   if (world.collapsed.some((c) => c.id === r.id)) return "faint";
   if (world.crying.some((c) => c.id === r.id)) return "cry";
   const sleeping = r.state === "asleep" || world.napping.includes(r.id) || world.resting.includes(r.id);
@@ -2023,6 +2104,10 @@ const CARD_PORTRAIT_BY_STATE: Record<string, string> = {
 };
 
 function cardPortraitIllustration(charId: string, atlasState: string): string | null {
+  // 軽装は専用アトラス行そのものを見せる（イラストなし）。氷漬けの
+  // カード顔写真は cardPortraitState で chilled に解決済みなので、
+  // 寒いのイラストがそのまま出る（スプライトは frozen 行）。
+  if (atlasState === "swimwear") return null;
   const portraits = CARD_PORTRAITS[charId];
   if (!portraits) return null;
   // Unknown categories still land on the normal illustration: the
@@ -2158,6 +2243,325 @@ function pickGrumble(pool: string[]): string | undefined {
   return line;
 }
 
+// ------------------------------------------------- shared resident display
+// How a resident LOOKS is decided here, once (ResidentFigure /
+// CompanionFigure), and how they move and answer the hand is the
+// shared scene system in scene-system.ts (useSceneMeasure +
+// useSteppedGlide + useResidentTouch) — the garden and the
+// expedition map (cave / explore / hunt / onsen) run the same
+// system, so the cave can never drift into its own dialect or its
+// own heavy timer （せんせい 2026-12-14).
+function ResidentFigure({
+  r,
+  world,
+  state,
+  speedScale,
+  cellW,
+  cellH,
+  cellScale,
+  dpr,
+  bubbleText = null,
+  bubbleKey,
+  bubbleBelow = false,
+  bubblesVisible = true,
+  resting = false,
+  sleeping = false,
+  downNow = false,
+  cryingNow = false,
+  fxS,
+  propV,
+  stackSquash = 1,
+  showEquipment = true,
+  showWearing = true,
+  fishingNow = false,
+  buildingNow = false,
+  umbrellaNow = false,
+  isRider = false,
+  hidingCover = null,
+  tagRow = 0,
+  overlay,
+}: {
+  r: Resident;
+  world: World;
+  state: string; // pixel-atlas state (the scene decides the pose)
+  speedScale: number;
+  cellW: number;
+  cellH: number;
+  cellScale: number;
+  dpr: number;
+  // The speech bubble's line, already gated by the scene (touch
+  // reaction wins, crying wail, frozen 「…。」 only, resting silence).
+  bubbleText?: string | null;
+  bubbleKey?: string;
+  bubbleBelow?: boolean; // near the stage top the bubble hangs below
+  bubblesVisible?: boolean; // the 💬 toggle (also gates dream marks)
+  resting?: boolean; // asleep / napping: Zzz + the 💤 tag suffix
+  sleeping?: boolean; // truly asleep: dream / pillow-gift marks
+  downNow?: boolean; // 気絶: the きぜつ💤 pill
+  cryingNow?: boolean;
+  // Touch-effect overlays (garden / interiors; the interiors' fx
+  // state carries no dx/dy offsets, so only the overlay flags).
+  fxS?: Pick<FxState, "hearts" | "dizzyStars" | "splash" | "dust" | "stars" | "crashText" | "squash">;
+  propV?: PropFxKind; // debug prop gag (balloon / magnet / bucket)
+  stackSquash?: number; // tower load squash (garden)
+  // The interiors have never shown equipment / outfit badges (the
+  // room is small and the badges crowd the futons); every other
+  // scene — garden and cave alike — shows them.
+  showEquipment?: boolean;
+  showWearing?: boolean;
+  fishingNow?: boolean;
+  buildingNow?: boolean;
+  umbrellaNow?: boolean;
+  isRider?: boolean;
+  hidingCover?: string | null; // hide-and-seek cover replaces the tag
+  tagRow?: number; // name-tag stagger row (separateTagPositions)
+  overlay?: ReactNode; // scene extras behind the sprite (lantern glow…)
+}) {
+  const c = CHAR[r.id];
+  if (!c) return null;
+  const frozenNow = !!r.frozen;
+  const snapPx = (v: number) => Math.round(v * dpr) / dpr;
+  // Today's outfit (a judged "wear" gift) + a scarf on snowy days /
+  // while あったか lasts. The あったか buff's own badge is the same
+  // 🧣, so when the scarf already shows here the badge is skipped —
+  // one scarf at the neck, never a matching pair on both shoulders.
+  const wearing = showWearing ? world.giftFx.wearing[r.id] : undefined;
+  const warmNow = r.statusFx.some((s) => s.key === "warm");
+  const wearEmoji = !showWearing || frozenNow
+    ? null
+    : wearing
+      ? wearing.includes("帽子") || wearing.includes("ハット")
+        ? "🎩"
+        : wearing.includes("マフラー")
+          ? "🧣"
+          : wearing.includes("マント")
+            ? "🧥"
+            : wearing.includes("リボン")
+              ? "🎀"
+              : wearing.includes("眼鏡") || wearing.includes("メガネ")
+                ? "👓"
+                : wearing.includes("王冠")
+                  ? "👑"
+                  : "✨"
+      : world.weather === "snow" || warmNow
+        ? "🧣"
+        : null;
+  // A cold shows exactly once: the 🤧 suffix on the name tag. There
+  // is no floating marker and the cold status badge is filtered out
+  // here — the three together read as the mark doubling up.
+  const badges = r.statusFx.filter((s) => s.key !== "cold" && !(s.key === "warm" && wearEmoji === "🧣")).slice(0, 3);
+  return (
+    <>
+      {bubbleText && (
+        <span key={bubbleKey} className={`bubble-pop font-display pointer-events-none absolute left-1/2 z-20 w-36 max-w-[70vw] -translate-x-1/2 rounded-2xl bg-white px-2.5 py-1.5 text-left text-[11px] font-bold leading-snug text-[#2b2620] shadow-md ${bubbleBelow ? "top-full mt-[22px]" : "-top-3 -translate-y-full"}`}>
+          {bubbleText}
+          {!bubbleBelow && <span className="absolute left-1/2 top-full -translate-x-1/2 border-x-8 border-t-8 border-x-transparent border-t-white" />}
+        </span>
+      )}
+      {fxS?.hearts && (
+        <>
+          <span className="heart-float pointer-events-none absolute -top-1 left-[12%] z-30 text-[11px]" aria-hidden>💗</span>
+          <span className="heart-float pointer-events-none absolute -top-2 left-[52%] z-30 text-[9px]" style={{ animationDelay: "0.55s" }} aria-hidden>💗</span>
+          <span className="heart-float pointer-events-none absolute -top-1 left-[78%] z-30 text-[10px]" style={{ animationDelay: "1.05s" }} aria-hidden>💗</span>
+        </>
+      )}
+      {fxS?.dizzyStars && (
+        <>
+          <span className="dizzy-star pointer-events-none absolute left-[32%] top-[4%] z-30 text-[10px]" aria-hidden>⭐</span>
+          <span className="dizzy-star pointer-events-none absolute left-[32%] top-[4%] z-30 text-[8px]" style={{ animationDelay: "0.9s" }} aria-hidden>⭐</span>
+        </>
+      )}
+      {fxS?.splash && (
+        <>
+          {/* Snow land: the splash is the onsen — steam, not cold spray. */}
+          <span className="heart-float pointer-events-none absolute -top-2 left-[8%] z-30 text-[13px]" aria-hidden>{world.kaitaku.active && world.kaitaku.theme === "snow" ? "♨️" : "💦"}</span>
+          <span className="heart-float pointer-events-none absolute -top-3 left-[45%] z-30 text-[11px]" style={{ animationDelay: "0.3s" }} aria-hidden>{world.kaitaku.active && world.kaitaku.theme === "snow" ? "♨️" : "💦"}</span>
+          <span className="heart-float pointer-events-none absolute -top-2 left-[76%] z-30 text-[12px]" style={{ animationDelay: "0.6s" }} aria-hidden>{world.kaitaku.active && world.kaitaku.theme === "snow" ? "♨️" : "💦"}</span>
+        </>
+      )}
+      {fxS?.dust && (
+        <>
+          <span className="dust-puff pointer-events-none absolute bottom-0 left-[36%] z-30 text-[13px]" style={{ "--dx": "-17px" } as CSSProperties} aria-hidden>💨</span>
+          <span className="dust-puff pointer-events-none absolute bottom-0 left-[58%] z-30 text-[12px]" style={{ "--dx": "16px", animationDelay: "0.05s" } as CSSProperties} aria-hidden>💨</span>
+          <span className="dust-puff pointer-events-none absolute bottom-0 left-[47%] z-30 text-[10px]" style={{ "--dx": "2px", animationDelay: "0.1s" } as CSSProperties} aria-hidden>💨</span>
+        </>
+      )}
+      {fxS?.stars && (
+        <>
+          <span className="crash-star pointer-events-none absolute bottom-[6%] left-1/2 z-30 text-[16px]" style={{ "--bx": "0px", "--by": "-8px" } as CSSProperties} aria-hidden>💥</span>
+          <span className="crash-star pointer-events-none absolute bottom-[6%] left-1/2 z-30 text-[10px]" style={{ "--bx": "-25px", "--by": "-17px", animationDelay: "0.03s" } as CSSProperties} aria-hidden>⭐</span>
+          <span className="crash-star pointer-events-none absolute bottom-[6%] left-1/2 z-30 text-[11px]" style={{ "--bx": "23px", "--by": "-21px", animationDelay: "0.06s" } as CSSProperties} aria-hidden>⭐</span>
+          <span className="crash-star pointer-events-none absolute bottom-[6%] left-1/2 z-30 text-[9px]" style={{ "--bx": "-9px", "--by": "-31px", animationDelay: "0.09s" } as CSSProperties} aria-hidden>⭐</span>
+          <span className="crash-star pointer-events-none absolute bottom-[6%] left-1/2 z-30 text-[9px]" style={{ "--bx": "13px", "--by": "-33px", animationDelay: "0.12s" } as CSSProperties} aria-hidden>⭐</span>
+        </>
+      )}
+      {fxS?.crashText && (
+        <span className="crash-pop font-display pointer-events-none absolute -top-6 left-1/2 z-40 whitespace-nowrap text-[15px] font-black text-[#fff3c4]" style={{ textShadow: "0 0 5px rgba(96,64,0,0.6), 1.5px 1.5px 0 rgba(96,64,0,0.5)" }} aria-hidden>
+          {fxS.crashText}
+        </span>
+      )}
+      {resting && <span className="zzz pointer-events-none absolute -top-2 right-0 z-30 text-sm font-black text-indigo-200" aria-hidden>Zzz</span>}
+      {downNow && (
+        <span className="font-display pointer-events-none absolute -top-4 left-1/2 z-30 -translate-x-1/2 whitespace-nowrap rounded-full bg-[var(--surface)] px-1.5 py-px text-[9px] font-black text-[var(--text)] shadow" role="img" aria-label="気絶して眠っている">
+          きぜつ💤
+        </span>
+      )}
+      {bubblesVisible && sleeping && world.dreaming.includes(r.id) && (
+        <span className="dream-bubble pointer-events-none absolute -top-4 left-0 z-30 text-[15px]" role="img" aria-label="夢を見ている">💭</span>
+      )}
+      {bubblesVisible && sleeping && (world.pillowGifts[r.id]?.length ?? 0) > 0 && (
+        <span className="dream-bubble pointer-events-none absolute -top-4 left-6 z-30 text-[14px]" role="img" aria-label="枕元に贈り物が置いてある（起きたら気づく）">🎁</span>
+      )}
+      {cryingNow && (
+        <span className="dream-bubble pointer-events-none absolute -top-4 left-0 z-30 text-[15px]" role="img" aria-label="大泣きしている">💧</span>
+      )}
+      {fishingNow && <span className="pointer-events-none absolute -right-2 top-0 z-30 text-[13px]" aria-hidden>🎣</span>}
+      {/* 装備3枠のバッジ（帽子は頭の横に置き、めかぶの芽を隠さない） */}
+      {showEquipment && (r.equipment.arm || r.equipment.clothes || r.equipment.hat) && (
+        <span className="pointer-events-none absolute -left-2 top-0 z-30 flex flex-col text-[11px] leading-tight drop-shadow" aria-hidden>
+          {r.equipment.hat && <span>{r.equipment.hat.emoji}</span>}
+          {r.equipment.clothes && <span>{r.equipment.clothes.emoji}</span>}
+          {r.equipment.arm && <span>{r.equipment.arm.emoji}</span>}
+        </span>
+      )}
+      {buildingNow && <span className="pointer-events-none absolute -right-2 top-0 z-30 text-[13px]" aria-hidden>🔨</span>}
+      {/* debug prop gags: the magnet pins them where they stand; the
+          bucket sits on the head, wobbling as they blunder. The
+          balloons ride inside the floating sprite wrapper below, so
+          they lift with their passenger. */}
+      {propV === "magnet" && <span className="pointer-events-none absolute -right-3 top-1 z-30 text-[16px]" role="img" aria-label="磁石にくっついている">🧲</span>}
+      {propV === "bucket" && (
+        <span className="pointer-events-none absolute left-1/2 top-[1%] z-30 -translate-x-1/2" role="img" aria-label="バケツをかぶっている">
+          <span className="prop-bucket block" style={{ fontSize: Math.max(16, cellW * 0.52) }} aria-hidden>🪣</span>
+        </span>
+      )}
+      {umbrellaNow && <span className="pointer-events-none absolute -top-3 left-1/2 z-30 -translate-x-1/2 text-[13px]" aria-hidden>☂️</span>}
+      {isRider && <span className="pointer-events-none absolute -top-2 left-0 z-30 text-[10px]" aria-hidden>🙌</span>}
+      {wearEmoji ? (
+        <span className="pointer-events-none absolute -left-2 top-4 z-30 text-[13px]" aria-label={wearing ? `${wearing}を身につけている` : warmNow ? "あったかでマフラー姿" : "寒い日の装い"}>{wearEmoji}</span>
+      ) : null}
+      {/* active buff / debuff badges */}
+      {badges.map((s, i) => (
+        <span
+          key={s.key}
+          className="pointer-events-none absolute z-30 text-[11px]"
+          style={{ right: -6, top: 16 + i * 15 }}
+          role="img"
+          aria-label={`${s.label}（${s.source}）`}
+        >
+          {s.emoji}
+        </span>
+      ))}
+      {overlay}
+      {/* soft ground shadow so feet feel planted */}
+      <span aria-hidden className="absolute bottom-0 left-1/2 h-[7%] w-[68%] -translate-x-1/2 rounded-[50%] bg-black/25 blur-[3px]" />
+      <span
+        className={propV === "balloon" ? "prop-float relative block" : propV === "magnet" ? "prop-shake block" : fxS?.squash ? "crash-squash block" : !frozenNow && r.statusFx.some((s) => s.key === "drunk") ? "drunk-sway block" : !frozenNow && r.statusFx.some((s) => s.key === "tipsy") ? "tipsy-sway block" : "block"}
+        style={stackSquash < 1 ? { transform: `scaleY(${stackSquash})`, transformOrigin: "50% 100%" } : undefined}
+      >
+        {propV === "balloon" && (
+          <span className="pointer-events-none absolute -top-10 left-1/2 z-30 -translate-x-1/2 whitespace-nowrap" aria-hidden>
+            <span className="text-[15px]">🎈</span><span className="text-[18px]">🎈</span><span className="text-[14px]">🎈</span>
+          </span>
+        )}
+        {(() => {
+          // Size effects change the sprite's display size in whole
+          // cellScale steps only (integer pixels, feet planted at
+          // the same spot).
+          const sf = frozenNow ? undefined : world.giftFx.sizeFx[r.id];
+          const myScale = Math.max(1, cellScale + (sf === "big" ? 1 : sf === "small" ? -1 : 0));
+          if (myScale === cellScale) {
+            return <PixelSprite charId={r.id} img={c.pixel} fallbackImg={c.img} state={state} speedScale={speedScale} cellW={cellW} cellH={cellH} />;
+          }
+          const myCellW = (myScale * 48) / dpr;
+          const myCellH = (myScale * 64) / dpr;
+          return (
+            <span className="absolute" style={{ left: snapPx((cellW - myCellW) / 2), top: snapPx(cellH - myCellH), width: myCellW, height: myCellH }}>
+              <PixelSprite charId={r.id} img={c.pixel} fallbackImg={c.img} state={state} speedScale={speedScale} cellW={myCellW} cellH={myCellH} />
+            </span>
+          );
+        })()}
+      </span>
+      {hidingCover && (
+        <span
+          aria-hidden
+          className="pointer-events-none absolute bottom-0 left-1/2 z-30 -translate-x-1/2 leading-none"
+          style={{ fontSize: Math.max(18, cellW * 0.8) }}
+        >
+          {hidingCover}
+        </span>
+      )}
+      {!hidingCover && (
+        <span className="font-display absolute left-1/2 top-full z-10 mt-0.5 -translate-x-1/2 whitespace-nowrap rounded-full px-1.5 py-px text-[10px] font-bold text-white shadow" style={{ background: c.color, ...(tagRow > 0 ? { marginTop: 2 - tagRow * 19 } : {}) }}>
+          {c.name}{frozenNow ? " 🧊" : resting ? " 💤" : r.state === "nightowl" ? " 🦉" : r.state === "startled" ? " 😳" : ""}{!frozenNow && r.cold ? " 🤧" : ""}
+        </span>
+      )}
+    </>
+  );
+}
+
+// The visiting companion's figure, shared the same way: ground
+// shadow, sprite and coloured name tag beside its owner's feet.
+function CompanionFigure({ meta, state, cell }: { meta: { name: string; spriteId: string; img: string; color: string }; state: string; cell: number }) {
+  return (
+    <>
+      <span aria-hidden className="absolute bottom-0 left-1/2 h-[10%] w-[72%] -translate-x-1/2 rounded-[50%] bg-black/25 blur-[2px]" />
+      <CompanionSprite spriteId={meta.spriteId} img={meta.img} state={state} cell={cell} />
+      <span className="font-display absolute left-1/2 top-full mt-0.5 -translate-x-1/2 whitespace-nowrap rounded-full px-1.5 py-px text-[9px] font-bold text-white shadow" style={{ background: meta.color }}>
+        {meta.name}
+      </span>
+    </>
+  );
+}
+
+// 🌨️ 吹雪: on the snow land the flood flag IS the blizzard (see
+// runTickInner) — a separate roll from the sky's weather, so it can
+// blow under a sunny sky. Every outdoor scene reads it through this
+// one predicate and draws BlizzardLayer, or the storm exists in the
+// simulation (cut-off snowfield, fast chilling) with nothing on
+// screen to show for it （せんせい「吹雪かないね」, 2026-12-14: the
+// debug override was on, the weather was sunny, and the garden
+// showed a rainbow instead).
+const isBlizzard = (world: World): boolean =>
+  world.kaitaku.active && world.kaitaku.theme === "snow" && world.kaitaku.flood;
+
+// The storm itself: a whiteout veil, gust bands sweeping through,
+// and dozens of wind-driven streaks racing diagonally (theme.css
+// .blizzard-streak / .blizzard-gust). Drawn in FRONT of the
+// residents — the snow blows past them, not behind them — but
+// pointer-events-none and translucent enough that faces, name tags
+// and speech bubbles stay readable through it.
+function BlizzardLayer({ className = "" }: { className?: string }) {
+  return (
+    <div className={`pointer-events-none absolute inset-0 overflow-hidden ${className}`} aria-hidden>
+      <div className="absolute inset-0 bg-white/15" />
+      <div className="absolute inset-0" style={{ background: "linear-gradient(105deg, rgba(255,255,255,0.22), transparent 45%, rgba(230,242,255,0.18) 75%, transparent)" }} />
+      {Array.from({ length: 3 }, (_, i) => (
+        <span
+          key={`gust-${i}`}
+          className="blizzard-gust"
+          style={{ left: "-20%", top: `${6 + i * 32}%`, animationDelay: `${i * 1.15}s` }}
+        />
+      ))}
+      {Array.from({ length: 44 }, (_, i) => (
+        <span
+          key={i}
+          className="blizzard-streak"
+          style={{
+            left: `${((i * 37) % 115) - 18}%`,
+            top: `${(i * 23) % 96}%`,
+            width: 26 + (i % 5) * 14,
+            animationDelay: `${-((i * 0.37) % 1.6)}s`,
+            animationDuration: `${0.75 + (i % 4) * 0.18}s`,
+          }}
+        />
+      ))}
+      {/* snow piling and drifting along the ground */}
+      <div className="absolute inset-x-0 bottom-0 h-[14%] bg-white/30" style={{ maskImage: "linear-gradient(to top, black, transparent)" }} />
+    </div>
+  );
+}
+
 function Garden({
   world,
   selected,
@@ -2232,6 +2636,7 @@ function Garden({
   const unlocked = world.build.unlocked;
   const has = (key: string) => unlocked.includes(key);
   const frontier = world.kaitaku.active;
+  const blizzard = isBlizzard(world);
   const LAND = frontier ? frontierLayout(world.kaitaku.variant, world.kaitaku.theme) : GARDEN_LAYOUT;
   const unlockedRef = useRef(unlocked);
   unlockedRef.current = unlocked;
@@ -2325,6 +2730,11 @@ function Garden({
   // Collapsed （気絶） residents lie where they fell: no strolling.
   const collapsedRef = useRef<string[]>([]);
   collapsedRef.current = world.collapsed.map((c) => c.id);
+  // 氷漬け residents are frozen solid where they stand: no strolling,
+  // no gathering, no reactions — they only move when somebody carries
+  // them (a companion's rescue, or せんせい's hand to the fire).
+  const frozenRef = useRef<string[]>([]);
+  frozenRef.current = world.residents.filter((r) => r.frozen).map((r) => r.id);
   const cryingRef = useRef<string[]>([]);
   cryingRef.current = world.crying.map((c) => c.id);
   // Full collapse entries (who carries whom, to which spot) for the
@@ -2351,23 +2761,11 @@ function Garden({
   const siteProgress = currentProject ? world.build.progress : (lifeCurrent?.progress ?? 0);
 
   // Measured garden size + devicePixelRatio, for device-pixel snapping of
-  // sprite sizes and positions (see PixelSprite). Until the first measure
-  // lands, sprites fall back to the old percentage layout for one frame.
-  const gardenRef = useRef<HTMLElement | null>(null);
-  const [gardenSize, setGardenSize] = useState({ w: 0, h: 0, dpr: 1 });
-  useEffect(() => {
-    const el = gardenRef.current;
-    if (!el) return;
-    const update = () => {
-      const rect = el.getBoundingClientRect();
-      setGardenSize({ w: rect.width, h: rect.height, dpr: window.devicePixelRatio || 1 });
-    };
-    update();
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-  const measured = gardenSize.w > 0;
+  // sprite sizes and positions (see useSceneMeasure — the one display
+  // system every scene shares). Until the first measure lands, sprites
+  // fall back to the old percentage layout for one frame.
+  const { ref: gardenRef, size: gardenSize, measured, dpr, snapPx, cellScale, cellW, cellH } =
+    useSceneMeasure<HTMLElement>();
 
   // Farm chips are small pills pinned to the measured beds, but some
   // paintings till their beds close together — closer than a pill.
@@ -2457,16 +2855,6 @@ function Garden({
       return prev;
     });
   });
-  const dpr = gardenSize.dpr;
-  const snapPx = (v: number) => Math.round(v * dpr) / dpr;
-  // One shared cell size for all residents: the standing target width
-  // (~9.5% of the garden) rounded so each logical pixel is a whole number
-  // of device pixels. Sleeping residents use the same cell — the lying
-  // pose lives inside the same 48x64 cell.
-  const cellScale = Math.max(1, Math.round(((gardenSize.w * 0.095) * dpr) / 48));
-  const cellW = (cellScale * 48) / dpr;
-  const cellH = (cellScale * 64) / dpr;
-
   // Latest speakable event drives bubbles + gathering spots (the server
   // picks it from the same newest-40 window the diary used to hold).
   const latest = world.latestSpeech ?? undefined;
@@ -2479,23 +2867,241 @@ function Garden({
     return () => clearInterval(t);
   }, []);
 
-  // ---- direct-touch state (see the gesture engine below) ----
-  // A touch bubble overrides the event bubble on that resident while it
-  // lasts; fx holds the per-resident effect offsets/poses.
-  const [touchBubble, setTouchBubble] = useState<{ id: string; text: string; key: number } | null>(null);
-  const touchBubbleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const showTouchBubble = (id: string, text: string) => {
-    if (touchBubbleTimer.current) clearTimeout(touchBubbleTimer.current);
-    setTouchBubble({ id, text, key: Date.now() });
-    touchBubbleTimer.current = setTimeout(() => setTouchBubble(null), 4200);
-  };
-  const [fx, setFx] = useState<Record<string, FxState>>({});
-  const fxRef = useRef<Record<string, FxState>>({});
-  fxRef.current = fx;
-  // Who is currently pinched up in the air (rendered at the pointer).
-  const [held, setHeld] = useState<{ id: string; x: number; y: number } | null>(null);
-  const heldRef = useRef<{ id: string; x: number; y: number } | null>(null);
-  heldRef.current = held;
+  // ---- the shared scene system (scene-system.ts) ----
+  // Movement (stepped glide) and direct touch (gestures + FX) are
+  // the same machinery the cave runs; the garden supplies only its
+  // own policy through callbacks: stroll pace, the shoulder-carry
+  // pin, grab interruptions (rescue carry / prop gag / tower), the
+  // pond-dunking and tower-formation landings, and where a dropped
+  // resident lands. Callback closures read garden state declared
+  // further down — they only run from pointer events and timers,
+  // never during this render.
+  const worldRef = useRef(world);
+  worldRef.current = world;
+  const residentOf = (id: string) => worldRef.current.residents.find((r) => r.id === id);
+  const isSleepingId = (id: string) =>
+    residentOf(id)?.state === "asleep" || (worldRef.current.napping ?? []).includes(id);
+  // Collapsed （気絶） is unconscious, not sleep: never liftable,
+  // never swingable — the line the server touch handler also draws.
+  const isCollapsedId = (id: string) =>
+    (worldRef.current.collapsed ?? []).some((c) => c.id === id);
+  const {
+    rendered, setRendered, renderedRef, moving, setMoving, facing, setFacing,
+    animRef, fallNextRef, startGlides, armFall,
+  } = useSteppedGlide({
+    snapPx,
+    dpr,
+    segMs: (distPx, id) => glideSegMs(distPx, id),
+    // Shoulder-carry pin （肩車）: a carried resident runs no glide
+    // of its own — every frame it is re-pinned to its carrier's
+    // freshly computed position, one tower level up, exactly like
+    // a tower rider locked to its base. The pair therefore moves
+    // as one body; the fallen one can never drift or slide along
+    // on an independent easing curve of its own.
+    pin: (next) => {
+      for (const sc of carryRef.current) {
+        if (sc.phase !== "carry") continue;
+        const c = next[sc.carrierId] ?? renderedRef.current[sc.carrierId];
+        if (!c) continue;
+        next[sc.downId] = { x: c.x, y: snapPx(c.y - cellH * 0.82) };
+      }
+    },
+  });
+  const {
+    touchBubble, showTouchBubble, fx, setFx, held, heldRef,
+    dizzyUntilRef, dizzyNow, startFx, stopFx, startDizzy, restartSway,
+    landImpact, onSpriteDown, onSpriteMove, endGesture,
+  } = useResidentTouch({
+    stageRef: gardenRef,
+    size: gardenSize,
+    cellW,
+    cellH,
+    anchorH: cellH + 17,
+    dpr,
+    snapPx,
+    touchLine,
+    isSleeping: isSleepingId,
+    isCollapsed: isCollapsedId,
+    isFrozen: (id) => frozenRef.current.includes(id),
+    onSelect,
+    onTouch: (id, kind, nearId) => onTouch(id, kind, nearId),
+    onGrab: (id) => {
+      // Grabbing a frozen resident — or the friend carrying them —
+      // dissolves the rescue carry: the hand takes over, and after
+      // the drop the staging effect re-plans the rescue (unless
+      // せんせい set them down at a thaw spot already).
+      setCarryScenes((prev) => {
+        const hit = prev.filter((sc) => sc.kind === "frozen" && (sc.downId === id || sc.carrierId === id));
+        if (hit.length === 0) return prev;
+        for (const sc of hit) {
+          for (const k of [...seenCarryRef.current]) {
+            if (k.startsWith(`frozen:${sc.downId}>`)) seenCarryRef.current.delete(k);
+          }
+        }
+        return prev.filter((sc) => !hit.includes(sc));
+      });
+      // Grabbing a resident mid-gag ends the gag: the balloons slip
+      // away, the magnet lets go, the bucket comes off in the hand.
+      if ((propBusyRef.current[id] ?? 0) > Date.now()) endPropFx(id);
+      // Tower interactions at grab time: picking up a BASE collapses its
+      // tower (everyone tumbles dizzy); picking up a RIDER simply lifts
+      // them out of the stack.
+      if (stackMembers(id).length > 1 && !isSleepingId(id)) {
+        collapseStack(id);
+      } else if (stacksRef.current[id]) {
+        const base = stacksRef.current[id] as string;
+        setStacks((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        if (stackMembers(base).length < 2) clearStackTimers(base);
+      }
+    },
+    onHeldDrag: (id, dx) => setFacing((f) => ({ ...f, [id]: dx < 0 ? -1 : 1 })),
+    onLiftRelease: (id, { frozen }) => {
+      // Letting go ends any held-over-the-fire span right now (the
+      // watcher interval would catch it within a beat, but the
+      // release is the moment the hold settles).
+      if (fireHoldRef.current === id) {
+        fireHoldRef.current = null;
+        onFireHoldRef.current(id, false);
+      }
+      if (frozen) {
+        // Set down somewhere: re-plan the rescue carry shortly
+        // after (the staging effect skips it if this spot already
+        // thaws them).
+        window.setTimeout(() => setCarryRestage((v) => v + 1), 60);
+      }
+    },
+    trySpecialLanding: (id, { feetPct, heldPos, sleeping, cancelled, frozen }) => {
+      // ---- water landing （水落下）: released with their feet over
+      // the pond / river water itself, the carry ends in a dunking,
+      // not a landing: a splash of panic, a scramble up the nearest
+      // shore (the pondside spot), soaked through. A sleeper wakes
+      // with the cold shock — its own record, not the dizziness —
+      // even if they were also swung on the way. Nobody is ever
+      // hurt; the server joins cold conditions to the さむい path.
+      // On the snow land that water is the onsen （湯だまり）: the
+      // same landing, but warm — the server warms instead of
+      // chilling and the burst below steams ♨️ instead of 💦.
+      if (!cancelled && waterRef.current && !frozen) {
+        const pondNow = layoutRef.current.pond;
+        const inWater =
+          ((feetPct.x - pondNow.cx) / pondNow.rx) ** 2 +
+            ((feetPct.y - pondNow.cy) / pondNow.ry) ** 2 <
+          1;
+        if (inWater) {
+          const shoreSpots = layoutRef.current.SP;
+          const shore =
+            unlockedRef.current.includes("pond") && shoreSpots.pondside
+              ? { x: shoreSpots.pondside.x, y: shoreSpots.pondside.y, key: "pondside" }
+              : nearestLandSpot(feetPct, unlockedRef.current, shoreSpots);
+          if (heldPos) {
+            setRendered((prev) => ({ ...prev, [id]: { x: heldPos.x, y: heldPos.y } }));
+          }
+          setPositions((prev) => ({ ...prev, [id]: { x: shore.x, y: shore.y, key: shore.key } }));
+          startFx(id, {
+            kind: "wiggle",
+            dur: 1500,
+            pose: "surprised",
+            amp: Math.max(1, Math.round(1.8 * dpr)),
+            splash: true,
+          });
+          onTouch(id, sleeping ? "splashWake" : "splash");
+          return true;
+        }
+      }
+      // ---- tower formation: released right above another resident's
+      // head -> ride on them instead of landing. Max 5 high (base + 4).
+      if (!sleeping && !cancelled && !dizzyNow(id) && !frozen) {
+        const base = worldRef.current.residents.find((o) => {
+          if (o.id === id || o.state === "asleep" || dizzyNow(o.id) || frozenRef.current.includes(o.id)) return false;
+          if (stacksRef.current[o.id]) return false; // a rider can't be a base
+          if (stackMembers(o.id).length >= 5) return false;
+          const op = renderedRef.current[o.id];
+          if (!op) return false;
+          const oFeet = {
+            x: ((op.x + cellW / 2) / Math.max(gardenSize.w, 1)) * 100,
+            y: ((op.y + anchorH * 0.92) / Math.max(gardenSize.h, 1)) * 100,
+          };
+          const dxPct = Math.abs(feetPct.x - oFeet.x);
+          const above = oFeet.y - feetPct.y; // rider's feet above base's feet
+          const levelHeight = (cellH * 0.82 / Math.max(gardenSize.h, 1)) * 100;
+          const expected = levelHeight * stackMembers(o.id).length;
+          return dxPct < 4.5 && Math.abs(above - expected) < levelHeight * 0.62;
+        });
+        if (base) {
+          stopFx(id);
+          if (heldPos) {
+            setRendered((prev) => ({ ...prev, [id]: { x: heldPos.x, y: heldPos.y } }));
+          }
+          setStacks((prev) => ({ ...prev, [id]: base.id }));
+          setPositions((prev) => ({
+            ...prev,
+            [id]: positionsRef.current[base.id] ?? prev[id] ?? { x: 50, y: 56, key: "plaza" },
+          }));
+          startFx(id, { kind: "bob", dur: 1600, pose: "celebrate", amp: Math.max(1, Math.round(1.5 * dpr)) });
+          armStackTimer(base.id);
+          onTowerFormRef.current(stackMembers(base.id).concat(id));
+          return true;
+        }
+      }
+      return false;
+    },
+    landingSpot: (_id, feetPct) => nearestLandSpot(feetPct, unlockedRef.current, layoutRef.current.SP),
+    fallbackFeet: (id) => positionsRef.current[id] ?? { x: 50, y: 52 },
+    placeAt: (id, spot) =>
+      setPositions((prev) => ({ ...prev, [id]: { x: spot.x, y: spot.y, key: spot.key ?? "meadow" } })),
+    // The garden's fall is built by the target-change effect from
+    // the new position; arming is all the gesture needs to do.
+    beginFall: (id, _spotPx, _dropPx, onLand) => armFall(id, onLand),
+    setRenderedPos: (id, pt) => setRendered((prev) => ({ ...prev, [id]: pt })),
+    nearResident: (id, spot) => {
+      const near = worldRef.current.residents.find((o) => {
+        if (o.id === id || o.state === "asleep" || dizzyNow(o.id) || frozenRef.current.includes(o.id)) return false;
+        const op = posMapRef.current[o.id];
+        if (!op) return false;
+        return Math.hypot(op.x - spot.x, (op.y - spot.y) * 1.4) <= 15;
+      });
+      return near?.id;
+    },
+    onTapSpecial: (id) => {
+      // During hide-and-seek, tapping a still-hidden resident FINDS
+      // them instead of poking.
+      const ev = worldRef.current.latestSpeech ?? undefined;
+      const hidingNow =
+        ev?.kind === "hideandseek" &&
+        ev.participants[0] !== id &&
+        ev.participants.includes(id) &&
+        !foundIdsRef.current.includes(id) &&
+        Date.now() - new Date(ev.created_at).getTime() < 4 * 60_000 &&
+        !isSleepingId(id);
+      if (!hidingNow) return false;
+      setFoundIds((prev) => [...prev, id]);
+      startFx(id, { kind: "jump", dur: 620, pose: "surprised", amp: Math.round(4 * dpr) });
+      onTouch(id, "found");
+      return true;
+    },
+    shakeStage: () => {
+      // A hard landing rattles the whole garden for a beat (WAAPI, so no
+      // re-render and no remount — the sprites keep their state).
+      const el = gardenRef.current;
+      if (!el) return;
+      if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+      el.animate(
+        [
+          { transform: "translate(0, 0)" },
+          { transform: "translate(-3px, 2px)" },
+          { transform: "translate(3px, -1px)" },
+          { transform: "translate(-2px, 1px)" },
+          { transform: "translate(1px, 0)" },
+          { transform: "translate(0, 0)" },
+        ],
+        { duration: 340, easing: "ease-out" },
+      );
+    },
+  });
   // 🔥 Held over the fire: while a carried resident's feet hang over
   // the bonfire anchor itself (the fire's glow centre, a snug ellipse
   // around it), the server is told the span has opened; leaving the
@@ -2543,9 +3149,6 @@ function Garden({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  // Post-swing dizziness per resident (until-timestamp), and how much
-  // petting has already shortened it.
-  const dizzyUntilRef = useRef<Record<string, number>>({});
   // Sulk tantrums （大暴れ）: while a rampage runs, its resident tears
   // around the garden at dash speed (glideSegMs reads the until-time),
   // the wander scheduler leaves them alone, and a timer keeps throwing
@@ -2608,7 +3211,10 @@ function Garden({
   // the live event's resident lines.
   const bubble = useMemo(() => {
     if (!liveEvent) return null;
-    const lines = liveEvent.lines.filter((l) => l.speaker !== "sensei");
+    // 氷漬けの反応は「…。」だけ: no other line of theirs bubbles.
+    const lines = liveEvent.lines.filter(
+      (l) => l.speaker !== "sensei" && (!frozenRef.current.includes(l.speaker) || l.text === "…。"),
+    );
     if (lines.length === 0) return null;
     return lines[tick % lines.length] ?? null;
   }, [liveEvent, tick]);
@@ -2659,6 +3265,15 @@ function Garden({
     phase: "wait" | "approach" | "carry" | "settle";
     phaseAt: number;
     homeKey?: number; // staged by the おうち button (a brisker pace)
+    // 氷漬け rescue: a companion carries the frozen resident to the
+    // thaw spot (destKey: bonfire / pondside / house / tent). The
+    // frozen one rides pinned to the carrier exactly like a collapse
+    // carry — they never glide under their own power. "shelter" is
+    // the cave carry of a sleeping / napping resident (spot "cave"):
+    // same choreography, ending at the cave mouth, after which the
+    // sleeper is away in the cave scene.
+    kind?: "frozen" | "shelter";
+    destKey?: string;
   };
   const [carryScenes, setCarryScenes] = useState<CarryScene[]>([]);
   const carryRef = useRef<CarryScene[]>([]);
@@ -2705,7 +3320,14 @@ function Garden({
     ...(homeScene?.walked ?? []),
     ...(homeScene?.floats ?? []),
   ]);
-  const hiddenIdsEff = hiddenIds.filter(
+  // 探検に出ている子は庭にいない: an expedition crew / live
+  // expedition party is shown in the expedition scene only, never
+  // also standing in the garden. Computed here (not just in the
+  // App's hiddenIds) so the party walks back into the garden the
+  // moment the live window lapses, on the garden's own re-render
+  // tick, without waiting for the next world refetch.
+  const awayIds = expeditionAway(world).ids;
+  const hiddenIdsEff = [...new Set([...hiddenIds, ...awayIds])].filter(
     (id) => !carryBusyRef.current.has(id) && !homeBusyRef.current.has(id),
   );
 
@@ -2733,6 +3355,7 @@ function Garden({
           stacksRef.current[id] ||
           nappingRef.current.includes(id) ||
           collapsedRef.current.includes(id) ||
+          frozenRef.current.includes(id) ||
           cryingRef.current.includes(id) ||
           carryBusyRef.current.has(id) ||
           homeBusyRef.current.has(id)
@@ -2811,25 +3434,30 @@ function Garden({
   }, []);
 
   // Start a carry scene for each newly-appeared carried collapse.
-  const collapsedSig = world.collapsed.map((c) => `${c.id}>${c.carriedBy}`).join("|");
+  // The spot is part of the signature: a resident first laid under
+  // the big tree (spot "outdoor") and later carried into the cave
+  // (spot "cave") stages that second carry too.
+  const collapsedSig = world.collapsed.map((c) => `${c.id}>${c.carriedBy}>${c.spot}`).join("|");
   useEffect(() => {
     const entries = collapsedListRef.current;
     if (!carryInitRef.current) {
       // First sight of the world: everything already down is old
       // news — seed it as seen so the garden never replays a carry
       // that happened before it was opened.
-      for (const c of entries) seenCarryRef.current.add(`${c.id}>${c.carriedBy}`);
+      for (const c of entries) seenCarryRef.current.add(`${c.id}>${c.carriedBy}>${c.spot}`);
       carryInitRef.current = true;
       return;
     }
     setCarryScenes((prev) => {
       // Scenes whose collapse span has ended dissolve quietly.
-      let next = prev.filter((s) => entries.some((c) => c.id === s.downId && c.carriedBy === s.carrierId));
+      let next = prev.filter(
+        (s) => s.kind === "frozen" || s.kind === "shelter" || entries.some((c) => c.id === s.downId && c.carriedBy === s.carrierId),
+      );
       for (const c of entries) {
         // carriedBy "sensei" （おうちボタン, nobody up to carry) is
         // staged by the homecoming scene, not by a friend's carry.
         if (!c.carriedBy || !(IDS as readonly string[]).includes(c.carriedBy)) continue;
-        const key = `${c.id}>${c.carriedBy}`;
+        const key = `${c.id}>${c.carriedBy}>${c.spot}`;
         if (seenCarryRef.current.has(key)) continue;
         seenCarryRef.current.add(key);
         if (next.some((s) => s.downId === c.id)) continue;
@@ -2851,6 +3479,138 @@ function Garden({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [collapsedSig]);
 
+  // Cave-carry staging for sleepers: when a companion newly
+  // carries a sleeping / napping resident into the cave (the
+  // server records shelter spot "cave" with carriedBy), stage the
+  // same carry choreography ending at the cave mouth — otherwise
+  // the sleeper would simply vanish from the garden. Collapsed
+  // residents are staged by the collapse effect above; entries
+  // already in the cave when the garden opened are seeded as seen.
+  const shelterCarrySig = world.residents
+    .filter((r) => r.shelter?.spot === "cave" && r.shelter.carriedBy)
+    .map((r) => `${r.id}>${r.shelter?.carriedBy}`)
+    .join("|");
+  const shelterCarryInitRef = useRef(false);
+  useEffect(() => {
+    const entries = world.residents
+      .filter(
+        (r) =>
+          r.shelter?.spot === "cave" &&
+          r.shelter.carriedBy &&
+          (IDS as readonly string[]).includes(r.shelter.carriedBy) &&
+          !r.frozen &&
+          !collapsedRef.current.includes(r.id) &&
+          (r.state === "asleep" || world.napping.includes(r.id)),
+      )
+      .map((r) => ({ id: r.id, carrierId: r.shelter?.carriedBy as string }));
+    if (!shelterCarryInitRef.current) {
+      shelterCarryInitRef.current = true;
+      for (const e of entries) seenCarryRef.current.add(`shelter:${e.id}>${e.carrierId}`);
+      return;
+    }
+    setCarryScenes((prev) => {
+      let next = prev;
+      for (const e of entries) {
+        const key = `shelter:${e.id}>${e.carrierId}`;
+        if (seenCarryRef.current.has(key)) continue;
+        seenCarryRef.current.add(key);
+        if (next.some((s) => s.downId === e.id)) continue;
+        const p = positionsRef.current[e.id];
+        next = [
+          ...next,
+          {
+            downId: e.id,
+            carrierId: e.carrierId,
+            spot: "cave",
+            fall: p ? { x: p.x, y: p.y } : { x: 50, y: 52 },
+            phase: "wait" as const,
+            phaseAt: Date.now(),
+            kind: "shelter" as const,
+          },
+        ];
+      }
+      return next;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shelterCarrySig]);
+
+  // 氷漬け rescue staging: when a companion newly carries a frozen
+  // resident to warmth (the server flips spot outdoor -> fire /
+  // onsen / house / tent and names the carrier), stage the same
+  // carry choreography as a collapse — the carrier walks over, lifts
+  // the frozen resident onto their shoulders, and sets them down at
+  // the thaw spot. Entries already thawing when the garden opened
+  // are seeded as seen and placed straight at their thaw spot (no
+  // replay, no self-propelled glide across the garden).
+  const frozenSig = world.residents
+    .filter((r) => r.frozen)
+    .map((r) => `${r.id}:${r.frozen?.spot}:${r.frozen?.carriedBy}`)
+    .join("|");
+  const frozenCarryInitRef = useRef(false);
+  const [carryRestage, setCarryRestage] = useState(0);
+  useEffect(() => {
+    const thawKeyOf = (spot: string) =>
+      spot === "fire" ? "bonfire" : spot === "onsen" ? "pondside" : spot === "house" ? "house" : spot === "tent" ? "tent" : null;
+    const entries = world.residents
+      .filter((r) => r.frozen && r.frozen.carriedBy && thawKeyOf(r.frozen.spot))
+      .map((r) => ({
+        id: r.id,
+        carrierId: (r.frozen as { carriedBy: string }).carriedBy,
+        spot: (r.frozen as { spot: string }).spot,
+        destKey: thawKeyOf((r.frozen as { spot: string }).spot) as string,
+      }))
+      .filter((e) => (IDS as readonly string[]).includes(e.carrierId));
+    if (!frozenCarryInitRef.current) {
+      frozenCarryInitRef.current = true;
+      for (const e of entries) {
+        seenCarryRef.current.add(`frozen:${e.id}>${e.carrierId}:${e.spot}`);
+        const dest =
+          e.destKey === "tent" ? tentSpotsE[0] : layoutRef.current.SP[e.destKey];
+        if (dest && positionsRef.current[e.id]?.key !== e.destKey) {
+          setPositions((prev) => ({ ...prev, [e.id]: { x: dest.x, y: dest.y, key: e.destKey } }));
+        }
+      }
+      return;
+    }
+    setCarryScenes((prev) => {
+      let next = prev.filter(
+        (sc) =>
+          sc.kind !== "frozen" ||
+          (entries.some((e) => e.id === sc.downId && e.carrierId === sc.carrierId && e.destKey === sc.destKey) &&
+            !frozenRef.current.includes(sc.carrierId)),
+      );
+      for (const e of entries) {
+        const key = `frozen:${e.id}>${e.carrierId}:${e.spot}`;
+        if (seenCarryRef.current.has(key)) continue;
+        if (next.some((sc) => sc.downId === e.id)) continue;
+        // せんせい is holding one of the pair: wait for the drop
+        // (endGesture bumps carryRestage) instead of staging around
+        // the hand.
+        if (heldRef.current?.id === e.id || heldRef.current?.id === e.carrierId) continue;
+        seenCarryRef.current.add(key);
+        // Already at the thaw spot (せんせい carried them there, or
+        // they froze beside the fire): no carry to stage.
+        if (positionsRef.current[e.id]?.key === e.destKey) continue;
+        const p = positionsRef.current[e.id];
+        next = [
+          ...next,
+          {
+            downId: e.id,
+            carrierId: e.carrierId,
+            spot: e.spot,
+            fall: p ? { x: p.x, y: p.y } : { x: 50, y: 52 },
+            phase: "wait" as const,
+            phaseAt: Date.now(),
+            kind: "frozen" as const,
+            destKey: e.destKey,
+          },
+        ];
+      }
+      return next.length === prev.length && next.every((sc, i) => sc === prev[i]) ? prev : next;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [frozenSig, carryRestage]);
+
   // なつき度が高い子は、庭を開いたときに近くへ寄ってくる (once per mount).
   const greetedRef = useRef(false);
   useEffect(() => {
@@ -2859,7 +3619,7 @@ function Garden({
     const near = ["plaza", "house", "kitchen"];
     let n = 0;
     for (const r of world.residents) {
-      if (r.bond >= 75 && r.state !== "asleep") {
+      if (r.bond >= 75 && r.state !== "asleep" && !r.frozen) {
         const key = near[n++ % near.length] as string;
         const s = SP[key];
         if (s) setPositions((prev) => ({ ...prev, [r.id]: { x: s.x, y: s.y, key } }));
@@ -2870,47 +3630,10 @@ function Garden({
 
   // Moving / facing state, derived from actual rendered-position changes so
   // event gatherings (kitchen / plaza) animate the same way as wandering.
-  const [moving, setMoving] = useState<Record<string, boolean>>({});
-  const [facing, setFacing] = useState<Record<string, number>>({});
   useEffect(() => {
     movingRef.current = moving;
   }, [moving]);
 
-  // Rendered anchor positions in px, always snapped to whole device
-  // pixels. Movement is driven from JS (requestAnimationFrame below),
-  // never a CSS transition: a transition interpolates fractional px for
-  // the whole glide, which makes pixelated dots crawl/shimmer while
-  // walking and as the sprite slows to a stop.
-  const [rendered, setRendered] = useState<Record<string, { x: number; y: number }>>({});
-  const renderedRef = useRef(rendered);
-  renderedRef.current = rendered;
-  // One glide = a chain of straight segments (waypoints from the pond
-  // detour routing). Each segment gets its own duration from its length
-  // at the shared stroll speed, so short hops and long crossings alike
-  // move at the same unhurried pace.
-  const animRef = useRef<
-    Record<
-      string,
-      {
-        pts: { x: number; y: number }[];
-        seg: number;
-        fromX: number;
-        fromY: number;
-        start: number;
-        dur: number;
-        // A free-fall (dropped from the hand, tumbled off a tower):
-        // gravity easing instead of the stroll ease, and the landing
-        // effects fire from onLand the moment the fall completes.
-        fall?: { onLand: () => void };
-      }
-    >
-  >({});
-  // Landing callbacks waiting for the target-change effect to build
-  // the next animation as a fall (keyed by resident id). Set by the
-  // drop handler / tower collapse just before the position changes,
-  // so the fall runs to the real (tag-separated) target.
-  const fallNextRef = useRef<Record<string, () => void>>({});
-  const rafRef = useRef(0);
   // Stroll speed: crossing the whole garden width takes ~16 s. During a
   // game of tag the same driver runs ~2.5x faster (see tagFastRef).
   const tagFastRef = useRef(false);
@@ -2931,13 +3654,6 @@ function Garden({
         : 1;
     return Math.max(tagFastRef.current ? 320 : 900, Math.min(22000, (distPx / Math.max(gardenSize.w, 1)) * 16000 * (tagFastRef.current ? 0.4 : homePace)));
   };
-  // Free-fall timing: a short drop lands almost at once; a fall from
-  // tower height takes a beat longer, and the driver's t² easing
-  // makes it arrive much faster than it started — ストン, not a
-  // stroll through the air.
-  const fallDurMs = (dropPx: number) =>
-    Math.round(Math.max(170, Math.min(600, 105 + Math.sqrt(Math.max(0, dropPx)) * 30)));
-
   // おにごっこ: while a tag event is live and fresh, its participants keep
   // darting spot to spot; everyone else keeps the calm wander rules.
   const tagEventId = liveEvent?.kind === "tag" ? liveEvent.id : 0;
@@ -2947,7 +3663,7 @@ function Garden({
     const parts = liveEvent.participants;
     const iv = setInterval(() => {
       const id = parts[Math.floor(Math.random() * parts.length)] as string;
-      if (!id || heldRef.current?.id === id || stacksRef.current[id]) return;
+      if (!id || heldRef.current?.id === id || stacksRef.current[id] || frozenRef.current.includes(id)) return;
       // A chilled resident warming at the bonfire is not darted off
       // either — the fire is where they stay until they thaw.
       if (
@@ -2973,9 +3689,11 @@ function Garden({
   }, [tagEventId]);
 
   // 開拓編 outings gather at their places: the woods for logging and
-  // foraging (the far bank once the bridge stands), the cave mouth for
-  // a cave trip (the explorers are shown at the entrance — nobody moves
-  // to another map), the smithy, the drying racks, the field.
+  // foraging (the far bank once the bridge stands), the smithy, the
+  // drying racks, the field. Cave / explore / hunt parties are not
+  // gathered here at all — they are away on the expedition and the
+  // garden does not show them (see expeditionAway); their spots
+  // below only keep posMap defined while they are gone.
   const gatherSpot =
     liveEvent?.kind === "building" && siteProject
       ? siteProject.spot
@@ -3057,6 +3775,17 @@ function Garden({
     ).map((id, i) => [id, i]),
   );
   world.residents.forEach((r, idx) => {
+    if (r.frozen) {
+      // 氷漬け: frozen solid at their own spot. Sleep spots, hide
+      // spots, naps, gatherings and comforter duty never claim them;
+      // the only overrides are a rescue carry scene (below) and
+      // せんせい's hand. Their wander position is the anchor the
+      // rescue settle and a user drop both write, so thawing at the
+      // fire / onsen / house door reads from the same place.
+      const p = positions[r.id];
+      posMap[r.id] = p ? { x: p.x, y: p.y } : { x: 50, y: 52 };
+      return;
+    }
     const downEntry = world.collapsed.find((c) => c.id === r.id);
     if (downEntry && !downEntry.carriedBy) {
       // Collapsed where they stood: they lie at their own wander
@@ -3103,6 +3832,22 @@ function Garden({
         return;
       }
     }
+    // 寒さからの自発的避難: a resident sheltering at the bonfire or
+    // in the onsen stays there until warm (the cave's shelterers are
+    // away in the cave scene; the house / tent ones are indoors).
+    const shelterKey =
+      r.shelter?.spot === "fire" && has("bonfire") ? "bonfire" : r.shelter?.spot === "onsen" ? "pondside" : null;
+    if (shelterKey && SP[shelterKey] && !(gatherSpot && liveEvent?.participants.includes(r.id))) {
+      const spot = SP[shelterKey] as { x: number; y: number };
+      const mates = world.residents.filter((o) => o.shelter?.spot === r.shelter?.spot).map((o) => o.id);
+      const mi = mates.indexOf(r.id);
+      const mn = mates.length;
+      posMap[r.id] = {
+        x: spot.x + (mi - (mn - 1) / 2) * 4.6,
+        y: mn > 1 ? spot.y + (mi % 2 === 0 ? 2 : -5) : spot.y,
+      };
+      return;
+    }
     if (gatherSpot && liveEvent?.participants.includes(r.id)) {
       const spot = SP[gatherSpot] as { x: number; y: number };
       // Gatherings huddle around the spot: participant order, not
@@ -3130,6 +3875,7 @@ function Garden({
   // the roster doesn't matter); the vertical stack offset is applied in
   // device px when anchor targets are computed below.
   for (const [rider, base] of Object.entries(stacks)) {
+    if (frozenRef.current.includes(rider) || frozenRef.current.includes(base)) continue;
     if (posMap[base]) posMap[rider] = posMap[base];
   }
 
@@ -3171,9 +3917,18 @@ function Garden({
   const carrySettle = new Set<string>(); // downIds already set down at the spot (settle phase)
   for (const s of carryScenes) {
     const dest =
-      s.spot === "indoor"
-        ? ((SP.house ?? SP.plaza) as { x: number; y: number })
-        : (sleepSpotsForStage[(sleepSpotIndex[s.downId] ?? 0) % sleepSpotsForStage.length] as { x: number; y: number });
+      s.kind === "frozen" && s.destKey
+        ? s.destKey === "tent"
+          ? ((tentSpotsE[0] ?? SP.bonfire ?? SP.plaza) as { x: number; y: number })
+          : ((SP[s.destKey] ?? SP.plaza) as { x: number; y: number })
+        : s.spot === "indoor"
+          ? ((SP.house ?? SP.plaza) as { x: number; y: number })
+          : s.spot === "cave"
+            ? // Carried into the cave: the pair heads for the cave
+              // mouth, and once the scene dissolves the sleeper is
+              // away inside (the expedition scene shows them).
+              ((SP.cave ?? SP.plaza) as { x: number; y: number })
+            : (sleepSpotsForStage[(sleepSpotIndex[s.downId] ?? 0) % sleepSpotsForStage.length] as { x: number; y: number });
     if (s.phase === "wait") {
       posMap[s.downId] = s.fall;
     } else if (s.phase === "approach") {
@@ -3294,14 +4049,14 @@ function Garden({
         !!hideEvent && hideEvent.participants.includes(r.id) && r.id !== seekerId && !foundIds.includes(r.id);
       if (hidingNow) continue;
       const lvl = stackLevel[r.id] ?? 0;
-      const suffixes = (r.state === "asleep" || r.state === "nightowl" ? 1 : 0) + (r.cold ? 1 : 0);
+      const suffixes = (r.frozen || r.state === "asleep" || r.state === "nightowl" ? 1 : 0) + (!r.frozen && r.cold ? 1 : 0);
       tagItems.push({
         id: r.id,
         x: p.x,
         // A carried resident's tag hangs at their lifted height too
         // (a sleeper floating home in せんせい's arms likewise).
         y: p.y - liftPct * lvl - (carryLift[r.id] ? liftPct * 0.82 : homeFloatSet.has(r.id) ? liftPct * 0.55 : 0),
-        fixed: r.state === "asleep" || lvl > 0 || world.napping.includes(r.id) || world.collapsed.some((c) => c.id === r.id) || world.crying.some((c) => c.id === r.id),
+        fixed: r.state === "asleep" || lvl > 0 || !!r.frozen || world.napping.includes(r.id) || world.collapsed.some((c) => c.id === r.id) || world.crying.some((c) => c.id === r.id),
         w: gardenSize.w > 0 ? (tagWidthPx(CHAR[r.id]?.name ?? r.id, suffixes) / gardenSize.w) * 100 : 16,
         row: 0,
       });
@@ -3389,94 +4144,6 @@ function Garden({
     }
     photoSceneRef.current = { view: "garden", figures };
   }
-
-  // Stepped glide driver: every frame's position is snapped to a whole
-  // device pixel before it is rendered, so the dots stay phase-aligned
-  // for the entire walk — including the slow ease-out at arrival.
-  const startGlides = () => {
-    if (rafRef.current) return;
-    const easeInOut = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
-    const step = () => {
-      rafRef.current = 0;
-      const anims = animRef.current;
-      let anyActive = false;
-      const next = { ...renderedRef.current };
-      for (const id of Object.keys(anims)) {
-        const a = anims[id];
-        if (!a) continue;
-        const dest = a.pts[a.seg];
-        if (!dest) {
-          delete anims[id];
-          continue;
-        }
-        // Progress from performance.now() only, clamped to [0, 1]: the
-        // rAF callback timestamp and performance.now() can diverge in
-        // virtual-time environments, and an unclamped negative t makes
-        // the easing explode and flings the sprite off-screen.
-        const t = Math.max(0, Math.min(1, (performance.now() - a.start) / a.dur));
-        // Falls accelerate (t² — slow at the hand, fast at the
-        // ground); strolls keep the gentle ease-in-out.
-        const e = a.fall ? t * t : easeInOut(t);
-        next[id] = {
-          x: snapPx(a.fromX + (dest.x - a.fromX) * e),
-          y: snapPx(a.fromY + (dest.y - a.fromY) * e),
-        };
-        if (t < 1) {
-          anyActive = true;
-        } else if (a.seg + 1 < a.pts.length) {
-          // Arrived at a waypoint: chain straight into the next segment.
-          const nd = a.pts[a.seg + 1] as { x: number; y: number };
-          a.fromX = dest.x;
-          a.fromY = dest.y;
-          a.seg += 1;
-          a.start = performance.now();
-          a.dur = glideSegMs(Math.hypot(nd.x - dest.x, nd.y - dest.y), id);
-          if (Math.abs(nd.x - dest.x) > dpr) {
-            setFacing((f) => ({ ...f, [id]: nd.x < dest.x ? -1 : 1 }));
-          }
-          anyActive = true;
-        } else {
-          next[id] = { x: dest.x, y: dest.y };
-          const onLand = a.fall?.onLand;
-          delete anims[id];
-          setMoving((m) => (m[id] ? { ...m, [id]: false } : m));
-          // The fall has landed: crash effects (dust, squash, the
-          // ガシャーン pop, the impact stagger) fire now, on the
-          // ground, not back when the hand let go.
-          if (onLand) onLand();
-        }
-      }
-      // Shoulder-carry pin （肩車）: a carried resident runs no glide
-      // of its own — every frame it is re-pinned to its carrier's
-      // freshly computed position, one tower level up, exactly like
-      // a tower rider locked to its base. The pair therefore moves
-      // as one body; the fallen one can never drift or slide along
-      // on an independent easing curve of its own.
-      for (const s of carryRef.current) {
-        if (s.phase !== "carry") continue;
-        const c = next[s.carrierId] ?? renderedRef.current[s.carrierId];
-        if (!c) continue;
-        next[s.downId] = { x: c.x, y: snapPx(c.y - cellH * 0.82) };
-      }
-      // Positions are snapped to whole device pixels, so most frames of a
-      // slow glide land on the same values: skip the re-render then.
-      const prevRendered = renderedRef.current;
-      const nextIds = Object.keys(next);
-      const changed =
-        nextIds.length !== Object.keys(prevRendered).length ||
-        nextIds.some((id) => {
-          const p = prevRendered[id];
-          const n = next[id];
-          return !p || !n || p.x !== n.x || p.y !== n.y;
-        });
-      if (changed) {
-        renderedRef.current = next;
-        setRendered(next);
-      }
-      if (anyActive) rafRef.current = requestAnimationFrame(step);
-    };
-    rafRef.current = requestAnimationFrame(step);
-  };
 
   // Whenever a target actually changes, start (or retarget) that
   // resident's glide and play the walk cycle for its duration. A target
@@ -3605,14 +4272,6 @@ function Garden({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetSignature]);
 
-  // Stop the glide loop on unmount.
-  useEffect(() => {
-    return () => {
-      if (rafRef.current) cancelAnimationFrame(rafRef.current);
-      rafRef.current = 0;
-    };
-  }, []);
-
   // Advance the carry scenes: wait for a calm moment (the usual
   // fewer-than-two-movers rule, and one carry per rescuer at a time),
   // then walk over, then carry together, then a short settle while
@@ -3652,6 +4311,16 @@ function Garden({
           const tp = targetPxRef.current[s.carrierId];
           const arrived = !!rp && !!tp && Math.hypot(rp.x - tp.x, rp.y - tp.y) <= 3 * dpr;
           if (arrived || age > 45_000) {
+            if (s.phase === "carry" && s.kind === "frozen" && s.destKey) {
+              // Set down at the thaw spot: their own anchor moves
+              // there, so they stay put thawing once the scene ends.
+              const dest =
+                s.destKey === "tent" ? tentSpotsE[0] : layoutRef.current.SP[s.destKey];
+              if (dest) {
+                const destKey = s.destKey;
+                setPositions((prev) => ({ ...prev, [s.downId]: { x: dest.x, y: dest.y, key: destKey } }));
+              }
+            }
             next.push({ ...s, phase: s.phase === "approach" ? "carry" : "settle", phaseAt: now });
             changed = true;
           } else {
@@ -3711,7 +4380,9 @@ function Garden({
         setRendered((prev) => ({ ...prev, ...jumps }));
       }
     }
-    const friendCarried = homeFx.carried.filter((c) => c.by !== "sensei");
+    const friendCarried = homeFx.carried.filter(
+      (c) => c.by !== "sensei" && !frozenRef.current.includes(c.id),
+    );
     for (const c of friendCarried) seenCarryRef.current.add(`${c.id}>${c.by}`);
     if (friendCarried.length > 0) {
       setCarryScenes((prev) => [
@@ -3782,143 +4453,6 @@ function Garden({
     return () => clearInterval(iv);
   }, []);
 
-  // ------------------------------------------------------ touch gestures
-  // One pointer state machine for the whole garden. While a pointer is
-  // down on a resident, the mode resolves with this priority:
-  //   travel >= 46% of sprite height ......... LIFT (pinch up & carry)
-  //   head zone + small horizontal reversals . PET （頭をなでなで)
-  //   body zone + rapid small reversals ...... TICKLE
-  //   held still for 600 ms .................. HUG (then drag = lift)
-  // On release:
-  //   fast upward flick (vertical-dominant) .. JUMP
-  //   quick small tap ........................ POKE (spam -> ANGRY)
-  //   after LIFT ............................. land: snap to walkable
-  //     ground, gentle vs hard by drop height, pair talk when placed
-  //     next to an awake, steady resident.
-  // Sleeping residents can be picked up and carried still asleep, and
-  // even swung — but the wake only lands with the landing: a sleeper
-  // swung dizzy wakes startled into the dizziness when set down.
-  // Gentle touches never wake anyone, and a collapsed resident is
-  // never lifted at all (unconscious, not asleep).
-  const worldRef = useRef(world);
-  worldRef.current = world;
-  const onTouchRef = useRef(onTouch);
-  onTouchRef.current = onTouch;
-  const callTouch = (id: string, kind: TouchKind, nearId?: string) =>
-    onTouchRef.current(id, kind, nearId);
-  const residentOf = (id: string) => worldRef.current.residents.find((r) => r.id === id);
-  const isSleepingId = (id: string) =>
-    residentOf(id)?.state === "asleep" || (worldRef.current.napping ?? []).includes(id);
-  // Collapsed （気絶） is unconscious, not sleep: never liftable,
-  // never swingable — the line the server touch handler also draws.
-  const isCollapsedId = (id: string) =>
-    (worldRef.current.collapsed ?? []).some((c) => c.id === id);
-  const dizzyNow = (id: string) => (dizzyUntilRef.current[id] ?? 0) > Date.now();
-
-  // A server-generated touch line arrives as the touchLine prop; show it
-  // as that speaker's bubble (pair conversations use the diary bubble).
-  const touchLineKeyRef = useRef(staleEventKey(touchLine));
-  useEffect(() => {
-    if (touchLine && touchLine.key !== touchLineKeyRef.current) {
-      touchLineKeyRef.current = touchLine.key;
-      showTouchBubble(touchLine.speaker, touchLine.text);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [touchLine]);
-
-  interface FxProg {
-    kind: "hop" | "jump" | "bob" | "wiggle" | "sway" | "flail" | "petstill" | "landbounce" | "stomp";
-    start: number;
-    dur: number; // ms; Infinity while held / petted
-    pose?: string;
-    hearts?: boolean;
-    dizzyStars?: boolean;
-    splash?: boolean;
-    dust?: boolean;
-    stars?: boolean;
-    crashText?: string;
-    squash?: boolean;
-    amp: number; // device px
-  }
-  const fxProgRef = useRef<Record<string, FxProg>>({});
-  const fxRafRef = useRef(0);
-
-  const runFxLoop = () => {
-    if (fxRafRef.current) return;
-    const step = () => {
-      fxRafRef.current = 0;
-      const now = performance.now();
-      const next: Record<string, FxState> = {};
-      let active = false;
-      for (const [id, p] of Object.entries(fxProgRef.current)) {
-        const t = Number.isFinite(p.dur) ? (now - p.start) / p.dur : 0;
-        if (Number.isFinite(p.dur) && t >= 1) {
-          delete fxProgRef.current[id];
-          continue;
-        }
-        active = true;
-        const A = p.amp;
-        let dx = 0;
-        let dy = 0;
-        switch (p.kind) {
-          case "hop":
-          case "jump":
-            dy = -Math.round(Math.sin(Math.min(1, t) * Math.PI) * A);
-            break;
-          case "landbounce":
-            dy = -Math.round(Math.abs(Math.sin(Math.min(1, t) * Math.PI * 2)) * A * (1 - t));
-            break;
-          case "bob":
-            dy = Math.round(Math.sin(now / 260) * A);
-            break;
-          case "wiggle":
-            dx = Math.round(Math.sin(now / 55) * A);
-            dy = -Math.round(Math.abs(Math.sin(now / 80)) * dpr);
-            break;
-          case "sway":
-            dx = Math.round(Math.sin(now / 300) * A);
-            break;
-          case "flail":
-            dy = Math.round(Math.sin(now / 90) * A);
-            break;
-          case "stomp":
-            // 地団駄: fast little hops with a side-to-side shake —
-            // the sulk-tantrum flail, played on the spot.
-            dx = Math.round(Math.sin(now / 55) * A * 0.7);
-            dy = -Math.round(Math.abs(Math.sin(now / 80)) * A);
-            break;
-          case "petstill":
-            break;
-        }
-        next[id] = { dx, dy, pose: p.pose, hearts: p.hearts, dizzyStars: p.dizzyStars, splash: p.splash, dust: p.dust, stars: p.stars, crashText: p.crashText, squash: p.squash };
-      }
-      // Rounded offsets repeat across frames (and held poses never move):
-      // skip the re-render when nothing changed for anyone.
-      const prevFx = fxRef.current;
-      const nextIds = Object.keys(next);
-      const changed =
-        nextIds.length !== Object.keys(prevFx).length ||
-        nextIds.some((id) => {
-          const p = prevFx[id];
-          const n = next[id];
-          return (
-            !p || !n || p.dx !== n.dx || p.dy !== n.dy || p.pose !== n.pose ||
-            p.hearts !== n.hearts || p.dizzyStars !== n.dizzyStars || p.splash !== n.splash ||
-            p.dust !== n.dust || p.stars !== n.stars || p.crashText !== n.crashText || p.squash !== n.squash
-          );
-        });
-      if (changed) {
-        fxRef.current = next;
-        setFx(next);
-      }
-      if (active) fxRafRef.current = requestAnimationFrame(step);
-    };
-    fxRafRef.current = requestAnimationFrame(step);
-  };
-  const startFx = (id: string, prog: Omit<FxProg, "start">) => {
-    fxProgRef.current[id] = { ...prog, start: performance.now() };
-    runFxLoop();
-  };
   // Gift acting poses from the App (drink / read / sulk / music…):
   // hold the pose still for a few seconds when a gift lands.
   const giftPoseKeyRef = useRef(staleEventKey(giftPoses));
@@ -3926,6 +4460,7 @@ function Garden({
     if (!giftPoses || giftPoses.key === giftPoseKeyRef.current) return;
     giftPoseKeyRef.current = giftPoses.key;
     for (const p of giftPoses.list) {
+      if (frozenRef.current.includes(p.id)) continue;
       startFx(p.id, { kind: "petstill", dur: giftPoses.dur ?? 3600, pose: p.pose, amp: 0 });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -3941,6 +4476,7 @@ function Garden({
     if (!tantrumFx || tantrumFx.key === tantrumKeyRef.current) return;
     tantrumKeyRef.current = tantrumFx.key;
     const id = tantrumFx.id;
+    if (frozenRef.current.includes(id)) return;
     if (residentOf(id)?.location !== "outdoor") return;
     if (tantrumFx.kind === "stomp") {
       startFx(id, { kind: "stomp", dur: 2400, pose: "angry", amp: Math.round(3 * dpr) });
@@ -3953,7 +4489,7 @@ function Garden({
     startFx(id, { kind: "petstill", dur: 850, pose: "angry", amp: 0, crashText: "💢" });
     const dash = () => {
       if ((rampageUntilRef.current[id] ?? 0) <= Date.now()) return;
-      if (heldRef.current?.id === id || collapsedRef.current.includes(id)) return;
+      if (heldRef.current?.id === id || collapsedRef.current.includes(id) || frozenRef.current.includes(id)) return;
       const cur = positionsRef.current[id];
       const options = unlockedSpotKeys(unlockedRef.current, layoutRef.current.SP).filter(
         (k) => k !== cur?.key && k !== "farshore",
@@ -4025,6 +4561,7 @@ function Garden({
     if (!propFx || propFx.key === propKeyRef.current) return;
     propKeyRef.current = propFx.key;
     const { id, kind } = propFx;
+    if (frozenRef.current.includes(id)) return;
     if (residentOf(id)?.location !== "outdoor") return;
     // A gag on a tower member breaks the stack up first: a rider is
     // simply lifted out; a base brings everyone down in the usual
@@ -4053,6 +4590,7 @@ function Garden({
       setPropView((prev) => ({ ...prev, [id]: "balloon" as PropFxKind }));
       startFx(id, { kind: "petstill", dur: 1600, pose: "surprised", amp: 0 });
       later(() => {
+        if (frozenRef.current.includes(id)) return;
         const cur = positionsRef.current[id];
         if (!cur) return;
         const spot = nearestLandSpot(
@@ -4073,7 +4611,7 @@ function Garden({
       setPropView((prev) => ({ ...prev, [id]: "magnet" as PropFxKind }));
       startFx(id, { kind: "petstill", dur: 900, pose: "surprised", amp: 0, crashText: "ペタッ！" });
       const struggle = setInterval(() => {
-        if (heldRef.current?.id === id) return;
+        if (heldRef.current?.id === id || frozenRef.current.includes(id)) return;
         startFx(id, { kind: "wiggle", dur: 520, pose: "surprised", amp: Math.max(1, Math.round(1.8 * dpr)) });
       }, 1350);
       timers.push(struggle as unknown as ReturnType<typeof setTimeout>);
@@ -4090,7 +4628,7 @@ function Garden({
       startFx(id, { kind: "petstill", dur: 900, pose: "surprised", amp: 0, crashText: "スポッ！" });
       const bumble = setInterval(() => {
         const cur = positionsRef.current[id];
-        if (!cur || heldRef.current?.id === id) return;
+        if (!cur || heldRef.current?.id === id || frozenRef.current.includes(id)) return;
         if (Math.random() < 0.35) {
           startFx(id, { kind: "landbounce", dur: 520, pose: "surprised", amp: Math.round(2 * dpr), dust: true, crashText: "ゴツン" });
           return;
@@ -4116,82 +4654,67 @@ function Garden({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
-  const stopFx = (id: string) => {
-    delete fxProgRef.current[id];
-  };
-  const startDizzy = (id: string, ms: number) => {
-    dizzyUntilRef.current[id] = Date.now() + ms;
-    startFx(id, { kind: "sway", dur: ms, pose: "dizzy", amp: Math.round(3 * dpr), dizzyStars: true });
-  };
-  const restartSway = (id: string) => {
-    startFx(id, {
-      kind: "sway",
-      dur: Math.max(300, (dizzyUntilRef.current[id] ?? 0) - Date.now()),
-      pose: "dizzy",
-      amp: Math.round(3 * dpr),
-      dizzyStars: true,
-    });
-  };
-
-  // A hard landing rattles the whole garden for a beat (WAAPI, so no
-  // re-render and no remount — the sprites keep their state).
-  const shakeGarden = () => {
-    const el = gardenRef.current;
-    if (!el) return;
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    el.animate(
-      [
-        { transform: "translate(0, 0)" },
-        { transform: "translate(-3px, 2px)" },
-        { transform: "translate(3px, -1px)" },
-        { transform: "translate(-2px, 1px)" },
-        { transform: "translate(1px, 0)" },
-        { transform: "translate(0, 0)" },
-      ],
-      { duration: 340, easing: "ease-out" },
-    );
-  };
-  // The crash a fall ends in, scaled by how far they fell:
-  // tier 2 (a real drop) — dust, a squash and a ストンッ;
-  // tier 3 (a long fall) — the full ガシャーン！: bigger bounce,
-  // flying stars, the garden shakes. The impact stagger (dizzy) is
-  // the caller's job, started once this crash has played out.
-  const landImpact = (id: string, tier: 2 | 3, pose: string) => {
-    if (tier === 2) {
-      startFx(id, {
-        kind: "landbounce",
-        dur: 700,
-        pose,
-        amp: Math.round(4 * dpr),
-        dust: true,
-        squash: true,
-        crashText: "ストンッ",
+  // 氷漬け transition: the moment a resident freezes, everything
+  // that was moving them stops dead — a stroll glide freezes
+  // mid-step exactly where they stand (their anchor is pinned to
+  // the rendered spot, not the stroll's destination), touch FX,
+  // prop gags, rampages and dizziness all end, and a tower they
+  // were part of dissolves (riders tumble off a frozen base; a
+  // frozen rider is simply set down). From here they move only
+  // when carried.
+  const prevFrozenRef = useRef<string[]>([]);
+  useEffect(() => {
+    const nowFrozen = frozenRef.current;
+    const newly = nowFrozen.filter((id) => !prevFrozenRef.current.includes(id));
+    prevFrozenRef.current = [...nowFrozen];
+    for (const id of newly) {
+      delete animRef.current[id];
+      delete fallNextRef.current[id];
+      if (movingRef.current[id]) setMoving((m) => ({ ...m, [id]: false }));
+      stopFx(id);
+      setFx((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
       });
-      return;
+      endPropFx(id);
+      dizzyUntilRef.current[id] = 0;
+      if ((rampageUntilRef.current[id] ?? 0) > Date.now()) {
+        delete rampageUntilRef.current[id];
+        if (rampageTimersRef.current[id]) clearInterval(rampageTimersRef.current[id]);
+        if (rampageStopRef.current[id]) clearTimeout(rampageStopRef.current[id]);
+        delete rampageTimersRef.current[id];
+        delete rampageStopRef.current[id];
+      }
+      if (stacksRef.current[id]) {
+        const base = stacksRef.current[id] as string;
+        setStacks((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        if (stackMembers(base).length < 2) clearStackTimers(base);
+      } else if (stackMembers(id).length > 1) {
+        collapseStack(id, true);
+      }
+      // Pin the anchor to where they actually froze — unless a hand
+      // or a rescue carry already owns their position.
+      const rp = renderedRef.current[id];
+      const frozeOutdoors = residentOf(id)?.frozen?.spot === "outdoor";
+      if (rp && frozeOutdoors && gardenSize.w > 0 && heldRef.current?.id !== id && !carryBusyRef.current.has(id)) {
+        const feet = {
+          x: ((rp.x + cellW / 2) / gardenSize.w) * 100,
+          y: ((rp.y + anchorH * 0.92) / Math.max(gardenSize.h, 1)) * 100,
+        };
+        setPositions((prev) => ({
+          ...prev,
+          [id]: { x: feet.x, y: feet.y, key: prev[id]?.key ?? "meadow" },
+        }));
+      }
     }
-    startFx(id, {
-      kind: "landbounce",
-      dur: 850,
-      pose,
-      amp: Math.round(5 * dpr),
-      dust: true,
-      stars: true,
-      squash: true,
-      crashText: "ガシャーン！",
-    });
-    shakeGarden();
-  };
-  // Arm the next animation built for a resident as a free-fall with
-  // this landing callback. If nothing consumes the arm within a
-  // moment (the target never actually changed — dropped back onto
-  // the very spot they were lifted from), it expires unused instead
-  // of ambushing a later stroll.
-  const armFall = (id: string, onLand: () => void) => {
-    fallNextRef.current[id] = onLand;
-    window.setTimeout(() => {
-      if (fallNextRef.current[id] === onLand) delete fallNextRef.current[id];
-    }, 600);
-  };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [frozenSig]);
 
   // ---- tower （肩車） helpers ----
   // Members of the stack whose base is `baseId`, base first.
@@ -4211,7 +4734,7 @@ function Garden({
   // Collapse: everyone in the stack lands on walkable ground near the
   // base and spins dizzy for a few seconds; the server logs the 大騒ぎ
   // and files a memory.
-  const collapseStack = (baseId: string) => {
+  const collapseStack = (baseId: string, silent = false) => {
     const members = stackMembers(baseId);
     if (members.length < 2) return;
     clearStackTimers(baseId);
@@ -4230,7 +4753,7 @@ function Garden({
       // (the higher they rode, the bigger the ガシャーン), and only
       // then start spinning dizzy. The stagger clock starts now, so
       // the whole tumble still lasts the usual ~5 s.
-      dizzyUntilRef.current[m] = Date.now() + 5200;
+      if (!frozenRef.current.includes(m)) dizzyUntilRef.current[m] = Date.now() + 5200;
       stopFx(m);
       startFx(m, { kind: "petstill", dur: fallDurMs(i * cellH * 0.82), pose: "surprised", amp: 0 });
       armFall(m, () => {
@@ -4242,8 +4765,10 @@ function Garden({
       setPositions((prev) => ({ ...prev, [m]: { x: spot.x, y: spot.y, key: spot.key } }));
     });
     stopFx(baseId);
-    startDizzy(baseId, 5200);
-    onTowerCollapseRef.current(members);
+    if (!silent) {
+      startDizzy(baseId, 5200);
+      onTowerCollapseRef.current(members);
+    }
   };
   // When each live tower was first raised: a tower's collapse odds
   // grow with its age, so the birthday is kept alongside the timer.
@@ -4291,517 +4816,10 @@ function Garden({
   const onTowerFormRef = useRef(onTowerForm);
   onTowerFormRef.current = onTowerForm;
 
-  // Poke-spam tracking: the 4th poke inside 12 s turns the reaction
-  // angry (tickling past the first laugh counts once toward it too).
-  const pokeLogRef = useRef<Record<string, number[]>>({});
-  const notePoke = (id: string): boolean => {
-    const now = Date.now();
-    const arr = (pokeLogRef.current[id] ?? []).filter((t) => now - t < 12000);
-    arr.push(now);
-    pokeLogRef.current[id] = arr;
-    return arr.length >= 4;
-  };
-
-  interface Gesture {
-    id: string;
-    pointerId: number;
-    startX: number;
-    startY: number;
-    startT: number;
-    zone: "head" | "body";
-    mode: "undecided" | "pet" | "tickle" | "lift" | "hug";
-    lastX: number;
-    lastY: number;
-    lastMoveT: number;
-    dirX: number;
-    segTravel: number;
-    reversals: { t: number; amp: number }[];
-    moved: boolean;
-    petMs: number;
-    petCalledAt: number;
-    tickleMs: number;
-    tickleCalled: boolean;
-    tickleCounted: boolean;
-    swing: number;
-    liftSleeping: boolean; // picked up while normally asleep (not collapsed)
-    swingWoke: boolean; // swing meter filled while liftSleeping: wake + dizzy on landing
-    samples: { t: number; x: number; y: number }[];
-    grabDX: number;
-    grabDY: number;
-    liftCalled: boolean;
-  }
-  const gestureRef = useRef<Gesture | null>(null);
-  const hugTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const gardenPoint = (e: ReactPointerEvent) => {
-    const rect = gardenRef.current?.getBoundingClientRect();
-    if (!rect) return { x: 0, y: 0 };
-    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
-  };
-
-  const onSpriteDown = (id: string) => (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (gestureRef.current) return;
-    e.preventDefault();
-    onSelect(id);
-    // Grabbing a resident mid-gag ends the gag: the balloons slip
-    // away, the magnet lets go, the bucket comes off in the hand.
-    if ((propBusyRef.current[id] ?? 0) > Date.now()) endPropFx(id);
-    // Tower interactions at grab time: picking up a BASE collapses its
-    // tower (everyone tumbles dizzy); picking up a RIDER simply lifts
-    // them out of the stack.
-    if (stackMembers(id).length > 1 && !isSleepingId(id)) {
-      collapseStack(id);
-    } else if (stacksRef.current[id]) {
-      const base = stacksRef.current[id] as string;
-      setStacks((prev) => {
-        const next = { ...prev };
-        delete next[id];
-        return next;
-      });
-      if (stackMembers(base).length < 2) clearStackTimers(base);
-    }
-    const el = e.currentTarget;
-    try {
-      el.setPointerCapture(e.pointerId);
-    } catch {
-      /* capture is best-effort */
-    }
-    const p = gardenPoint(e);
-    const rect = el.getBoundingClientRect();
-    const grect = gardenRef.current?.getBoundingClientRect();
-    const now = performance.now();
-    gestureRef.current = {
-      id,
-      pointerId: e.pointerId,
-      startX: p.x,
-      startY: p.y,
-      startT: now,
-      zone: e.clientY - rect.top < rect.height * 0.42 ? "head" : "body",
-      mode: "undecided",
-      lastX: p.x,
-      lastY: p.y,
-      lastMoveT: now,
-      dirX: 0,
-      segTravel: 0,
-      reversals: [],
-      moved: false,
-      petMs: 0,
-      petCalledAt: 0,
-      tickleMs: 0,
-      tickleCalled: false,
-      tickleCounted: false,
-      swing: 0,
-      liftSleeping: false,
-      swingWoke: false,
-      samples: [{ t: now, x: p.x, y: p.y }],
-      grabDX: p.x - (rect.left - (grect?.left ?? 0)),
-      grabDY: p.y - (rect.top - (grect?.top ?? 0)),
-      liftCalled: false,
-    };
-    if (hugTimerRef.current) clearTimeout(hugTimerRef.current);
-    hugTimerRef.current = setTimeout(() => {
-      const g = gestureRef.current;
-      if (!g || g.id !== id || g.mode !== "undecided" || g.moved) return;
-      g.mode = "hug";
-      callTouch(id, "hug");
-      if (!isSleepingId(id)) {
-        startFx(id, {
-          kind: "bob",
-          dur: Infinity,
-          pose: "happy",
-          amp: Math.max(1, Math.round(1.5 * dpr)),
-          hearts: true,
-        });
-      }
-    }, 600);
-  };
-
-  const onSpriteMove = (id: string) => (e: ReactPointerEvent) => {
-    const g = gestureRef.current;
-    if (!g || g.id !== id || e.pointerId !== g.pointerId) return;
-    const p = gardenPoint(e);
-    const now = performance.now();
-    const dx = p.x - g.lastX;
-    const dy = p.y - g.lastY;
-    const stepDist = Math.hypot(dx, dy);
-    const dtMs = Math.max(1, now - g.lastMoveT);
-    const sleeping = isSleepingId(id);
-    g.samples.push({ t: now, x: p.x, y: p.y });
-    if (g.samples.length > 24) g.samples.shift();
-    const distFromStart = Math.hypot(p.x - g.startX, p.y - g.startY);
-    if (distFromStart > 8) g.moved = true;
-
-    if (g.mode === "lift") {
-      // Swing meter: only fast pointer travel charges it, so a slow
-      // careful carry never makes anyone dizzy.
-      const speed = stepDist / dtMs; // garden px per ms
-      if (speed > 0.55) g.swing += (speed - 0.55) * dtMs * 0.06;
-      else g.swing = Math.max(0, g.swing - dtMs * 0.01);
-      setHeld({ id, x: snapPx(p.x - g.grabDX), y: snapPx(p.y - g.grabDY) });
-      if (Math.abs(dx) > 1) setFacing((f) => ({ ...f, [id]: dx < 0 ? -1 : 1 }));
-      if (g.swing > 100 && !dizzyNow(id)) {
-        if (g.liftSleeping) {
-          // Swung around while fast asleep: no mid-air wake — they
-          // stay asleep in the hand, and the startled wake + dizzy
-          // lands with the landing (see endGesture).
-          g.swingWoke = true;
-        } else {
-          startDizzy(id, 7000);
-          callTouch(id, "dizzy");
-        }
-      }
-      g.lastX = p.x;
-      g.lastY = p.y;
-      g.lastMoveT = now;
-      return;
-    }
-
-    // Reversal tracking (the raw material for pet / tickle detection).
-    if (Math.abs(dx) >= 2) {
-      const s = Math.sign(dx);
-      if (g.dirX !== 0 && s !== g.dirX) {
-        g.reversals.push({ t: now, amp: g.segTravel });
-        g.segTravel = 0;
-        if (g.reversals.length > 8) g.reversals.shift();
-      }
-      g.dirX = s;
-    }
-    g.segTravel += stepDist;
-
-    if (g.mode === "undecided" || g.mode === "hug") {
-      // A normally sleeping resident can be picked up too (they stay
-      // asleep in the air — the sleep pose outranks the touch pose);
-      // only a collapsed resident is never lifted.
-      if (!isCollapsedId(id) && distFromStart >= cellH * 0.46) {
-        if (hugTimerRef.current) clearTimeout(hugTimerRef.current);
-        g.mode = "lift";
-        g.liftSleeping = sleeping;
-        stopFx(id);
-        setHeld({ id, x: snapPx(p.x - g.grabDX), y: snapPx(p.y - g.grabDY) });
-        startFx(id, {
-          kind: "flail",
-          dur: Infinity,
-          // Pinched up and carried: the dedicated held row — legs
-          // kicking （足をバタバタ) — instead of the plain surprised
-          // pose. A sleeping resident never shows it (the sleep
-          // rows outrank the touch pose in pixelStateFor).
-          pose: dizzyNow(id) ? "dizzy" : "held",
-          amp: Math.max(1, Math.round(1.2 * dpr)),
-          dizzyStars: dizzyNow(id),
-        });
-        if (!g.liftCalled) {
-          g.liftCalled = true;
-          callTouch(id, "lift");
-        }
-      } else if (g.mode === "undecided" && g.zone === "head") {
-        const recent = g.reversals.filter((r) => now - r.t < 1600 && r.amp >= 4 && r.amp <= cellW * 0.8);
-        if (recent.length >= 2) g.mode = "pet";
-      } else if (g.mode === "undecided" && g.zone === "body") {
-        const rapid = g.reversals.filter((r) => now - r.t < 1200 && r.amp <= cellW * 0.55);
-        if (rapid.length >= 3) g.mode = "tickle";
-      }
-    }
-
-    if (g.mode === "pet") {
-      if (dtMs < 300) g.petMs += dtMs;
-      if (g.petMs > 300 && !fxProgRef.current[id]) {
-        startFx(id, { kind: "petstill", dur: Infinity, pose: "happy", hearts: true, amp: 0 });
-      }
-      if (g.petMs - g.petCalledAt >= 1500) {
-        g.petCalledAt = g.petMs;
-        if (dizzyNow(id)) {
-          // Petting a dizzy resident shortens the dizziness a lot.
-          dizzyUntilRef.current[id] = Math.max(Date.now() + 400, (dizzyUntilRef.current[id] ?? 0) - 2600);
-          restartSway(id);
-          const prog = fxProgRef.current[id];
-          if (prog) prog.hearts = true;
-          callTouch(id, "dizzyPet");
-        } else {
-          callTouch(id, "pet");
-        }
-      }
-    }
-
-    if (g.mode === "tickle" && !sleeping) {
-      if (dtMs < 300) g.tickleMs += dtMs;
-      if (g.tickleMs > 250 && !fxProgRef.current[id]) {
-        startFx(id, { kind: "wiggle", dur: Infinity, pose: "happy", amp: Math.max(1, Math.round(1.6 * dpr)) });
-      }
-      if (!g.tickleCalled && g.tickleMs >= 700) {
-        g.tickleCalled = true;
-        callTouch(id, "tickle");
-        if (!g.tickleCounted) {
-          g.tickleCounted = true;
-          notePoke(id);
-        }
-      }
-    }
-
-    g.lastX = p.x;
-    g.lastY = p.y;
-    g.lastMoveT = now;
-  };
-
-  const endGesture = (id: string) => (e: ReactPointerEvent, cancelled = false) => {
-    const g = gestureRef.current;
-    if (!g || g.id !== id || e.pointerId !== g.pointerId) return;
-    gestureRef.current = null;
-    if (hugTimerRef.current) {
-      clearTimeout(hugTimerRef.current);
-      hugTimerRef.current = null;
-    }
-    const now = performance.now();
-    const sleeping = isSleepingId(id);
-
-    if (g.mode === "lift") {
-      const heldPos = heldRef.current;
-      setHeld(null);
-      // Letting go ends any held-over-the-fire span right now (the
-      // watcher interval would catch it within a beat, but the
-      // release is the moment the hold settles).
-      if (fireHoldRef.current === id) {
-        fireHoldRef.current = null;
-        onFireHoldRef.current(id, false);
-      }
-      const feetPct = heldPos
-        ? {
-            x: ((heldPos.x + cellW / 2) / Math.max(gardenSize.w, 1)) * 100,
-            y: ((heldPos.y + anchorH * 0.92) / Math.max(gardenSize.h, 1)) * 100,
-          }
-        : (positionsRef.current[id] ?? { x: 50, y: 52 });
-      // ---- water landing （水落下）: released with their feet over
-      // the pond / river water itself, the carry ends in a dunking,
-      // not a landing: a splash of panic, a scramble up the nearest
-      // shore (the pondside spot), soaked through. A sleeper wakes
-      // with the cold shock — its own record, not the dizziness —
-      // even if they were also swung on the way. Nobody is ever
-      // hurt; the server joins cold conditions to the さむい path.
-      if (!cancelled && waterRef.current) {
-        const pondNow = layoutRef.current.pond;
-        const inWater =
-          ((feetPct.x - pondNow.cx) / pondNow.rx) ** 2 +
-            ((feetPct.y - pondNow.cy) / pondNow.ry) ** 2 <
-          1;
-        if (inWater) {
-          const shoreSpots = layoutRef.current.SP;
-          const shore =
-            unlockedRef.current.includes("pond") && shoreSpots.pondside
-              ? { x: shoreSpots.pondside.x, y: shoreSpots.pondside.y, key: "pondside" }
-              : nearestLandSpot(feetPct, unlockedRef.current, shoreSpots);
-          if (heldPos) {
-            setRendered((prev) => ({ ...prev, [id]: { x: heldPos.x, y: heldPos.y } }));
-          }
-          setPositions((prev) => ({ ...prev, [id]: { x: shore.x, y: shore.y, key: shore.key } }));
-          startFx(id, {
-            kind: "wiggle",
-            dur: 1500,
-            pose: "surprised",
-            amp: Math.max(1, Math.round(1.8 * dpr)),
-            splash: true,
-          });
-          callTouch(id, sleeping ? "splashWake" : "splash");
-          return;
-        }
-      }
-      // ---- tower formation: released right above another resident's
-      // head -> ride on them instead of landing. Max 5 high (base + 4).
-      if (!sleeping && !cancelled && !dizzyNow(id)) {
-        const base = worldRef.current.residents.find((o) => {
-          if (o.id === id || o.state === "asleep" || dizzyNow(o.id)) return false;
-          if (stacksRef.current[o.id]) return false; // a rider can't be a base
-          if (stackMembers(o.id).length >= 5) return false;
-          const op = renderedRef.current[o.id];
-          if (!op) return false;
-          const oFeet = {
-            x: ((op.x + cellW / 2) / Math.max(gardenSize.w, 1)) * 100,
-            y: ((op.y + anchorH * 0.92) / Math.max(gardenSize.h, 1)) * 100,
-          };
-          const dxPct = Math.abs(feetPct.x - oFeet.x);
-          const above = oFeet.y - feetPct.y; // rider's feet above base's feet
-          const levelHeight = (cellH * 0.82 / Math.max(gardenSize.h, 1)) * 100;
-          const expected = levelHeight * stackMembers(o.id).length;
-          return dxPct < 4.5 && Math.abs(above - expected) < levelHeight * 0.62;
-        });
-        if (base) {
-          stopFx(id);
-          if (heldPos) {
-            setRendered((prev) => ({ ...prev, [id]: { x: heldPos.x, y: heldPos.y } }));
-          }
-          setStacks((prev) => ({ ...prev, [id]: base.id }));
-          setPositions((prev) => ({
-            ...prev,
-            [id]: positionsRef.current[base.id] ?? prev[id] ?? { x: 50, y: 56, key: "plaza" },
-          }));
-          startFx(id, { kind: "bob", dur: 1600, pose: "celebrate", amp: Math.max(1, Math.round(1.5 * dpr)) });
-          armStackTimer(base.id);
-          onTowerFormRef.current(stackMembers(base.id).concat(id));
-          return;
-        }
-      }
-      const spot = nearestLandSpot(feetPct, unlockedRef.current, layoutRef.current.SP);
-      // Drop height: how far the feet hang above the landing ground.
-      const dropPx = ((spot.y - feetPct.y) / 100) * gardenSize.h;
-      const wasDizzy = dizzyNow(id);
-      if (heldPos) {
-        // The fall starts where the hand let go, not where the glide
-        // last left the sprite.
-        setRendered((prev) => ({ ...prev, [id]: { x: heldPos.x, y: heldPos.y } }));
-      }
-      setPositions((prev) => ({ ...prev, [id]: { x: spot.x, y: spot.y, key: spot.key } }));
-      if (g.swingWoke) {
-        // Set down after being swung around in their sleep: the
-        // landing startles them awake straight into the dizziness.
-        // The server touch wakes them for real (startled span / nap
-        // cleared / morning wake pulled forward) and files the
-        // record; here the dizzy sway starts at the landing, not
-        // mid-air.
-        stopFx(id);
-        startDizzy(id, 7000);
-        callTouch(id, "dizzy");
-        return;
-      }
-      // ---- the fall: released well above the ground, they don't
-      // stroll down through the air — they drop, faster and faster,
-      // and everything the landing used to do (the bounce, the
-      // records, the impact stagger) happens in the landing
-      // callback, on the ground, with a crash scaled by the height:
-      // a ストンッ for a real drop, a full ガシャーン！ from high up.
-      if (!cancelled && dropPx > cellH * 0.45) {
-        if (!sleeping && !wasDizzy) {
-          startFx(id, { kind: "petstill", dur: fallDurMs(dropPx), pose: "surprised", amp: 0 });
-        } else {
-          stopFx(id);
-        }
-        armFall(id, () => {
-          if (sleeping) {
-            // A sleeper dropped from a height thumps into the dust
-            // and sleeps on — no record, no waking (the swung-awake
-            // case was handled above).
-            startFx(id, { kind: "petstill", dur: 520, amp: 0, dust: true });
-            return;
-          }
-          if (wasDizzy) {
-            startFx(id, {
-              kind: "landbounce",
-              dur: 430,
-              pose: "dizzy",
-              amp: Math.round(3 * dpr),
-              dizzyStars: true,
-              dust: true,
-              squash: dropPx > cellH * 0.9,
-            });
-            window.setTimeout(() => {
-              if (dizzyNow(id)) restartSway(id);
-            }, 430);
-            return;
-          }
-          if (dropPx > cellH * 0.9) {
-            landImpact(id, 3, "surprised");
-            callTouch(id, "landHard");
-            // The impact stagger starts once the crash has played
-            // out; the dizzy clock itself starts at the landing.
-            dizzyUntilRef.current[id] = Date.now() + 2600;
-            window.setTimeout(() => {
-              if (dizzyNow(id)) restartSway(id);
-            }, 800);
-          } else {
-            landImpact(id, 2, "happy");
-            const near = worldRef.current.residents.find((o) => {
-              if (o.id === id || o.state === "asleep" || dizzyNow(o.id)) return false;
-              const op = posMapRef.current[o.id];
-              if (!op) return false;
-              return Math.hypot(op.x - spot.x, (op.y - spot.y) * 1.4) <= 15;
-            });
-            callTouch(id, "landGentle", near?.id);
-          }
-        });
-        return;
-      }
-      if (wasDizzy) restartSway(id);
-      else stopFx(id);
-      if (!sleeping && !cancelled) {
-        if (!wasDizzy) {
-          startFx(id, {
-            kind: "landbounce",
-            dur: 480,
-            pose: dropPx > cellH * 0.9 ? "surprised" : "happy",
-            amp: Math.round(3 * dpr),
-          });
-        }
-        if (dropPx > cellH * 0.9) {
-          callTouch(id, "landHard");
-          if (!wasDizzy) startDizzy(id, 2600); // short impact stagger
-        } else {
-          const near = worldRef.current.residents.find((o) => {
-            if (o.id === id || o.state === "asleep" || dizzyNow(o.id)) return false;
-            const op = posMapRef.current[o.id];
-            if (!op) return false;
-            return Math.hypot(op.x - spot.x, (op.y - spot.y) * 1.4) <= 15;
-          });
-          callTouch(id, "landGentle", near?.id);
-        }
-      }
-      return;
-    }
-
-    if (g.mode === "pet") {
-      stopFx(id);
-      if (dizzyNow(id)) restartSway(id);
-    }
-    if (g.mode === "tickle" || g.mode === "hug") stopFx(id);
-    if (cancelled) return;
-
-    // Upward flick -> JUMP. Vertical-dominant only: a sideways flick
-    // never throws anyone anywhere.
-    const s0 = g.samples.find((s) => now - s.t <= 130) ?? g.samples[0];
-    const sN = g.samples[g.samples.length - 1];
-    if (s0 && sN && sN.t > s0.t && !sleeping) {
-      const vy = (sN.y - s0.y) / (sN.t - s0.t);
-      const vx = (sN.x - s0.x) / (sN.t - s0.t);
-      if (vy < -0.45 && Math.abs(vy) > 1.6 * Math.abs(vx)) {
-        startFx(id, { kind: "jump", dur: 680, pose: "happy", amp: Math.round(cellH * 0.8 * dpr) });
-        callTouch(id, "jump");
-        return;
-      }
-    }
-
-    // Quick small tap -> POKE (the 4th in 12 s turns angry). During
-    // hide-and-seek, tapping a still-hidden resident FINDS them instead.
-    if (g.mode === "undecided" && now - g.startT < 450 && !g.moved) {
-      const ev = worldRef.current.latestSpeech ?? undefined;
-      const hidingNow =
-        ev?.kind === "hideandseek" &&
-        ev.participants[0] !== id &&
-        ev.participants.includes(id) &&
-        !foundIdsRef.current.includes(id) &&
-        Date.now() - new Date(ev.created_at).getTime() < 4 * 60_000;
-      if (hidingNow && !sleeping) {
-        setFoundIds((prev) => [...prev, id]);
-        startFx(id, { kind: "jump", dur: 620, pose: "surprised", amp: Math.round(4 * dpr) });
-        callTouch(id, "found");
-        return;
-      }
-      if (sleeping) {
-        callTouch(id, "sleepyTouch");
-        return;
-      }
-      if (notePoke(id)) {
-        startFx(id, { kind: "hop", dur: 380, pose: "angry", amp: Math.round(2.5 * dpr) });
-        callTouch(id, "angry");
-        pokeLogRef.current[id] = [];
-      } else {
-        startFx(id, { kind: "hop", dur: 380, pose: "surprised", amp: Math.round(4 * dpr) });
-        callTouch(id, "poke");
-      }
-    }
-  };
-
-  // Release the touch FX loop + timers on unmount.
+  // Release garden timers on unmount (the touch FX loop and its
+  // timers belong to useResidentTouch now).
   useEffect(() => {
     return () => {
-      if (fxRafRef.current) cancelAnimationFrame(fxRafRef.current);
-      if (hugTimerRef.current) clearTimeout(hugTimerRef.current);
-      if (touchBubbleTimer.current) clearTimeout(touchBubbleTimer.current);
       // A tower's collapse timer must not outlive the garden: it
       // reported a 大騒ぎ (diary + memory) for a tumble nobody saw
       // after the view had switched to the tent / house.
@@ -4891,7 +4909,7 @@ function Garden({
           (blossom flecks in spring, fallen leaves in autumn, a pale
           ground in winter) — all soft gradients and specks that sit
           ON the painted ground, never flat shapes floating over it */}
-      {season === "spring" && (
+      {season === "spring" && !blizzard && (
         <div className="pointer-events-none absolute inset-0 z-[1]" aria-hidden>
           <div className="absolute inset-0" style={{ background: "radial-gradient(circle at 80% 20%, rgba(255, 183, 197, 0.20), transparent 26%), radial-gradient(circle at 30% 90%, rgba(190, 230, 160, 0.12), transparent 40%)" }} />
           <span className="star-twinkle absolute text-[9px]" style={{ left: "74%", top: "30%" }}>🌸</span>
@@ -4905,7 +4923,7 @@ function Garden({
           <div className="absolute inset-0" style={{ background: "radial-gradient(circle at 50% 0%, rgba(255, 246, 190, 0.14), transparent 45%)" }} />
         </div>
       )}
-      {season === "autumn" && (
+      {season === "autumn" && !blizzard && (
         <div className="pointer-events-none absolute inset-0 z-[1]" aria-hidden>
           <div className="absolute inset-0 bg-orange-300/10" />
           <div className="absolute inset-0" style={{ background: "radial-gradient(circle at 80% 22%, rgba(216, 118, 40, 0.24), transparent 27%)" }} />
@@ -5002,8 +5020,10 @@ function Garden({
       )}
 
       {/* weather layer: rain streaks / snow fall over the painting, and
-          ripples on the pond while it rains */}
-      {world.weather === "rain" && (
+          ripples on the pond while it rains. A blizzard replaces both
+          (its own layer blows in front of the residents, below) — the
+          storm is what the eye should read, whatever the sky roll says. */}
+      {world.weather === "rain" && !blizzard && (
         <div className="pointer-events-none absolute inset-0 z-[5]" aria-hidden>
           <div className="absolute inset-0 bg-slate-500/10" />
           {Array.from({ length: 16 }, (_, i) => (
@@ -5026,7 +5046,7 @@ function Garden({
           )}
         </div>
       )}
-      {world.weather === "snow" && (
+      {world.weather === "snow" && !blizzard && (
         <div className="pointer-events-none absolute inset-0 z-[5]" aria-hidden>
           <div className="absolute inset-0 bg-white/10" />
           {Array.from({ length: 18 }, (_, i) => (
@@ -5051,7 +5071,7 @@ function Garden({
       {/* puddles left behind by the rain: soft sky-sheen patches lying
           flat on the stone path and plaza, with a sparkle or two —
           wet ground, not shapes */}
-      {world.puddle && !night && (
+      {world.puddle && !night && !blizzard && (
         <div className="pointer-events-none absolute inset-0 z-[4]" aria-hidden>
           <div className="absolute rounded-[50%] blur-[3px]" style={{ left: "39%", top: "76%", width: "16%", height: "5%", background: "radial-gradient(ellipse at center, rgba(216, 236, 248, 0.55), rgba(165, 200, 228, 0.20) 65%, transparent 75%)" }} />
           <div className="absolute rounded-[50%] blur-[3px]" style={{ left: "27%", top: "68%", width: "11%", height: "3.8%", background: "radial-gradient(ellipse at center, rgba(216, 236, 248, 0.45), rgba(165, 200, 228, 0.16) 65%, transparent 75%)" }} />
@@ -5094,7 +5114,7 @@ function Garden({
       {/* a small garden creature visiting (butterfly / bird / pond frog;
           on a seaside land: gull / hermit crab / crab) */}
       {world.creature && (() => {
-        const meta = { butterfly: { emoji: "🦋", spot: "flowers", name: "ちょうちょ" }, bird: { emoji: "🐦", spot: "tree", name: "小鳥" }, frog: { emoji: "🐸", spot: "pondside", name: "カエル" }, gull: { emoji: "🕊️", spot: "tree", name: "カモメ" }, hermit: { emoji: "🐚", spot: "pondside", name: "ヤドカリ" }, crab: { emoji: "🦀", spot: "pondside", name: "カニ" }, fennec: { emoji: "🦊", spot: "tree", name: "フェネック" }, lizard: { emoji: "🦎", spot: "pondside", name: "砂トカゲ" }, sandbird: { emoji: "🐦", spot: "tree", name: "砂漠の小鳥" } }[world.creature.kind];
+        const meta = { butterfly: { emoji: "🦋", spot: "flowers", name: "ちょうちょ" }, bird: { emoji: "🐦", spot: "tree", name: "小鳥" }, frog: { emoji: "🐸", spot: "pondside", name: "カエル" }, gull: { emoji: "🕊️", spot: "tree", name: "カモメ" }, hermit: { emoji: "🐚", spot: "pondside", name: "ヤドカリ" }, crab: { emoji: "🦀", spot: "pondside", name: "カニ" }, fennec: { emoji: "🦊", spot: "tree", name: "フェネック" }, lizard: { emoji: "🦎", spot: "pondside", name: "砂トカゲ" }, sandbird: { emoji: "🐦", spot: "tree", name: "砂漠の小鳥" }, snowrabbit: { emoji: "🐇", spot: "tree", name: "雪うさぎ" }, shimaenaga: { emoji: "🐦", spot: "tree", name: "シマエナガ" }, snowfox: { emoji: "🦊", spot: "pondside", name: "雪キツネ" } }[world.creature.kind];
         const s = SP[meta.spot] ?? SP.tree as { x: number; y: number };
         return (
           <div
@@ -5199,31 +5219,32 @@ function Garden({
         const c = CHAR[r.id];
         if (!c) return null;
         if (hiddenIdsEff.includes(r.id)) return null;
-        const sleeping = r.state === "asleep";
-        const nappingNow = world.napping.includes(r.id);
+        const frozenNow = !!r.frozen;
+        const sleeping = r.state === "asleep" && !frozenNow;
+        const nappingNow = world.napping.includes(r.id) && !frozenNow;
         const resting = sleeping || nappingNow;
         const downNow = world.collapsed.some((c) => c.id === r.id);
-        const cryingNow = world.crying.find((c) => c.id === r.id);
+        const cryingNow = frozenNow ? undefined : world.crying.find((c) => c.id === r.id);
         const pos = posMap[r.id] ?? { x: 50, y: 52 };
-        const fxS = fx[r.id];
-        const propV = propView[r.id];
+        const fxS = frozenNow ? undefined : fx[r.id];
+        const propV = frozenNow ? undefined : propView[r.id];
         const isHeldNow = held?.id === r.id;
         // A fresh touch reaction bubble wins over the event bubble;
         // a crying resident's bubble is their wail, for as long as
-        // the fit lasts.
-        const touchB = touchBubble?.id === r.id ? touchBubble : null;
-        const isBubble = !!touchB || !!cryingNow || bubble?.speaker === r.id;
+        // the fit lasts. A frozen resident never speaks.
+        const touchB = touchBubble?.id === r.id && (!frozenNow || touchBubble.text === "…。") ? touchBubble : null;
+        const isBubble = !!touchB || (bubble?.speaker === r.id && (!frozenNow || bubble.text === "…。")) || (!frozenNow && !!cryingNow);
         const bubbleText = touchB ? touchB.text : cryingNow ? cryingNow.line : bubble?.text;
-        const isMoving = !resting && !!moving[r.id];
+        const isMoving = !resting && !frozenNow && !!moving[r.id];
         const bubbleBelow = pos.y < 50;
-        const isRider = !!stacks[r.id];
+        const isRider = !!stacks[r.id] && !frozenNow;
         const isCarried = !!carryLift[r.id];
         const hidingNow =
-          !!hideEvent && hideEvent.participants.includes(r.id) && r.id !== seekerId && !foundIds.includes(r.id);
-        const fishingNow = liveEvent?.kind === "fishing" && liveEvent.participants.includes(r.id);
-        const buildingNow = liveEvent?.kind === "building" && liveEvent.participants.includes(r.id);
+          !frozenNow && !!hideEvent && hideEvent.participants.includes(r.id) && r.id !== seekerId && !foundIds.includes(r.id);
+        const fishingNow = !frozenNow && liveEvent?.kind === "fishing" && liveEvent.participants.includes(r.id);
+        const buildingNow = !frozenNow && liveEvent?.kind === "building" && liveEvent.participants.includes(r.id);
         const umbrellaNow =
-          world.weather === "rain" && !sleeping && (positions[r.id]?.key === "house" || positions[r.id]?.key === "kitchen");
+          !frozenNow && world.weather === "rain" && !sleeping && (positions[r.id]?.key === "house" || positions[r.id]?.key === "kitchen");
         const dState = pixelStateFor(r, {
           sleeping: resting,
           moving: isMoving,
@@ -5273,176 +5294,33 @@ function Garden({
             className={`absolute z-10 touch-none select-none outline-none ${isHeldNow ? "cursor-grabbing" : "cursor-grab"} ${measured ? "" : "w-[9.5%]"}`}
             style={{ ...placedStyle, zIndex: isHeldNow ? 90 : Math.round(pos.y) + (stackLevel[r.id] ?? 0) * 40 + (isCarried ? 45 : 0) + (propV === "balloon" ? 35 : 0) + (isBubble ? 60 : 0) }}
           >
-            {bubblesVisible && isBubble && bubbleText && (touchB || !resting) && (
-              <span key={touchB ? `t-${touchB.key}` : `${liveEvent?.id}-${bubbleText}`} className={`bubble-pop font-display pointer-events-none absolute left-1/2 z-20 w-36 max-w-[70vw] -translate-x-1/2 rounded-2xl bg-white px-2.5 py-1.5 text-left text-[11px] font-bold leading-snug text-[#2b2620] shadow-md ${bubbleBelow ? "top-full mt-[22px]" : "-top-3 -translate-y-full"}`}>
-                {bubbleText}
-                {!bubbleBelow && <span className="absolute left-1/2 top-full -translate-x-1/2 border-x-8 border-t-8 border-x-transparent border-t-white" />}
-              </span>
-            )}
-            {fxS?.hearts && (
-              <>
-                <span className="heart-float pointer-events-none absolute -top-1 left-[12%] z-30 text-[11px]" aria-hidden>💗</span>
-                <span className="heart-float pointer-events-none absolute -top-2 left-[52%] z-30 text-[9px]" style={{ animationDelay: "0.55s" }} aria-hidden>💗</span>
-                <span className="heart-float pointer-events-none absolute -top-1 left-[78%] z-30 text-[10px]" style={{ animationDelay: "1.05s" }} aria-hidden>💗</span>
-              </>
-            )}
-            {fxS?.dizzyStars && (
-              <>
-                <span className="dizzy-star pointer-events-none absolute left-[32%] top-[4%] z-30 text-[10px]" aria-hidden>⭐</span>
-                <span className="dizzy-star pointer-events-none absolute left-[32%] top-[4%] z-30 text-[8px]" style={{ animationDelay: "0.9s" }} aria-hidden>⭐</span>
-              </>
-            )}
-            {fxS?.splash && (
-              <>
-                <span className="heart-float pointer-events-none absolute -top-2 left-[8%] z-30 text-[13px]" aria-hidden>💦</span>
-                <span className="heart-float pointer-events-none absolute -top-3 left-[45%] z-30 text-[11px]" style={{ animationDelay: "0.3s" }} aria-hidden>💦</span>
-                <span className="heart-float pointer-events-none absolute -top-2 left-[76%] z-30 text-[12px]" style={{ animationDelay: "0.6s" }} aria-hidden>💦</span>
-              </>
-            )}
-            {fxS?.dust && (
-              <>
-                <span className="dust-puff pointer-events-none absolute bottom-0 left-[36%] z-30 text-[13px]" style={{ "--dx": "-17px" } as CSSProperties} aria-hidden>💨</span>
-                <span className="dust-puff pointer-events-none absolute bottom-0 left-[58%] z-30 text-[12px]" style={{ "--dx": "16px", animationDelay: "0.05s" } as CSSProperties} aria-hidden>💨</span>
-                <span className="dust-puff pointer-events-none absolute bottom-0 left-[47%] z-30 text-[10px]" style={{ "--dx": "2px", animationDelay: "0.1s" } as CSSProperties} aria-hidden>💨</span>
-              </>
-            )}
-            {fxS?.stars && (
-              <>
-                <span className="crash-star pointer-events-none absolute bottom-[6%] left-1/2 z-30 text-[16px]" style={{ "--bx": "0px", "--by": "-8px" } as CSSProperties} aria-hidden>💥</span>
-                <span className="crash-star pointer-events-none absolute bottom-[6%] left-1/2 z-30 text-[10px]" style={{ "--bx": "-25px", "--by": "-17px", animationDelay: "0.03s" } as CSSProperties} aria-hidden>⭐</span>
-                <span className="crash-star pointer-events-none absolute bottom-[6%] left-1/2 z-30 text-[11px]" style={{ "--bx": "23px", "--by": "-21px", animationDelay: "0.06s" } as CSSProperties} aria-hidden>⭐</span>
-                <span className="crash-star pointer-events-none absolute bottom-[6%] left-1/2 z-30 text-[9px]" style={{ "--bx": "-9px", "--by": "-31px", animationDelay: "0.09s" } as CSSProperties} aria-hidden>⭐</span>
-                <span className="crash-star pointer-events-none absolute bottom-[6%] left-1/2 z-30 text-[9px]" style={{ "--bx": "13px", "--by": "-33px", animationDelay: "0.12s" } as CSSProperties} aria-hidden>⭐</span>
-              </>
-            )}
-            {fxS?.crashText && (
-              <span className="crash-pop font-display pointer-events-none absolute -top-6 left-1/2 z-40 whitespace-nowrap text-[15px] font-black text-[#fff3c4]" style={{ textShadow: "0 0 5px rgba(96,64,0,0.6), 1.5px 1.5px 0 rgba(96,64,0,0.5)" }} aria-hidden>
-                {fxS.crashText}
-              </span>
-            )}
-            {resting && <span className="zzz pointer-events-none absolute -top-2 right-0 z-30 text-sm font-black text-indigo-200" aria-hidden>Zzz</span>}
-            {downNow && (
-              <span className="font-display pointer-events-none absolute -top-4 left-1/2 z-30 -translate-x-1/2 whitespace-nowrap rounded-full bg-[var(--surface)] px-1.5 py-px text-[9px] font-black text-[var(--text)] shadow" role="img" aria-label="気絶して眠っている">
-                きぜつ💤
-              </span>
-            )}
-            {bubblesVisible && sleeping && world.dreaming.includes(r.id) && (
-              <span className="dream-bubble pointer-events-none absolute -top-4 left-0 z-30 text-[15px]" role="img" aria-label="夢を見ている">💭</span>
-            )}
-            {bubblesVisible && sleeping && (world.pillowGifts[r.id]?.length ?? 0) > 0 && (
-              <span className="dream-bubble pointer-events-none absolute -top-4 left-6 z-30 text-[14px]" role="img" aria-label="枕元に贈り物が置いてある（起きたら気づく）">🎁</span>
-            )}
-            {cryingNow && (
-              <span className="dream-bubble pointer-events-none absolute -top-4 left-0 z-30 text-[15px]" role="img" aria-label="大泣きしている">💧</span>
-            )}
-            {/* A cold shows exactly once: the 🤧 suffix on the name
-                tag below (the same family as 💤 / 🦉). There is no
-                floating marker here and the cold status badge is
-                filtered out of the badge row further down — the
-                three together read as the mark doubling up. */}
-            {fishingNow && <span className="pointer-events-none absolute -right-2 top-0 z-30 text-[13px]" aria-hidden>🎣</span>}
-            {buildingNow && <span className="pointer-events-none absolute -right-2 top-0 z-30 text-[13px]" aria-hidden>🔨</span>}
-            {/* debug prop gags: the magnet pins them where they stand;
-                the bucket sits on the head, wobbling as they blunder.
-                The balloons ride inside the floating sprite wrapper
-                below, so they lift with their passenger. */}
-            {propV === "magnet" && <span className="pointer-events-none absolute -right-3 top-1 z-30 text-[16px]" role="img" aria-label="磁石にくっついている">🧲</span>}
-            {propV === "bucket" && (
-              <span className="pointer-events-none absolute left-1/2 top-[1%] z-30 -translate-x-1/2" role="img" aria-label="バケツをかぶっている">
-                <span className="prop-bucket block" style={{ fontSize: Math.max(16, cellW * 0.52) }} aria-hidden>🪣</span>
-              </span>
-            )}
-            {umbrellaNow && <span className="pointer-events-none absolute -top-3 left-1/2 z-30 -translate-x-1/2 text-[13px]" aria-hidden>☂️</span>}
-            {isRider && <span className="pointer-events-none absolute -top-2 left-0 z-30 text-[10px]" aria-hidden>🙌</span>}
-            {/* today's outfit (a judged "wear" gift) + a scarf on
-                snowy days / while あったか lasts. The あったか buff's
-                own badge is the same 🧣, so when the scarf already
-                shows here the badge is skipped — one scarf at the
-                neck, never a matching pair on both shoulders. */}
-            {(() => {
-              const wearing = world.giftFx.wearing[r.id];
-              const warmNow = r.statusFx.some((s) => s.key === "warm");
-              const wearEmoji = wearing
-                ? wearing.includes("帽子") || wearing.includes("ハット")
-                  ? "🎩"
-                  : wearing.includes("マフラー")
-                    ? "🧣"
-                    : wearing.includes("マント")
-                      ? "🧥"
-                      : wearing.includes("リボン")
-                        ? "🎀"
-                        : wearing.includes("眼鏡") || wearing.includes("メガネ")
-                          ? "👓"
-                          : wearing.includes("王冠")
-                            ? "👑"
-                            : "✨"
-                : world.weather === "snow" || warmNow
-                  ? "🧣"
-                  : null;
-              const badges = r.statusFx.filter((s) => s.key !== "cold" && !(s.key === "warm" && wearEmoji === "🧣")).slice(0, 3);
-              return (
-                <>
-                  {wearEmoji ? (
-                    <span className="pointer-events-none absolute -left-2 top-4 z-30 text-[13px]" aria-label={wearing ? `${wearing}を身につけている` : warmNow ? "あったかでマフラー姿" : "寒い日の装い"}>{wearEmoji}</span>
-                  ) : null}
-                  {/* active buff / debuff badges */}
-                  {badges.map((s, i) => (
-                    <span
-                      key={s.key}
-                      className="pointer-events-none absolute z-30 text-[11px]"
-                      style={{ right: -6, top: 16 + i * 15 }}
-                      role="img"
-                      aria-label={`${s.label}（${s.source}）`}
-                    >
-                      {s.emoji}
-                    </span>
-                  ))}
-                </>
-              );
-            })()}
-            {/* soft ground shadow so feet feel planted on the grass */}
-            <span aria-hidden className="absolute bottom-0 left-1/2 h-[7%] w-[68%] -translate-x-1/2 rounded-[50%] bg-black/25 blur-[3px]" />
-            <span
-              className={propV === "balloon" ? "prop-float relative block" : propV === "magnet" ? "prop-shake block" : fxS?.squash ? "crash-squash block" : r.statusFx.some((s) => s.key === "drunk") ? "drunk-sway block" : r.statusFx.some((s) => s.key === "tipsy") ? "tipsy-sway block" : "block"}
-              style={stackSquashY(r.id) < 1 ? { transform: `scaleY(${stackSquashY(r.id)})`, transformOrigin: "50% 100%" } : undefined}
-            >
-            {propV === "balloon" && (
-              <span className="pointer-events-none absolute -top-10 left-1/2 z-30 -translate-x-1/2 whitespace-nowrap" aria-hidden>
-                <span className="text-[15px]">🎈</span><span className="text-[18px]">🎈</span><span className="text-[14px]">🎈</span>
-              </span>
-            )}
-            {(() => {
-              // Size effects change the sprite's display size in
-              // whole cellScale steps only (integer pixels, feet
-              // planted at the same spot).
-              const sf = world.giftFx.sizeFx[r.id];
-              const myScale = Math.max(1, cellScale + (sf === "big" ? 1 : sf === "small" ? -1 : 0));
-              if (myScale === cellScale) {
-                return <PixelSprite charId={r.id} img={c.pixel} fallbackImg={c.img} state={dState} speedScale={dState === "runR" || dState === "runL" ? runScale : 1} cellW={cellW} cellH={cellH} />;
-              }
-              const myCellW = (myScale * 48) / dpr;
-              const myCellH = (myScale * 64) / dpr;
-              return (
-                <span className="absolute" style={{ left: snapPx((cellW - myCellW) / 2), top: snapPx(cellH - myCellH), width: myCellW, height: myCellH }}>
-                  <PixelSprite charId={r.id} img={c.pixel} fallbackImg={c.img} state={dState} speedScale={dState === "runR" || dState === "runL" ? runScale : 1} cellW={myCellW} cellH={myCellH} />
-                </span>
-              );
-            })()}
-            </span>
-            {hidingNow && (
-              <span
-                aria-hidden
-                className="pointer-events-none absolute bottom-0 left-1/2 z-30 -translate-x-1/2 leading-none"
-                style={{ fontSize: Math.max(18, cellW * 0.8) }}
-              >
-                {hideCoverFor(hiderIndex(r.id))}
-              </span>
-            )}
-            {!hidingNow && (
-              <span className="font-display absolute left-1/2 top-full z-10 mt-0.5 -translate-x-1/2 whitespace-nowrap rounded-full px-1.5 py-px text-[10px] font-bold text-white shadow" style={{ background: c.color, ...((tagRowMap[r.id] ?? 0) > 0 ? { marginTop: 2 - (tagRowMap[r.id] ?? 0) * 19 } : {}) }}>
-                {c.name}{resting ? " 💤" : r.state === "nightowl" ? " 🦉" : r.state === "startled" ? " 😳" : ""}{r.cold ? " 🤧" : ""}
-              </span>
-            )}
+            <ResidentFigure
+              r={r}
+              world={world}
+              state={dState}
+              speedScale={dState === "runR" || dState === "runL" ? runScale : 1}
+              cellW={cellW}
+              cellH={cellH}
+              cellScale={cellScale}
+              dpr={dpr}
+              bubbleText={bubblesVisible && isBubble && bubbleText && (touchB || !resting) ? bubbleText : null}
+              bubbleKey={touchB ? `t-${touchB.key}` : `${liveEvent?.id}-${bubbleText}`}
+              bubbleBelow={bubbleBelow}
+              bubblesVisible={bubblesVisible}
+              resting={resting}
+              sleeping={sleeping}
+              downNow={downNow}
+              cryingNow={!!cryingNow}
+              fxS={fxS}
+              propV={propV}
+              stackSquash={stackSquashY(r.id)}
+              fishingNow={fishingNow}
+              buildingNow={buildingNow}
+              umbrellaNow={umbrellaNow}
+              isRider={isRider}
+              hidingCover={hidingNow ? hideCoverFor(hiderIndex(r.id)) : null}
+              tagRow={tagRowMap[r.id] ?? 0}
+            />
           </button>
         );
       })}
@@ -5455,17 +5333,16 @@ function Garden({
           role="img"
           aria-label={`${compMeta.name}が遊びに来ている`}
         >
-          <span aria-hidden className="absolute bottom-0 left-1/2 h-[10%] w-[72%] -translate-x-1/2 rounded-[50%] bg-black/25 blur-[2px]" />
-          <CompanionSprite spriteId={compMeta.spriteId} img={compMeta.img} state={compState} cell={compCell} />
-          <span className="font-display absolute left-1/2 top-full mt-0.5 -translate-x-1/2 whitespace-nowrap rounded-full px-1.5 py-px text-[9px] font-bold text-white shadow" style={{ background: compMeta.color }}>
-            {compMeta.name}
-          </span>
+          <CompanionFigure meta={compMeta} state={compState} cell={compCell} />
         </div>
       )}
 
+      {/* 🌨️ the blizzard, blowing in front of everyone */}
+      {blizzard && <BlizzardLayer className="z-[96]" />}
+
       {/* rainbow after the rain: a pale arc over the garden plus a few
           puddle sparkles, shown on the day the rainbow appeared */}
-      {world.rainbow && !night && (
+      {world.rainbow && !night && !blizzard && (
         <div className="pointer-events-none absolute inset-0 z-[4]" aria-hidden>
           <svg viewBox="0 0 400 170" className="mx-auto w-[72%]" role="presentation">
             <g fill="none" strokeWidth="5" opacity="0.38">
@@ -5527,6 +5404,10 @@ function Garden({
                         ? world.kaitaku.flood
                           ? "💧 泉（砂嵐：水路がないと砂丘の向こうへ行けない）"
                           : "💧 泉（水域の判定）"
+                        : world.kaitaku.theme === "snow"
+                          ? world.kaitaku.flood
+                            ? "♨️ 湯だまり（吹雪：橋がないと雪原の向こうへ行けない）"
+                            : "♨️ 湯だまり（水域の判定）"
                         : world.kaitaku.flood
                           ? "🌊 川（増水中：橋がないと対岸へ渡れない）"
                           : "🌊 川（水域の判定）"
@@ -5639,11 +5520,11 @@ function Garden({
         </div>
       )}
 
-      {/* phase caption */}
-      <div className="absolute bottom-2 left-2 rounded-full bg-black/35 px-2.5 py-1 text-[11px] font-bold text-white backdrop-blur-sm">
+      {/* phase caption (above the blizzard layer, so it stays legible) */}
+      <div className="absolute bottom-2 left-2 z-[98] rounded-full bg-black/35 px-2.5 py-1 text-[11px] font-bold text-white backdrop-blur-sm">
         {night ? "🌙 夜の庭" : evening ? "🌇 夕方の庭" : phase === "morning" ? "🌅 朝の庭" : "☀️ 昼の庭"}
-        {world.weather === "rain" ? " ・ ☔ 雨" : world.weather === "snow" ? " ・ ❄ 雪" : ""}
-        {liveEvent ? ` ・ ${KIND_META[liveEvent.kind]?.label ?? ""}の最中` : ""}
+        {blizzard ? " ・ 🌨️ 吹雪" : world.weather === "rain" ? " ・ ☔ 雨" : world.weather === "snow" ? " ・ ❄ 雪" : ""}
+        {liveEvent && !(blizzard && liveEvent.kind === "rainbow") ? ` ・ ${KIND_META[liveEvent.kind]?.label ?? ""}の最中` : ""}
         {" ・ "}明日は{world.forecast === "rain" ? "☔" : world.forecast === "snow" ? "❄" : "☀"}
       </div>
     </section>
@@ -5657,7 +5538,7 @@ function Garden({
 // 「デバッグ操作」 entry (kind "debug"), so a debug-made change can
 // never be mistaken for a natural event later. There is deliberately
 // no way to delete the diary itself from here.
-type ForceKind = "conversation" | "cooking" | "fight" | "reconcile" | "party" | "fishing" | "hideandseek" | "tag" | "snowman" | "farm" | "building" | "companion" | "nap" | "puddle" | "waterplay" | "shootingstar" | "pickup" | "peergift" | "traveler" | "shop" | "birthday" | "logging" | "forage" | "cave" | "smithing" | "preserve" | "boar" | "meal" | "hut" | "craft" | "weave" | "spin" | "brew" | "cheers" | "explore" | "fortune";
+type ForceKind = "sheep" | "merchant" | "hunt" | "equipment" | "freeze" | "conversation" | "cooking" | "fight" | "reconcile" | "party" | "fishing" | "hideandseek" | "tag" | "snowman" | "farm" | "building" | "companion" | "nap" | "puddle" | "waterplay" | "shootingstar" | "pickup" | "peergift" | "traveler" | "shop" | "birthday" | "logging" | "forage" | "cave" | "smithing" | "preserve" | "boar" | "meal" | "hut" | "craft" | "weave" | "spin" | "brew" | "cheers" | "explore" | "fortune";
 const FORCE_EVENTS: { kind: ForceKind; label: string }[] = [
   { kind: "conversation", label: "日常会話" },
   { kind: "cooking", label: "自炊" },
@@ -5696,6 +5577,11 @@ const FORCE_EVENTS: { kind: ForceKind; label: string }[] = [
   { kind: "cheers", label: "🍻 乾杯（夕方・飲み物があれば）" },
   { kind: "explore", label: "🧭 みとらの探検" },
   { kind: "fortune", label: "🔮 ノクスの占い（引き直し）" },
+  { kind: "sheep", label: "🐑 羊毛あつめ" },
+  { kind: "merchant", label: "🧳 行商人と物々交換" },
+  { kind: "hunt", label: "🏹 狩り（雪うさぎ・鹿・イノシシ・クマ）" },
+  { kind: "equipment", label: "🧰 装備づくり（腕・帽子）" },
+  { kind: "freeze", label: "🧊 氷漬けにする" },
 ];
 const DBG_STATUS_FX: { key: "focus" | "inspiration" | "warm" | "refreshed" | "fragrant" | "tipsy" | "drunk" | "sleepy" | "tummy" | "sulky" | "crash" | "chilly"; label: string; emoji: string }[] = [
   { key: "focus", label: "集中", emoji: "🎯" },
@@ -5981,6 +5867,29 @@ function DebugPanel({
   const btnActive = "rounded-full border border-amber-600 bg-amber-400 px-3 py-1.5 text-[13px] font-bold text-amber-950 disabled:opacity-50";
   const phaseLabel = PHASE_OPTS.find((p) => p.key === data.phase)?.label ?? data.phase;
   const weatherLabel = WEATHER_OPTS.find((w) => w.key === data.weather)?.label ?? data.weather;
+  // 🌨️ Today's blizzard state, named plainly: a natural storm used
+  // to look exactly like "auto, nothing to do" here — the release
+  // button wore the already-selected style while the storm blew on
+  // （せんせい「表示を直して」, 2026-12-14). Each state gets its own
+  // words, and while a natural storm blows the release button is
+  // dressed as the action still to take, not as a settled choice.
+  const blizzardState = data.overrides.blizzardState;
+  const blizzardStatus =
+    blizzardState === "natural"
+      ? "🌨️ いま自然判定で吹雪中だよ（デバッグで有効化したわけじゃないよ）。止めたいときは、下の「🔄 吹雪を自動に戻す（今日の吹雪も止める）」を押してね。"
+      : blizzardState === "forced"
+        ? "🌨️ デバッグで吹雪を有効化中だよ（判定を待たずに、雪山の土地で吹き続けるよ）。"
+        : blizzardState === "calmed"
+          ? "🌤️ 今日の吹雪は止めたよ（明日からまた自動判定になるよ）。"
+          : "いま吹雪は吹いてないよ（自動判定・約3日に1日）。";
+  const blizzardShort =
+    blizzardState === "natural"
+      ? "（🌨️ 自然判定で吹雪中）"
+      : blizzardState === "forced"
+        ? "（🌨️ 吹雪を有効化中）"
+        : blizzardState === "calmed"
+          ? "（🌤️ 今日の吹雪は止めたよ）"
+          : "";
 
   const statRow = (r: Resident) => {
     const c = CHAR[r.id];
@@ -6058,8 +5967,10 @@ function DebugPanel({
         ? "満潮中（橋がないと対岸へ渡れない）"
         : data.kaitaku.theme === "desert"
           ? "砂嵐中（水路がないと砂丘の向こうへ行けない）"
-          : "川が増水中（橋がないと対岸へ渡れない）"
-      : "潮・増水・砂嵐なし（対岸のスポットも通常どおり）"
+          : data.kaitaku.theme === "snow"
+            ? "吹雪中（橋がないと雪原の向こうへ行けない）"
+            : "川が増水中（橋がないと対岸へ渡れない）"
+      : "潮・増水・砂嵐・吹雪なし（対岸のスポットも通常どおり）"
     : null;
   // Anchor diagnostics for the painting on screen: whether its layout
   // was measured on it, and if not, why the last measurement failed
@@ -6147,6 +6058,7 @@ function DebugPanel({
           現在：{phaseLabel}・{weatherLabel}
           {data.overrides.phase ? `（時間帯は${PHASE_OPTS.find((p) => p.key === data.overrides.phase)?.label ?? ""}で上書き中）` : ""}
           {data.overrides.weather ? `（天気は${WEATHER_OPTS.find((w) => w.key === data.overrides.weather)?.label ?? ""}で上書き中）` : ""}
+          {blizzardShort}
           {ffActive ? `・⏩ 早送り中（${ffLabel}）` : ""}
         </p>
         {msg && <p className="mt-2 rounded-xl bg-amber-100 px-3 py-2 text-[12px] font-bold text-amber-900 dark:bg-amber-900/40 dark:text-amber-100" role="status">{msg}</p>}
@@ -6230,6 +6142,30 @@ function DebugPanel({
             🔄 自動に戻す
           </button>
         </div>
+        <p className={`mt-2 rounded-xl px-3 py-2 text-[12px] font-bold leading-relaxed ${blizzardState === "natural" ? "bg-sky-100 text-sky-950 dark:bg-sky-900/50 dark:text-sky-50" : "bg-[var(--surface2)]"}`} role="status">
+          {blizzardStatus}
+        </p>
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          <button type="button" disabled={busy} aria-pressed={blizzardState === "forced"} aria-label="吹雪を有効にする"
+            onClick={() => call(async () => await api.debugSetBlizzard({ blizzard: true }), "吹雪を有効にしたよ。雪山の土地で吹雪が吹き続けて、外にいる子の体温が一気に下がるよ。")}
+            className={blizzardState === "forced" ? btnActive : btn}>
+            🌨️ 吹雪を有効にする
+          </button>
+          <button type="button" disabled={busy} aria-pressed={blizzardState === "calmed" || blizzardState === "none"} aria-label="吹雪を自動に戻す"
+            onClick={() => call(async () => await api.debugSetBlizzard({ blizzard: false, localDate: getArgs().localDate }), "吹雪を止めて、自動（約3日に1日の判定）に戻したよ。今日の吹雪はここでおしまい（今日が自然判定の吹雪の日でも止まるよ）。明日からまた自動で判定するよ。")}
+            className={
+              blizzardState === "natural"
+                ? "rounded-full border-2 border-sky-700 bg-sky-600 px-3 py-1.5 text-[13px] font-black text-white shadow disabled:opacity-50"
+                : blizzardState === "forced"
+                  ? btn
+                  : btnActive
+            }>
+            🔄 吹雪を自動に戻す（今日の吹雪も止める）
+          </button>
+        </div>
+        <p className="mt-1.5 text-[12px] leading-relaxed text-[var(--dim)]">
+          吹雪は天気とは別枠で、雪山の土地で約3日に1日吹くよ。有効にすると判定を待たずに吹き続けて、橋がないと雪原の向こうへ行けない代わりに湯だまりの魚が豊漁になる。外にいる子の体温は一気に下がって氷漬けの危険が上がるけど、屋根の下と焚き火のそばは守られるよ。寒くなった子は自分からおうち・洞窟・焚き火・温泉へ避難するよ（夢中で気づかない子や、お昼寝・気絶・お仕事中の子は逃げ遅れて凍ることもある）。「自動に戻す」を押すと、その日の吹雪は自然判定の日でもすぐ止まって、次の日からまた自動判定になるよ。
+        </p>
 
         </DebugSection>
 
@@ -6426,6 +6362,15 @@ function DebugPanel({
           <button type="button" disabled={busy}
             onClick={() => call(async () => await api.debugCreature({ kind: "sandbird", ...getArgs() }), "砂漠の小鳥を呼んだよ。砂漠の土地で、大きなヤシのあたりを見てみて。")}
             className={btn}>🐦 砂漠の小鳥を呼ぶ（砂漠）</button>
+          <button type="button" disabled={busy}
+            onClick={() => call(async () => await api.debugCreature({ kind: "snowrabbit", ...getArgs() }), "雪うさぎを呼んだよ。雪山の土地で、大きな針葉樹のあたりを見てみて。")}
+            className={btn}>🐇 雪うさぎを呼ぶ（雪山）</button>
+          <button type="button" disabled={busy}
+            onClick={() => call(async () => await api.debugCreature({ kind: "shimaenaga", ...getArgs() }), "シマエナガを呼んだよ。雪山の土地で、大きな針葉樹のあたりを見てみて。")}
+            className={btn}>🐦 シマエナガを呼ぶ（雪山）</button>
+          <button type="button" disabled={busy}
+            onClick={() => call(async () => await api.debugCreature({ kind: "snowfox", ...getArgs() }), "雪キツネを呼んだよ。雪山の土地で、湯だまりのほとりを見てみて。")}
+            className={btn}>🦊 雪キツネを呼ぶ（雪山）</button>
         </div>
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
           <span className="text-[12px] font-bold">行事：</span>
@@ -6789,7 +6734,7 @@ function DebugPanel({
         <DebugSection id="kaitaku" title="🏕️ 開拓">
         <p className="mt-1 text-[12px] text-[var(--dim)]">
           {data.kaitaku.active
-            ? `開拓${data.kaitaku.day}日目（${data.kaitaku.cycle}つ目の土地・${themeUi(data.kaitaku.theme).name}）・開拓段階 ${data.build.stage}/10・${data.kaitaku.theme === "desert" ? "遺跡" : "洞窟"}は${(data.kaitaku.theme === "desert" ? CAVE_LAYER_UI_DESERT : CAVE_LAYER_UI)[data.kaitaku.caveDepth]}まで`
+            ? `開拓${data.kaitaku.day}日目（${data.kaitaku.cycle}つ目の土地・${themeUi(data.kaitaku.theme).name}）・開拓段階 ${data.build.stage}/10・${data.kaitaku.theme === "desert" ? "遺跡" : data.kaitaku.theme === "snow" ? "氷の洞窟" : "洞窟"}は${(data.kaitaku.theme === "desert" ? CAVE_LAYER_UI_DESERT : data.kaitaku.theme === "snow" ? CAVE_LAYER_UI_SNOW : CAVE_LAYER_UI)[data.kaitaku.caveDepth]}まで`
             : "まだ元の庭で暮らしている（開拓前）。"}
           ・解放フラグ：{data.kaitaku.unlockForce === null ? `自動（${data.kaitaku.naturalUnlocked ? "解放済み" : "未解放"}）` : data.kaitaku.unlockForce ? "強制ON" : "強制OFF"}
         </p>
@@ -6941,9 +6886,11 @@ const TENT_INDOOR_SPOTS: Record<string, { x: number; y: number; label: string }>
 const TENT_INDOOR_SPOT_KEYS = Object.keys(TENT_INDOOR_SPOTS);
 // 開拓編, before the first cloth: the "tent" is a branch-and-leaf
 // lean-to, and its interior is this one painting at every furnishing
-// level. Bag spots hand-measured from the painting (visual grounding:
-// bbox centre x, bbox bottom − 3.5 — the feet-anchor convention),
-// left to right: teal / rust / cream / navy / plum.
+// level (the snow land swaps in a snow-country painting of the same
+// shelter — same composition, so these spots serve both). Bag spots
+// hand-measured from the painting (visual grounding: bbox centre x,
+// bbox bottom − 3.5 — the feet-anchor convention), left to right:
+// teal / rust / cream / navy / plum.
 const LEANTO_BAG_SPOTS: { x: number; y: number }[] = [
   { x: 28, y: 85 }, { x: 41, y: 80 }, { x: 52, y: 76 }, { x: 61, y: 73 }, { x: 69, y: 70 },
 ];
@@ -6957,6 +6904,916 @@ const TENT_BAG_SPOTS_BY_LEVEL: { x: number; y: number }[][] = [
   // level 3 (the finished tent: the bag row sits higher in the frame)
   [{ x: 39, y: 67 }, { x: 48, y: 69 }, { x: 58, y: 70 }, { x: 66, y: 72 }, { x: 76, y: 73 }],
 ];
+
+// ------------------------------------------------- 探検の場面
+// 探検中の様子が見れる場面: 洞窟の中（ランタンの明かり、氷の結晶、
+// 誰がどの層にいて何を見つけたか）、探検先の野原、温泉、狩りの
+// 雪原。参加者は expeditionAway（庭から消えている子とちょうど
+// 同じ顔ぶれ）から読み、温泉だけは庭の湯だまりの続きとして直近の
+// できごとから読む。いなければ場所そのものと到達した層を正直に
+// 見せる。
+//
+// キャラのシステムは庭とまったく同じもの（scene-system.ts、
+// せんせい 2026-12-14「洞窟のなかのキャラ表示システムは庭と
+// 同じでいいよ」「洞窟だけ別システムで動いてるよね？重い」
+// 「洞窟のなかでもつまめるようにしたい」): 同じ計測・同じ大きさ・
+// デバイスピクセルに吸着した配置・同じステップ式グライド駆動・
+// 同じふれあいジェスチャ（つつく・なでる・くすぐる・抱っこ・
+// つまんで持ち上げる・振り回す・落とす）。洞窟だけのものは
+// 背景絵とオブジェクトとランタンの明かりと「掘ってる」等の
+// 行動ピル、そして「次にどこへ行って何をするか」を決める計画係
+// （expedition-stage.ts）だけ。以前の110msごとに場面全体を
+// 再描画する専用タイマーは無い: 動いていない場面は再描画されず、
+// 歩いている間も吸着ピクセルが変わったフレームだけ描き直す。
+
+// The ice-cave painting as its own memoized layer （せんせい
+// 「なんか洞窟の描画が重い気がする」, 2026-12-14): its own
+// compositor layer keeps the decoded painting rasterized once
+// instead of repainting under every moving sprite. The asset
+// itself is sized for the scene (1280px wide for a ≤736px-wide
+// stage), not the 1920px original.
+const CaveBackdrop = memo(function CaveBackdrop() {
+  return (
+    <img
+      src={caveIceBg}
+      alt=""
+      aria-hidden
+      draggable={false}
+      decoding="async"
+      width={1280}
+      height={853}
+      className="pointer-events-none absolute inset-0 h-full w-full object-cover"
+      style={{ transform: "translateZ(0)" }}
+    />
+  );
+});
+
+// The map's objects, memoized: while the party walks (the glide
+// re-renders the scene on snapped-pixel changes, exactly as in the
+// garden) this layer only repaints when an object's busy/targeted
+// state actually flips.
+const ExpeditionObjects = memo(function ExpeditionObjects({
+  objects,
+  busyKeys,
+  targetedKeys,
+  dark,
+  partyEmpty,
+}: {
+  objects: ExpObject[];
+  busyKeys: string;
+  targetedKeys: string;
+  dark: boolean;
+  partyEmpty: boolean;
+}) {
+  const busy = new Set(busyKeys ? busyKeys.split(",") : []);
+  const targeted = new Set(targetedKeys ? targetedKeys.split(",") : []);
+  return (
+    <>
+      {objects.map((o) => {
+        const isBusy = busy.has(o.key);
+        const isTargeted = targeted.has(o.key);
+        return (
+          <span
+            key={o.key}
+            aria-hidden
+            className={`absolute flex -translate-x-1/2 -translate-y-full flex-col items-center ${partyEmpty ? "opacity-55" : ""}`}
+            style={{ left: `${o.x}%`, top: `${o.y}%`, zIndex: Math.round(o.y) }}
+          >
+            {isBusy && <span className="sparkle-item text-[15px] leading-none">✨</span>}
+            <span
+              className="leading-none drop-shadow"
+              style={{ fontSize: o.size, transform: isBusy ? "scale(1.12)" : undefined, transition: "transform 200ms" }}
+            >
+              {o.emoji}
+            </span>
+            <span
+              className={`font-display mt-0.5 whitespace-nowrap rounded-full px-1.5 py-px text-[9px] font-black leading-tight ${
+                isBusy
+                  ? "bg-amber-300 text-amber-950"
+                  : dark
+                    ? "bg-black/45 text-sky-100"
+                    : "bg-white/75 text-[var(--text)]"
+              } ${isTargeted && !isBusy ? "opacity-90" : ""}`}
+            >
+              {o.label}
+            </span>
+          </span>
+        );
+      })}
+    </>
+  );
+});
+
+// The words under the map (frozen notice, narration, the party's
+// lines), memoized for the same reason as the objects layer.
+const ExpeditionFooter = memo(function ExpeditionFooter({
+  frozenNames,
+  narration,
+  lines,
+  dark,
+  bottomPanel,
+}: {
+  frozenNames: string;
+  narration: string;
+  lines: { speaker: string; text: string }[];
+  dark: boolean;
+  bottomPanel: string;
+}) {
+  return (
+    <>
+      {frozenNames && (
+        <p role="status" className={`relative z-10 text-[12px] font-black ${bottomPanel} ${dark ? "text-sky-100" : "text-sky-900"}`}>
+          🧊 {frozenNames}が氷漬け。仲間が運んで、焚き火・温泉・おうちで溶かしてくれるよ。せんせいが焚き火で炙ると早く溶けるよ。
+        </p>
+      )}
+      {narration && (
+        <p className={`relative z-10 text-[12px] leading-relaxed ${bottomPanel} ${dark ? "text-sky-50" : "text-[var(--text)]"}`}>{narration}</p>
+      )}
+      {/* The party's own words, listed under the map as the record
+          of the exchange; the same lines cycle as speech bubbles
+          over their heads, garden-style. */}
+      {lines.length > 0 && (
+        <div className={`relative z-10 space-y-1 ${bottomPanel}`}>
+          {lines.map((l, i) => (
+            <p key={i} className={`text-[12px] leading-relaxed ${dark ? "text-sky-50" : "text-[var(--text)]"}`}>
+              <span className={`font-black ${dark ? "text-amber-200" : ""}`} style={dark ? undefined : { color: CHAR[l.speaker]?.ink }}>{CHAR[l.speaker]?.name ?? l.speaker}</span>
+              <span className="ml-1.5">「{l.text}」</span>
+            </p>
+          ))}
+        </div>
+      )}
+    </>
+  );
+});
+
+function ExpeditionScene({
+  world,
+  selected,
+  onSelect,
+  onTouch,
+  touchLine,
+  bubblesVisible,
+}: {
+  world: World;
+  selected: string;
+  onSelect: (id: string) => void;
+  onTouch: (id: string, kind: TouchKind, nearId?: string) => void;
+  touchLine: { speaker: string; text: string; key: number } | null;
+  bubblesVisible: boolean;
+}) {
+  // The map is measured and the residents sized exactly as in the
+  // garden (useSceneMeasure): one shared cell, whole device pixels,
+  // no depth scaling.
+  const { ref: mapRef, size, measured, dpr, snapPx, cellScale, cellW, cellH, anchorH } =
+    useSceneMeasure<HTMLDivElement>();
+  const latest = world.latestSpeech ?? undefined;
+  const live = latest && Date.now() - new Date(latest.created_at).getTime() < 4 * 60_000 ? latest : undefined;
+  // The party is exactly who is away from the garden on an
+  // expedition (work crew still out, or the live expedition event's
+  // participants) — one face in one place. Bathing is the garden's
+  // own onsen, so bathers are read from the live event as before
+  // and stay visible in the garden too.
+  const away = expeditionAway(world);
+  const mode: "cave" | "bath" | "hunt" | "explore" =
+    away.kind === "explore" ? "explore" : away.kind === "hunt" ? "hunt" : away.kind === "cave" || away.kind === "shelter" ? "cave" : live?.kind === "bath" ? "bath" : "cave";
+  // 寒さからの自発的避難: the cave is also where residents wait out
+  // the cold / the blizzard — when the only ones here are sheltering,
+  // the scene says so instead of calling it an expedition.
+  const shelterOnly = away.kind === "shelter";
+  const participantIds = away.ids.length > 0 ? away.ids : mode === "bath" && live ? live.participants : [];
+  // 氷漬けの子は探検にも温泉にも狩りにも出ていない（運ばれて
+  // 溶かされている最中）。参加者リストに残っていても場面には出さない。
+  const party = world.residents.filter((r) => participantIds.includes(r.id) && !r.frozen);
+  // 探検先の名前: the live event's title carries it （探検（森の奥）：…);
+  // a crew still out has only the job's label until they come back
+  // with the story.
+  const exploreDest =
+    mode === "explore"
+      ? (live?.kind === "explore" ? /探検（(.+?)）/.exec(live.title)?.[1] : undefined) ??
+        (away.working ? world.kaitaku.workJob?.label : undefined) ??
+        "探検"
+      : null;
+  const frozen = world.residents.filter((r) => r.frozen);
+  const theme = world.kaitaku.theme;
+  const caveName = theme === "snow" ? "氷の洞窟" : theme === "desert" ? "遺跡の発掘坑" : theme === "seaside" ? "海食洞窟" : "洞窟";
+  const layers = theme === "snow"
+    ? ["入口", "氷晶の間", "地底温泉の間"]
+    : theme === "desert"
+      ? ["入口の広間", "祭壇の間", "星図の間"]
+      : theme === "seaside"
+        ? ["入口", "鉱脈層", "沖の沈船"]
+        : ["入口", "鉱脈層", "地底湖"];
+  const depth = Math.max(1, Math.min(3, world.kaitaku.caveDepth || 1));
+  const deepest = Math.max(0, Math.min(3, world.kaitaku.deepest || 0));
+  const title = mode === "bath" ? "♨️ 温泉の場面" : mode === "hunt" ? (theme === "snow" ? "🏹 雪原の狩り" : "🏹 狩りの場面") : mode === "explore" ? `🧭 ${exploreDest}の探検` : shelterOnly ? `⛄ ${caveName}に避難中` : `⛏️ ${caveName}の探検`;
+  const bg = mode === "bath"
+    ? "linear-gradient(180deg,#bfe3f2 0%,#e8f6fb 55%,#ffffff 100%)"
+    : mode === "hunt" || mode === "explore"
+      ? theme === "snow"
+        ? "linear-gradient(180deg,#cfe4f7 0%,#eef6fd 60%,#ffffff 100%)"
+        : theme === "desert"
+          ? "linear-gradient(180deg,#f7e3ac 0%,#fbf0d2 60%,#f3dfae 100%)"
+          : "linear-gradient(180deg,#bfe0c8 0%,#eef7e8 65%,#f7f3df 100%)"
+      : "linear-gradient(180deg,#101a33 0%,#1b2a4d 55%,#27406e 100%)";
+  const dark = mode === "cave";
+  // 🧊 The ice cave gets a painted backdrop （せんせい「洞窟の背景も
+  // 直して」「イラストにしよう」, 2026-12-14): a quiet watercolor
+  // cavern — icicles, glowing crystals, one warm lantern — with the
+  // map's objects and the party walking on top of it, the way the
+  // garden's residents walk on its painting. Other lands' caves
+  // keep the plain dark gradient until they get paintings of their
+  // own; an ice cave in the desert would be a lie.
+  const cavePainting = mode === "cave" && theme === "snow";
+  // The painting's floor is bright snow, so the words under the map
+  // sit on a dark panel there instead of bare sky text. No
+  // backdrop-blur: blurring the painting under moving sprites
+  // repaints the whole panel every frame （描画が重い対策） — a
+  // slightly deeper translucent fill reads the same.
+  const bottomPanel = cavePainting ? "mx-3 mb-3 rounded-xl bg-[#0e1a33]/70 px-3 py-2" : "px-3 pb-3";
+  const objects = expeditionObjects(mode, theme, depth);
+  // Carried-in sleepers （気絶・外寝の運搬） lie still on the cave
+  // floor: only the awake party walks the map and interacts. They
+  // can still be pinched up and set back down on the floor, garden
+  // rules — a sleeper stays asleep in the hand, a collapsed
+  // resident is never lifted.
+  const collapsedIds = new Set(world.collapsed.map((c) => c.id));
+  const isDown = (r: (typeof party)[number]) =>
+    collapsedIds.has(r.id) || r.state === "asleep" || world.napping.includes(r.id);
+  const awakeParty = party.filter((r) => !isDown(r));
+  const downParty = party.filter(isDown);
+  const partyKey = `${mode}|${theme}|${depth}|${awakeParty.map((r) => r.id).join(",")}`;
+
+  // ---- the shared scene system, same as the garden ----
+  const worldRef = useRef(world);
+  worldRef.current = world;
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+  const objectsRef = useRef(objects);
+  objectsRef.current = objects;
+  const partyIdsRef = useRef<string[]>([]);
+  partyIdsRef.current = party.map((r) => r.id);
+  const downIdsRef = useRef<string[]>([]);
+  downIdsRef.current = downParty.map((r) => r.id);
+  const geomRef = useRef({ w: 0, h: 0, cellW: 0, cellH: 0, anchorH: 0, snapPx: (v: number) => v });
+  geomRef.current = { w: size.w, h: size.h, cellW, cellH, anchorH, snapPx };
+  const pctToPx = (p: { x: number; y: number }) => {
+    const g = geomRef.current;
+    return {
+      x: g.snapPx((p.x / 100) * g.w - g.cellW / 2),
+      y: g.snapPx((p.y / 100) * g.h - g.anchorH * 0.92),
+    };
+  };
+  const pxToPct = (pt: { x: number; y: number }) => {
+    const g = geomRef.current;
+    return {
+      x: ((pt.x + g.cellW / 2) / Math.max(g.w, 1)) * 100,
+      y: ((pt.y + g.anchorH * 0.92) / Math.max(g.h, 1)) * 100,
+    };
+  };
+  const reducedMotionRef = useRef(false);
+  reducedMotionRef.current =
+    typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  const glide = useSteppedGlide({
+    snapPx,
+    dpr,
+    // Map pace: the planner's %/s walking speed, in px terms.
+    segMs: (distPx) =>
+      Math.max(350, ((distPx / Math.max(size.w, 1)) * 100) / walkSpeedPct(modeRef.current) * 1000),
+  });
+  const { rendered, renderedRef, moving, facing, setFacing } = glide;
+  const glideRef = useRef(glide);
+  glideRef.current = glide;
+
+  // The planner's actors (expedition-stage.ts): phase + destination
+  // per awake resident. Movement itself is the glide driver's; the
+  // actors live in a ref and only phase changes re-render.
+  const actorsRef = useRef<ExpActor[]>([]);
+  const [actorsView, setActorsView] = useState<ExpActor[]>([]);
+  const syncActors = () => setActorsView([...actorsRef.current]);
+  const actorOf = (id: string) => actorsView.find((a) => a.id === id);
+  // Where せんせい set a carried-in sleeper back down (they stay
+  // down-party; the fixed floor spots are the default).
+  const [downPos, setDownPos] = useState<Record<string, { x: number; y: number }>>({});
+  const downSpots = [
+    { x: 36, y: 90 },
+    { x: 52, y: 94 },
+    { x: 68, y: 90 },
+    { x: 44, y: 82 },
+    { x: 60, y: 82 },
+  ];
+  const downSpotOf = (id: string) => {
+    const placed = downPos[id];
+    if (placed) return placed;
+    const i = downParty.findIndex((r) => r.id === id);
+    return i >= 0 ? (downSpots[i % downSpots.length] as { x: number; y: number }) : null;
+  };
+  // A resident whose pointer is down right now: the planner leaves
+  // them alone until the gesture ends, exactly as the garden's
+  // wander scheduler leaves a held resident alone.
+  const grabbingRef = useRef<string | null>(null);
+
+  const startWalk = (a: ExpActor) => {
+    if (reducedMotionRef.current) return;
+    const distPct = Math.hypot(a.tx - a.x, (a.ty - a.y) * 1.6);
+    const durMs = Math.max(350, (distPct / walkSpeedPct(modeRef.current)) * 1000);
+    glideRef.current.glideTo(a.id, pctToPx({ x: a.tx, y: a.ty }), {
+      durMs,
+      onArrive: () => {
+        if (!actorsRef.current.includes(a)) return; // party changed mid-walk
+        if (grabbingRef.current === a.id) return; // the hand owns them now
+        arriveActor(a, modeRef.current, Date.now(), Math.random);
+        syncActors();
+      },
+    });
+  };
+  const startWalkRef = useRef(startWalk);
+  startWalkRef.current = startWalk;
+
+  // Spawn (or respawn) the party when the map or its cast changes.
+  // Reduced-motion viewers get the party posed at their objects,
+  // standing still — pinch still works, they just don't stroll.
+  useEffect(() => {
+    const ids = partyKey.split("|")[3]?.split(",").filter(Boolean) ?? [];
+    const prevIds = actorsRef.current.map((a) => a.id);
+    for (const id of prevIds) {
+      if (!ids.includes(id)) glideRef.current.cancelGlide(id);
+    }
+    if (ids.length === 0) {
+      actorsRef.current = [];
+      syncActors();
+      return;
+    }
+    const spawned = spawnActors(ids, objectsRef.current, modeRef.current, Math.random);
+    actorsRef.current = spawned;
+    if (reducedMotionRef.current) {
+      for (const a of spawned) {
+        if (a.objKey) {
+          a.x = a.tx;
+          a.y = a.ty;
+          a.phase = "act";
+          a.until = Number.POSITIVE_INFINITY;
+        } else {
+          a.phase = "idle";
+          a.until = Number.POSITIVE_INFINITY;
+        }
+        if (geomRef.current.w > 0) glideRef.current.jumpTo(a.id, pctToPx(a));
+      }
+    } else {
+      for (const a of spawned) {
+        if (geomRef.current.w > 0) glideRef.current.jumpTo(a.id, pctToPx(a));
+        startWalkRef.current(a);
+      }
+    }
+    syncActors();
+    // partyKey carries party + map identity; objects/mode read via refs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [partyKey]);
+
+  // The stage was measured (or resized): re-place everyone in the
+  // new px space. Walkers retarget their destination from wherever
+  // they are; everyone else snaps to their spot. A held resident is
+  // the pointer's, never moved here.
+  useEffect(() => {
+    if (!measured) return;
+    for (const a of actorsRef.current) {
+      if (grabbingRef.current === a.id) continue;
+      if (a.phase === "walk" && !reducedMotionRef.current) {
+        // Keep the planner's % position honest for the new duration.
+        const rp = renderedRef.current[a.id];
+        if (rp) {
+          const p = pxToPct(rp);
+          a.x = p.x;
+          a.y = p.y;
+        } else {
+          glideRef.current.jumpTo(a.id, pctToPx(a));
+        }
+        startWalkRef.current(a);
+      } else {
+        glideRef.current.jumpTo(a.id, pctToPx(a));
+      }
+    }
+    for (const id of downIdsRef.current) {
+      if (grabbingRef.current === id) continue;
+      const spot = downSpotOf(id);
+      if (spot) glideRef.current.jumpTo(id, pctToPx(spot));
+    }
+    // size drives this; actor/down state read via refs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [measured, size.w, size.h]);
+
+  // Planner tick: phase expiries only (act / cheer / idle), four
+  // checks a second, re-rendering only when a phase actually
+  // changes. Walking is the glide driver's job, not this timer's —
+  // the old 110 ms whole-scene stepping is gone.
+  useEffect(() => {
+    const iv = setInterval(() => {
+      if (reducedMotionRef.current) return;
+      const now = Date.now();
+      let changed = false;
+      for (const a of actorsRef.current) {
+        if (grabbingRef.current === a.id) continue;
+        if (expireActor(a, actorsRef.current, objectsRef.current, modeRef.current, now, Math.random)) {
+          changed = true;
+          if (a.phase === "walk") startWalkRef.current(a);
+        } else if (a.phase === "walk" && !glideRef.current.animRef.current[a.id]) {
+          // A walk whose glide was cancelled (grabbed, then tapped
+          // and released): set off again.
+          startWalkRef.current(a);
+        }
+      }
+      if (changed) syncActors();
+    }, 250);
+    return () => clearInterval(iv);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const touch = useResidentTouch({
+    stageRef: mapRef,
+    size,
+    cellW,
+    cellH,
+    anchorH,
+    dpr,
+    snapPx,
+    touchLine,
+    acceptTouchSpeaker: (id) => partyIdsRef.current.includes(id),
+    isSleeping: (id) => {
+      const r = worldRef.current.residents.find((x) => x.id === id);
+      return r?.state === "asleep" || worldRef.current.napping.includes(id);
+    },
+    isCollapsed: (id) => worldRef.current.collapsed.some((c) => c.id === id),
+    isFrozen: (id) => !!worldRef.current.residents.find((x) => x.id === id)?.frozen,
+    onSelect,
+    onTouch: (id, kind, nearId) => onTouch(id, kind, nearId),
+    onGrab: (id) => {
+      grabbingRef.current = id;
+      glideRef.current.cancelGlide(id);
+    },
+    onGestureEnd: (id) => {
+      if (grabbingRef.current === id) grabbingRef.current = null;
+    },
+    onHeldDrag: (id, dx) => setFacing((f) => ({ ...f, [id]: dx < 0 ? -1 : 1 })),
+    landingSpot: (id, feetPct) => {
+      // The map floor is continuous (no garden spots): a resident
+      // lands where they were dropped, clamped to the walkable
+      // area. Lifted above the walkable area and released, they
+      // fall back to its edge — that drop is what can crash.
+      // Carried-in sleepers land on the cave floor's front area.
+      const b = downIdsRef.current.includes(id)
+        ? { xMin: 10, xMax: 90, yMin: 74, yMax: 95 }
+        : EXP_BOUNDS[modeRef.current];
+      return {
+        x: Math.max(b.xMin, Math.min(b.xMax, feetPct.x)),
+        y: Math.max(b.yMin, Math.min(b.yMax, feetPct.y)),
+      };
+    },
+    placeAt: (id, spot, { dropPx, spotPx }) => {
+      if (downIdsRef.current.includes(id)) {
+        setDownPos((prev) => ({ ...prev, [id]: { x: spot.x, y: spot.y } }));
+      } else {
+        const a = actorsRef.current.find((x) => x.id === id);
+        if (a) {
+          a.x = spot.x;
+          a.y = spot.y;
+          a.tx = spot.x;
+          a.ty = spot.y;
+          a.phase = "idle";
+          a.pose = modeRef.current === "bath" ? "swimwear" : "idle";
+          a.objKey = null;
+          a.objLabel = "";
+          a.verb = "";
+          a.fx = "";
+          a.until = Date.now() + 900 + Math.random() * 900;
+          syncActors();
+        }
+      }
+      // A gentle set-down lands exactly; a real drop falls there
+      // (beginFall below owns that glide).
+      if (dropPx <= geomRef.current.cellH * 0.45) glideRef.current.jumpTo(id, spotPx);
+    },
+    beginFall: (id, spotPx, dropPx, onLand) =>
+      glideRef.current.glideTo(id, spotPx, { durMs: fallDurMs(dropPx), fall: { onLand } }),
+    setRenderedPos: (id, pt) => glideRef.current.jumpTo(id, pt),
+    nearResident: (id, spot) => {
+      const near = actorsRef.current.find((a) => {
+        if (a.id === id || touch.dizzyNow(a.id)) return false;
+        const r = worldRef.current.residents.find((x) => x.id === a.id);
+        if (!r || r.state === "asleep" || r.frozen) return false;
+        const rp = renderedRef.current[a.id];
+        const p = rp ? pxToPct(rp) : a;
+        return Math.hypot(p.x - spot.x, (p.y - spot.y) * 1.4) <= 15;
+      });
+      return near?.id;
+    },
+    shakeStage: () => {
+      const el = mapRef.current;
+      if (!el) return;
+      if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+      el.animate(
+        [
+          { transform: "translate(0, 0)" },
+          { transform: "translate(-3px, 2px)" },
+          { transform: "translate(3px, -1px)" },
+          { transform: "translate(-2px, 1px)" },
+          { transform: "translate(1px, 0)" },
+          { transform: "translate(0, 0)" },
+        ],
+        { duration: 340, easing: "ease-out" },
+      );
+    },
+  });
+  const { touchBubble, fx, held } = touch;
+
+  // 🌨️ outdoors (explore / hunt / onsen) the blizzard blows here too;
+  // the cave is the shelter from it, so it stays calm inside.
+  const blizzard = isBlizzard(world) && mode !== "cave";
+  // Speech bubbles, garden-style: cycle through the live event's
+  // lines over the speakers' heads (the full exchange also stays
+  // listed under the map). A fresh touch reaction wins, as in the
+  // garden; the 💬 toggle hides both.
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => setTick((v) => v + 1), 4200);
+    return () => clearInterval(t);
+  }, []);
+  const bubble = useMemo(() => {
+    if (!live || live.kind !== mode) return null;
+    const lines = live.lines.filter((l) => l.speaker !== "sensei" && partyIdsRef.current.includes(l.speaker));
+    if (lines.length === 0) return null;
+    return lines[tick % lines.length] ?? null;
+    // partyIdsRef is read for the current party; live/tick drive it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [live, mode, tick]);
+
+  // Current % position of a party member (rendered px when the
+  // glide has placed them, else their planner/floor spot).
+  const pctOf = (id: string, fallback: { x: number; y: number }) => {
+    if (held?.id === id) return pxToPct(held);
+    const rp = rendered[id];
+    return rp && measured ? pxToPct(rp) : fallback;
+  };
+  // Name-tag separation, the garden's shared helper: tags that
+  // would stack stagger upward by row. Positions are the glide's,
+  // so nobody is nudged sideways here (every item is fixed; only
+  // the row output is read). The garden's bottom-row lift exists
+  // for its phase-caption chip, which this scene does not have, so
+  // it is not applied.
+  const tagRowMap: Record<string, number> = {};
+  {
+    const tagItems: TagItem[] = [];
+    for (const r of party) {
+      const a = actorOf(r.id);
+      const fallback = a ? { x: a.x, y: a.y } : downSpotOf(r.id);
+      if (!fallback) continue;
+      const p = pctOf(r.id, fallback);
+      const suffixes =
+        (isDown(r) || r.state === "nightowl" || r.state === "startled" ? 1 : 0) + (r.cold ? 1 : 0);
+      tagItems.push({
+        id: r.id,
+        x: p.x,
+        y: p.y,
+        fixed: true,
+        w: size.w > 0 ? (tagWidthPx(CHAR[r.id]?.name ?? r.id, suffixes) / size.w) * 100 : 16,
+        row: 0,
+      });
+    }
+    separateTagPositions(tagItems, size.h > 0 ? (24 / size.h) * 100 : 9);
+    for (const it of tagItems) {
+      if (it.row > 0) tagRowMap[it.id] = it.row;
+    }
+  }
+  // Placement in the garden's device-pixel space: the held position
+  // at the pointer, else the glide's rendered px (+ touch FX
+  // offsets), else the percentage fallback for one frame before
+  // the first measure — the same ladder the garden uses.
+  const placeStyle = (id: string, pct: { x: number; y: number }, zIndex: number): CSSProperties => {
+    if (held?.id === id) {
+      return { left: held.x, top: held.y, width: cellW, height: cellH, zIndex: 90 };
+    }
+    const rp = rendered[id];
+    if (measured && rp) {
+      const fxS = fx[id];
+      return {
+        left: snapPx(rp.x + (fxS?.dx ?? 0)),
+        top: snapPx(rp.y + (fxS?.dy ?? 0)),
+        width: cellW,
+        height: cellH,
+        zIndex,
+      };
+    }
+    return { left: `${pct.x}%`, top: `${pct.y}%`, transform: "translate(-50%, -92%)", zIndex };
+  };
+  // The visiting companion keeps to its owner's side here too, as
+  // in the garden and indoors.
+  const visitor = world.visitor;
+  const compMeta = visitor ? COMPANION_META[visitor.kind] : undefined;
+  const compOwner = visitor ? party.find((r) => r.id === visitor.ownerId) : undefined;
+  const compActor = compOwner ? actorOf(compOwner.id) : undefined;
+  const compFallback = compOwner
+    ? compActor
+      ? { x: compActor.x, y: compActor.y }
+      : downSpotOf(compOwner.id)
+    : null;
+  const compPct = compOwner && compFallback ? pctOf(compOwner.id, compFallback) : null;
+  const compRp = compOwner ? (held?.id === compOwner.id ? held : rendered[compOwner.id]) : undefined;
+  const compScale = Math.max(1, Math.round(((cellW * 0.62) * dpr) / 32));
+  const compCell = (compScale * 32) / dpr;
+  const compState = !compOwner
+    ? "idle"
+    : isDown(compOwner)
+      ? "sleep"
+      : moving[compOwner.id]
+        ? (facing[compOwner.id] ?? 1) < 0
+          ? "runL"
+          : "runR"
+        : "idle";
+  const busyKeys = actorsView
+    .filter((a) => a.objKey && (a.phase === "act" || a.phase === "cheer"))
+    .map((a) => a.objKey as string)
+    .sort()
+    .join(",");
+  const targetedKeys = actorsView
+    .filter((a) => a.objKey && a.phase === "walk")
+    .map((a) => a.objKey as string)
+    .sort()
+    .join(",");
+  return (
+    <section aria-label={title} className="relative overflow-hidden rounded-2xl border border-[var(--border)] shadow-sm" style={{ background: bg, minHeight: 300 }}>
+      {cavePainting && <CaveBackdrop />}
+      <div className={`relative z-10 flex flex-wrap items-center gap-x-2 gap-y-1 px-3 pt-2.5 ${cavePainting ? "[text-shadow:0_1px_3px_rgba(6,16,38,0.85)]" : ""}`}>
+        <h2 className={`font-display text-[15px] font-black ${dark ? "text-sky-100" : "text-[var(--text)]"}`}>{title}</h2>
+        {mode === "cave" && (
+          <span className={`text-[11px] font-bold ${dark ? "text-sky-200" : "text-[var(--dim)]"}`}>
+            いま行けるのは{layers[depth - 1]}まで{deepest > 0 ? `・到達した最深部は${layers[deepest - 1]}` : "・まだ奥へは行っていない"}
+          </span>
+        )}
+        {live && live.kind === mode && (
+          <span className={`text-[11px] font-bold ${dark ? "text-amber-200" : "text-[var(--dim)]"}`}>{live.title}</span>
+        )}
+        {blizzard && (
+          <span className="rounded-full bg-sky-900/70 px-2 py-0.5 text-[11px] font-bold text-white">🌨️ 吹雪中</span>
+        )}
+        {away.sheltering.length > 0 && (
+          <span className={`text-[11px] font-bold ${dark ? "text-amber-200" : "text-[var(--dim)]"}`}>
+            {away.sheltering.map((id) => CHAR[id]?.name ?? id).join("と")}が寒さを避けて{caveName}に避難中（{downParty.length > 0 ? "運ばれてきた子は風の当たらない場所で眠ってるよ" : "体が温まったら庭に戻るよ"}）
+          </span>
+        )}
+        {away.working && away.dueAt != null && party.length > 0 && (
+          <span className={`text-[11px] font-bold ${dark ? "text-amber-200" : "text-[var(--dim)]"}`}>
+            {party.map((r) => CHAR[r.id]?.name ?? r.id).join("と")}が{expeditionLabel(away.kind)}（庭にはいないよ・帰ってくるのはあと約{Math.max(1, Math.ceil((away.dueAt - Date.now()) / 60000))}分）
+          </span>
+        )}
+      </div>
+      {blizzard && <BlizzardLayer className="z-[60]" />}
+      {/* ambient scenery (the interactable objects themselves are
+          drawn on the map below, with labels) */}
+      <div aria-hidden className="pointer-events-none absolute inset-0">
+        {mode === "cave" && !cavePainting && (
+          <>
+            <span className="absolute left-[38%] top-[16%] text-xl opacity-70">✨</span>
+            <span className="absolute right-[30%] top-[20%] text-lg opacity-50">✨</span>
+            <span className="absolute bottom-0 left-0 right-0 h-[18%]" style={{ background: "linear-gradient(180deg,transparent,rgba(140,190,240,.35))" }} />
+          </>
+        )}
+        {mode === "bath" && (
+          <>
+            <span className="absolute left-[10%] top-[24%] text-2xl opacity-80">♨️</span>
+            <span className="absolute right-[14%] top-[20%] text-2xl opacity-70">♨️</span>
+            <span className="absolute bottom-[4%] left-[6%] right-[6%] h-[52%] rounded-[50%]" style={{ background: "radial-gradient(ellipse at center,rgba(140,220,240,.95),rgba(90,180,220,.75) 70%,transparent)" }} />
+          </>
+        )}
+        {mode === "explore" && (
+          <>
+            <span className="absolute right-[6%] top-[14%] text-2xl opacity-70">{theme === "snow" ? "🏔️" : theme === "seaside" ? "🌊" : theme === "desert" ? "🏜️" : "⛰️"}</span>
+            <span className="absolute left-[42%] top-[12%] text-xl opacity-60">🧭</span>
+          </>
+        )}
+        {mode === "hunt" && (
+          <span className="absolute left-[44%] top-[12%] text-xl opacity-60">{theme === "snow" ? "🏔️" : "⛰️"}</span>
+        )}
+      </div>
+      {/* 探検マップ: objects stand on the map with labels; the party
+          walks between them and interacts (dig / inspect / peek…),
+          and every resident can be pinched up and carried around
+          the map — the garden's system, whole. */}
+      <div ref={mapRef} className="relative z-10 mx-1 h-[300px] sm:h-[340px]" role="group" aria-label={`${title}のマップ`}>
+        <ExpeditionObjects
+          objects={objects}
+          busyKeys={busyKeys}
+          targetedKeys={targetedKeys}
+          dark={dark}
+          partyEmpty={party.length === 0}
+        />
+        {downParty.map((r) => {
+          // Carried in asleep / collapsed: lying still on the cave
+          // floor, out of the wind — no walking, no interacting.
+          // The figure and the hand are the garden's: Zzz, the
+          // きぜつ💤 pill, dream marks, the coloured name tag, and
+          // pinch-lift for a sleeper (never for the collapsed).
+          const c = CHAR[r.id];
+          const p = downSpotOf(r.id) as { x: number; y: number };
+          const down = collapsedIds.has(r.id);
+          const label = down ? "気絶して眠ってる・そっと触れる" : "洞窟で寝てる・つまんで持ち上げられる";
+          const touchB = touchBubble?.id === r.id ? touchBubble : null;
+          const pct = pctOf(r.id, p);
+          return (
+            <button
+              key={r.id}
+              type="button"
+              onClick={() => onSelect(r.id)}
+              onPointerDown={touch.onSpriteDown(r.id)}
+              onPointerMove={touch.onSpriteMove(r.id)}
+              onPointerUp={(e) => touch.endGesture(r.id)(e)}
+              onPointerCancel={(e) => touch.endGesture(r.id)(e, true)}
+              aria-label={`${c?.name ?? r.id}を選ぶ（${label}）`}
+              aria-pressed={selected === r.id}
+              className={`absolute touch-none select-none outline-none ${held?.id === r.id ? "cursor-grabbing" : "cursor-grab"} ${measured ? "" : "w-[9.5%]"}`}
+              style={placeStyle(r.id, p, Math.round(pct.y) + (touchB ? 60 : 0))}
+            >
+              <ResidentFigure
+                r={r}
+                world={world}
+                state={pixelStateFor(r, {
+                  sleeping: true,
+                  moving: false,
+                  facing: facing[r.id] ?? 1,
+                  eventKind: null,
+                  isParticipant: false,
+                  isSpeaker: false,
+                  idx: world.residents.indexOf(r),
+                  collapsed: down,
+                  groundSleep: true,
+                  fxPose: fx[r.id]?.pose,
+                })}
+                speedScale={1}
+                cellW={cellW}
+                cellH={cellH}
+                cellScale={cellScale}
+                dpr={dpr}
+                bubbleText={bubblesVisible && touchB ? touchB.text : null}
+                bubbleKey={touchB ? `t-${touchB.key}` : undefined}
+                bubbleBelow={pct.y < 50}
+                bubblesVisible={bubblesVisible}
+                resting
+                sleeping={r.state === "asleep"}
+                downNow={down}
+                fxS={fx[r.id]}
+                tagRow={tagRowMap[r.id] ?? 0}
+              />
+            </button>
+          );
+        })}
+        {awakeParty.map((r) => {
+          const c = CHAR[r.id];
+          const a: ExpActor = actorOf(r.id) ?? {
+            id: r.id, x: 50, y: 80, tx: 50, ty: 80, phase: "idle", until: 0,
+            objKey: null, pose: "idle", fx: "", verb: "", objLabel: "",
+          };
+          const acting = a.phase === "act" || a.phase === "cheer";
+          const actionText = acting
+            ? `${a.objLabel}を${a.verb}`
+            : a.phase === "walk"
+              ? a.objLabel
+                ? `${a.objLabel}へ向かってる`
+                : "歩き回ってる"
+              : "様子を見てる";
+          const cryingNow = world.crying.find((cc) => cc.id === r.id);
+          const touchB = touchBubble?.id === r.id ? touchBubble : null;
+          const isBubble = !!touchB || bubble?.speaker === r.id || !!cryingNow;
+          const bubbleText = touchB ? touchB.text : cryingNow ? cryingNow.line : bubble?.text;
+          const showBubble = bubblesVisible && isBubble && bubbleText ? bubbleText : null;
+          const pct = pctOf(r.id, a);
+          const isMoving = !!moving[r.id] && held?.id !== r.id;
+          // Poses: a touch FX pose wins (held / dizzy / happy…),
+          // then the map's walking and interacting; standing idle
+          // between objects, the resident wears the garden's
+          // resting face (chilled / sulk / happy / reading…), and
+          // speaks with the speak pose while their bubble is up.
+          const state =
+            fx[r.id]?.pose ??
+            (cryingNow && a.phase !== "walk"
+              ? "cry"
+              : a.phase === "idle" && mode !== "bath"
+                ? showBubble
+                  ? "speak"
+                  : pixelStateFor(r, {
+                      sleeping: false,
+                      moving: false,
+                      facing: facing[r.id] ?? 1,
+                      eventKind: null,
+                      isParticipant: false,
+                      isSpeaker: false,
+                      idx: world.residents.indexOf(r),
+                      reading: world.giftFx.reading.includes(r.id),
+                    })
+                : a.phase === "walk" && mode !== "bath" && isMoving
+                  ? (facing[r.id] ?? 1) < 0
+                    ? "runL"
+                    : "runR"
+                  : actorPose(a, mode));
+          return (
+            <button
+              key={r.id}
+              type="button"
+              onClick={() => onSelect(r.id)}
+              onPointerDown={touch.onSpriteDown(r.id)}
+              onPointerMove={touch.onSpriteMove(r.id)}
+              onPointerUp={(e) => touch.endGesture(r.id)(e)}
+              onPointerCancel={(e) => touch.endGesture(r.id)(e, true)}
+              aria-label={`${c?.name ?? r.id}を選ぶ（${actionText}・つまんで持ち上げられる）`}
+              aria-pressed={selected === r.id}
+              className={`absolute touch-none select-none outline-none ${held?.id === r.id ? "cursor-grabbing" : "cursor-grab"} ${measured ? "" : "w-[9.5%]"}`}
+              style={placeStyle(r.id, a, Math.round(pct.y) + (showBubble ? 60 : 0))}
+            >
+              <ResidentFigure
+                r={r}
+                world={world}
+                state={state}
+                speedScale={isMoving ? 1.6 : 1}
+                cellW={cellW}
+                cellH={cellH}
+                cellScale={cellScale}
+                dpr={dpr}
+                bubbleText={showBubble}
+                bubbleKey={touchB ? `t-${touchB.key}` : `${live?.id}-${bubbleText}`}
+                bubbleBelow={pct.y < 50}
+                bubblesVisible={bubblesVisible}
+                cryingNow={!!cryingNow}
+                fxS={fx[r.id]}
+                tagRow={tagRowMap[r.id] ?? 0}
+                overlay={
+                  <>
+                    {mode === "cave" && r.equipment.arm?.key === "lantern" && (
+                      <span
+                        aria-hidden
+                        className="pointer-events-none absolute left-1/2 top-[45%] -translate-x-1/2 -translate-y-1/2 rounded-full"
+                        style={{
+                          width: cellW * 1.7,
+                          height: cellW * 1.7,
+                          background: "radial-gradient(circle,rgba(255,214,120,.7),transparent 70%)",
+                        }}
+                      />
+                    )}
+                    {acting && a.fx && !showBubble && held?.id !== r.id && (
+                      <span
+                        aria-hidden
+                        className={`font-display bubble-pop pointer-events-none absolute -top-6 left-1/2 z-20 -translate-x-1/2 whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-black shadow ${
+                          dark ? "bg-amber-200 text-amber-950" : "bg-white text-[#2b2620]"
+                        }`}
+                      >
+                        {a.fx} {a.verb}
+                      </span>
+                    )}
+                  </>
+                }
+              />
+            </button>
+          );
+        })}
+        {/* the visiting companion, beside its owner's feet */}
+        {compMeta && compOwner && compPct && measured && (
+          <div
+            className="pointer-events-none absolute"
+            style={{
+              left: compRp ? snapPx(compRp.x + cellW * 0.62) : snapPx((compPct.x / 100) * size.w - cellW / 2 + cellW * 0.62),
+              top: compRp ? snapPx(compRp.y + anchorH * 0.92 - compCell) : snapPx((compPct.y / 100) * size.h - compCell),
+              width: compCell,
+              height: compCell,
+              zIndex: Math.round(compPct.y) + 6,
+            }}
+            role="img"
+            aria-label={`${compMeta.name}が遊びに来ている`}
+          >
+            <CompanionFigure meta={compMeta} state={compState} cell={compCell} />
+          </div>
+        )}
+        {party.length === 0 && (
+          <p
+            className={`absolute left-1/2 top-[46%] z-[200] w-[82%] max-w-sm -translate-x-1/2 -translate-y-1/2 rounded-2xl px-4 py-3 text-center text-[13px] font-bold leading-relaxed shadow ${
+              dark ? "bg-black/45 text-sky-100" : "bg-white/85 text-[var(--text)]"
+            }`}
+          >
+            {mode === "cave"
+              ? `いまは誰も${caveName}に入っていないよ。探検が始まると、庭からいなくなって、ランタンの明かりと一緒にここで動き回るよ。${theme === "snow" ? "洞窟は最初から入れて、吹雪の避難所にもなるよ。" : ""}`
+              : mode === "bath"
+                ? "いまは誰も温泉に入っていないよ。浸かっている様子はここで見られるよ。"
+                : mode === "explore"
+                  ? "いまは誰も探検に出ていないよ。出かけた子は庭からいなくなって、ここで動き回るよ。"
+                  : "いまは狩りに出ていないよ。出かけた様子はここで見られるよ。"}
+          </p>
+        )}
+      </div>
+      <ExpeditionFooter
+        frozenNames={frozen.map((r) => CHAR[r.id]?.name ?? r.id).join("と")}
+        narration={live && live.kind === mode ? (live.narration ?? "") : ""}
+        lines={live && live.kind === mode ? live.lines : []}
+        dark={dark}
+        bottomPanel={bottomPanel}
+      />
+    </section>
+  );
+}
 
 function IndoorScene({
   world,
@@ -7001,8 +7858,19 @@ function IndoorScene({
   // is a branch-and-leaf lean-to — its interior is the lean-to
   // painting at every furnishing level (no canvas walls yet), and
   // the scene is labelled 仮小屋. The first cloth turns it into the
-  // canvas tent and the usual level paintings take over.
+  // canvas tent and the usual level paintings take over. On the snow
+  // land the lean-to is conifer boughs under snow, not green leaves
+  // over a grassland floor （せんせい「仮小屋のなか、背景が草原に
+  // なってるよ」, 2026-12-14) — a snow-country painting of the same
+  // shelter, same composition, so the bag spots below still land.
   const leanto = inTent && world.kaitaku.active && world.kaitaku.tentTier === 0;
+  const leantoSnow = leanto && world.kaitaku.theme === "snow";
+  // 雪山と温泉の土地では布テントもおうちも雪国仕様の絵（せんせい
+  // 2026-12-14）。An adopted generated interior painted on an earlier
+  // land is held back by the server on this land (its window still
+  // shows that land's green), so the snow built-ins below are what
+  // actually hang here until a remodel is painted in the snow.
+  const snowLand = world.kaitaku.active && world.kaitaku.theme === "snow";
   const tentSceneLabel = leanto ? "仮小屋の中" : "テントの中";
   // おうちの段階開発: the room is named for the house's current
   // dwelling stage, and its painting never outruns that stage —
@@ -7010,13 +7878,9 @@ function IndoorScene({
   // the (future) grand house's slot has become.
   const houseStageNow = world.kaitaku.house?.stage ?? 0;
   const houseSceneLabel =
-    houseStageNow === 1
-      ? "掘っ立て小屋の中"
-      : houseStageNow === 2
-        ? "しっかりした小屋の中"
-        : houseStageNow >= 3
-          ? "豪華なおうちの中"
-          : "おうちの中";
+    houseStageNow >= 1 && world.kaitaku.house?.stages[houseStageNow - 1]
+      ? `${world.kaitaku.house.stages[houseStageNow - 1]?.name}の中`
+      : "おうちの中";
   const houseSceneEmoji = houseStageNow === 1 ? "🛖" : houseStageNow >= 3 ? "🏡" : "🏠";
   // The room's painting follows its furnishing level; an adopted
   // generated interior for this world wins over the built-in one.
@@ -7031,10 +7895,24 @@ function IndoorScene({
         : world.interiors.houseUrl
       : null;
   const interiorImg = leanto
-    ? leantoInterior
+    ? leantoSnow
+      ? leantoInteriorSnow
+      : leantoInterior
     : (adoptedInteriorUrl ??
-      (inTent ? TENT_INTERIORS[furnishLevel] : HOUSE_INTERIORS[furnishLevel]) ??
-      (inTent ? tentInterior : houseInterior));
+      (snowLand
+        ? inTent
+          ? TENT_INTERIORS_SNOW[furnishLevel]
+          : HOUSE_INTERIORS_SNOW[furnishLevel]
+        : inTent
+          ? TENT_INTERIORS[furnishLevel]
+          : HOUSE_INTERIORS[furnishLevel]) ??
+      (snowLand
+        ? inTent
+          ? tentInteriorSnow3
+          : houseInteriorSnow3
+        : inTent
+          ? tentInterior
+          : houseInterior));
   const loc = inTent ? "tent" : "indoor";
   const SPOTS_FOR = inTent ? TENT_INDOOR_SPOTS : INDOOR_SPOTS;
   const SPOT_KEYS_FOR = inTent ? TENT_INDOOR_SPOT_KEYS : INDOOR_SPOT_KEYS;
@@ -7071,27 +7949,15 @@ function IndoorScene({
   // Crying （大泣き） residents sit where they are: no strolling either.
   const cryingRef = useRef<string[]>([]);
   cryingRef.current = world.crying.map((c) => c.id);
+  // 氷漬け residents thawing under this roof: frozen solid where
+  // they stand — no strolling, no reactions, no speech (the same
+  // rule as the garden). Only せんせい's hand moves them.
+  const frozenRefI = useRef<string[]>([]);
+  frozenRefI.current = world.residents.filter((r) => r.frozen).map((r) => r.id);
+  const isFrozenI = (id: string) => frozenRefI.current.includes(id);
 
-  const sceneRef = useRef<HTMLElement | null>(null);
-  const [size, setSize] = useState({ w: 0, h: 0, dpr: 1 });
-  useEffect(() => {
-    const el = sceneRef.current;
-    if (!el) return;
-    const update = () => {
-      const rect = el.getBoundingClientRect();
-      setSize({ w: rect.width, h: rect.height, dpr: window.devicePixelRatio || 1 });
-    };
-    update();
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-  const measured = size.w > 0;
-  const dpr = size.dpr;
-  const snapPx = (v: number) => Math.round(v * dpr) / dpr;
-  const cellScale = Math.max(1, Math.round(((size.w * 0.095) * dpr) / 48));
-  const cellW = (cellScale * 48) / dpr;
-  const cellH = (cellScale * 64) / dpr;
+  const { ref: sceneRef, size, measured, dpr, snapPx, cellScale, cellW, cellH } =
+    useSceneMeasure<HTMLElement>();
 
   const latest = world.latestSpeech ?? undefined;
   const latestAge = latest ? Date.now() - new Date(latest.created_at).getTime() : Infinity;
@@ -7104,7 +7970,7 @@ function IndoorScene({
   }, []);
   const bubble = useMemo(() => {
     if (!liveEvent) return null;
-    const lines = liveEvent.lines.filter((l) => l.speaker !== "sensei" && indoorIdsRef.current.includes(l.speaker));
+    const lines = liveEvent.lines.filter((l) => l.speaker !== "sensei" && indoorIdsRef.current.includes(l.speaker) && (!frozenRefI.current.includes(l.speaker) || l.text === "…。"));
     if (lines.length === 0) return null;
     return lines[tick % lines.length] ?? null;
   }, [liveEvent, tick]);
@@ -7115,6 +7981,7 @@ function IndoorScene({
   useEffect(() => {
     if (touchLine && touchLine.key !== touchLineKeyRef.current) {
       touchLineKeyRef.current = touchLine.key;
+      if (frozenRefI.current.includes(touchLine.speaker) && touchLine.text !== "…。") return; // 氷漬けの反応は「…。」だけ
       if (touchBubbleTimer.current) clearTimeout(touchBubbleTimer.current);
       setTouchBubble({ id: touchLine.speaker, text: touchLine.text, key: touchLine.key });
       touchBubbleTimer.current = setTimeout(() => setTouchBubble(null), 4200);
@@ -7127,6 +7994,9 @@ function IndoorScene({
   );
   const spotsRef = useRef(spots);
   spotsRef.current = spots;
+  // Where a resident froze mid-glide indoors (% space): they stop
+  // exactly there instead of sliding on to the floor spot.
+  const [frozenPin, setFrozenPin] = useState<Record<string, { x: number; y: number }>>({});
   const movingRef = useRef<Record<string, boolean>>({});
   // Sulk tantrums （大暴れ） indoors: while a rampage runs, the glide
   // driver dashes its resident at several times the stroll pace and
@@ -7153,7 +8023,7 @@ function IndoorScene({
     const schedule = (id: string, delay: number) => {
       const t = setTimeout(() => {
         if (!alive) return;
-        if (!indoorIdsRef.current.includes(id) || nappingRef.current.includes(id) || restingRef.current.includes(id) || collapsedRef.current.includes(id) || cryingRef.current.includes(id) || (rampageInRef.current[id] ?? 0) > Date.now() || (propBusyIRef.current[id] ?? 0) > Date.now()) {
+        if (!indoorIdsRef.current.includes(id) || frozenRefI.current.includes(id) || nappingRef.current.includes(id) || restingRef.current.includes(id) || collapsedRef.current.includes(id) || cryingRef.current.includes(id) || (rampageInRef.current[id] ?? 0) > Date.now() || (propBusyIRef.current[id] ?? 0) > Date.now()) {
           schedule(id, 8000);
           return;
         }
@@ -7182,7 +8052,7 @@ function IndoorScene({
   // neighbouring beds (see sleepChainOrder).
   const bedIndex: Record<string, number> = Object.fromEntries(
     sleepChainOrder(
-      indoor.filter((r) => r.state === "asleep").map((r) => r.id),
+      indoor.filter((r) => r.state === "asleep" && !r.frozen).map((r) => r.id),
       world.affinities,
     ).map((id, i) => [id, i]),
   );
@@ -7191,10 +8061,23 @@ function IndoorScene({
   // the lying-down spots below are dealt by index into this list
   // so two residents never share a rug corner / sleeping bag.
   const downList = indoor
-    .filter((r) => world.napping.includes(r.id) || world.resting.includes(r.id))
+    .filter((r) => !r.frozen && (world.napping.includes(r.id) || world.resting.includes(r.id)))
     .map((r) => r.id);
   world.residents.forEach((r, idx) => {
     if (r.location !== loc) return;
+    if (r.frozen) {
+      // 氷漬け: pinned where they froze (or at their floor spot
+      // when carried in to thaw) — beds, naps, gatherings and
+      // comforting never move them.
+      const pin = frozenPin[r.id];
+      if (pin) {
+        posMap[r.id] = pin;
+        return;
+      }
+      const s = (SPOTS_FOR[spots[r.id] ?? ""] ?? SPOTS_FOR[inTent ? "lantern" : "living"]) as { x: number; y: number };
+      posMap[r.id] = { x: s.x + ((idx * 7) % 5) - 2, y: s.y + ((idx * 3) % 4) };
+      return;
+    }
     const downEntry = world.collapsed.find((c) => c.id === r.id);
     if (downEntry && !downEntry.carriedBy) {
       // Collapsed where they stood in the room: they lie at the spot
@@ -7262,12 +8145,12 @@ function IndoorScene({
     for (const r of indoor) {
       const p = posMap[r.id];
       if (!p) continue;
-      const suffixes = (r.state === "asleep" || r.state === "nightowl" ? 1 : 0) + (r.cold ? 1 : 0);
+      const suffixes = (r.frozen || r.state === "asleep" || r.state === "nightowl" ? 1 : 0) + (!r.frozen && r.cold ? 1 : 0);
       tagItems.push({
         id: r.id,
         x: p.x,
         y: p.y,
-        fixed: r.state === "asleep" || world.napping.includes(r.id) || world.resting.includes(r.id) || world.collapsed.some((c) => c.id === r.id) || world.crying.some((c) => c.id === r.id),
+        fixed: !!r.frozen || r.state === "asleep" || world.napping.includes(r.id) || world.resting.includes(r.id) || world.collapsed.some((c) => c.id === r.id) || world.crying.some((c) => c.id === r.id),
         w: size.w > 0 ? (tagWidthPx(CHAR[r.id]?.name ?? r.id, suffixes) / size.w) * 100 : 16,
         row: 0,
       });
@@ -7481,6 +8364,7 @@ function IndoorScene({
   const gesture = useRef<IndoorGesture | null>(null);
 
   const flashFx = (id: string, pose: string, hearts: boolean, ms: number, dizzyStars = false) => {
+    if (isFrozenI(id)) return;
     setFx((prev) => ({ ...prev, [id]: { pose, hearts, dizzyStars } }));
     if (fxTimers.current[id]) clearTimeout(fxTimers.current[id]);
     fxTimers.current[id] = setTimeout(() => {
@@ -7500,6 +8384,7 @@ function IndoorScene({
   // (stars too) from high up. The caller starts the impact stagger
   // once the crash has played out.
   const crashFx = (id: string, tier: 2 | 3) => {
+    if (isFrozenI(id)) return;
     setFx((prev) => ({
       ...prev,
       [id]: tier === 3
@@ -7517,6 +8402,7 @@ function IndoorScene({
   };
   // Dust only: a sleeping resident thumps down and sleeps on.
   const dustFx = (id: string) => {
+    if (isFrozenI(id)) return;
     setFx((prev) => ({ ...prev, [id]: { dust: true } }));
     if (fxTimers.current[id]) clearTimeout(fxTimers.current[id]);
     fxTimers.current[id] = setTimeout(() => {
@@ -7548,7 +8434,7 @@ function IndoorScene({
     if (!tantrumFx || tantrumFx.key === tantrumKeyRefI.current) return;
     tantrumKeyRefI.current = tantrumFx.key;
     const id = tantrumFx.id;
-    if (!indoorIdsRef.current.includes(id)) return;
+    if (!indoorIdsRef.current.includes(id) || isFrozenI(id)) return;
     if (tantrumFx.kind === "stomp") {
       flashFx(id, "angry", false, 2400);
       return;
@@ -7567,7 +8453,7 @@ function IndoorScene({
     }, 850);
     const dash = () => {
       if ((rampageInRef.current[id] ?? 0) <= Date.now()) return;
-      if (heldRef.current?.id === id || collapsedRef.current.includes(id) || nappingRef.current.includes(id) || restingRef.current.includes(id)) return;
+      if (heldRef.current?.id === id || isFrozenI(id) || collapsedRef.current.includes(id) || nappingRef.current.includes(id) || restingRef.current.includes(id)) return;
       const options = SPOT_KEYS_FOR.filter((k) => k !== spotsRef.current[id]);
       const key = options[Math.floor(Math.random() * options.length)];
       if (key) setSpots((prev) => ({ ...prev, [id]: key }));
@@ -7623,7 +8509,7 @@ function IndoorScene({
     if (!propFx || propFx.key === propKeyRefI.current) return;
     propKeyRefI.current = propFx.key;
     const { id, kind } = propFx;
-    if (!indoorIdsRef.current.includes(id)) return;
+    if (!indoorIdsRef.current.includes(id) || isFrozenI(id)) return;
     endPropFxI(id);
     const timers: ReturnType<typeof setTimeout>[] = [];
     propTimersIRef.current[id] = timers;
@@ -7631,6 +8517,7 @@ function IndoorScene({
       timers.push(setTimeout(fn, ms));
     };
     const randomSpot = () => {
+      if (isFrozenI(id)) return;
       const options = SPOT_KEYS_FOR.filter((k) => k !== spotsRef.current[id]);
       const key = options[Math.floor(Math.random() * options.length)];
       if (key) setSpots((prev) => ({ ...prev, [id]: key }));
@@ -7661,7 +8548,7 @@ function IndoorScene({
       setPropViewI((prev) => ({ ...prev, [id]: "bucket" as PropFxKind }));
       flashFx(id, "surprised", false, 900);
       const bumble = setInterval(() => {
-        if (heldRef.current?.id === id || collapsedRef.current.includes(id)) return;
+        if (heldRef.current?.id === id || isFrozenI(id) || collapsedRef.current.includes(id)) return;
         if (Math.random() < 0.3) {
           dustFx(id);
           return;
@@ -7683,6 +8570,77 @@ function IndoorScene({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
+
+  // 氷漬け transition indoors: the moment a resident freezes, a
+  // glide stops exactly where they stand (pinned in % space),
+  // touch FX / tantrums / prop gags / dizziness end, and a
+  // resident carried in to thaw is settled at the living spot
+  // once (never yanked back after せんせい repositions them).
+  const frozenSigI = world.residents
+    .filter((r) => r.frozen && r.location === loc)
+    .map((r) => `${r.id}:${r.frozen?.spot}:${r.frozen?.untilMs}`)
+    .join("|");
+  const prevFrozenIRef = useRef<string[]>([]);
+  const thawSeenIRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const here = worldRefI.current.residents.filter((r) => r.frozen && r.location === loc);
+    const nowIds = here.map((r) => r.id);
+    const newly = nowIds.filter((id) => !prevFrozenIRef.current.includes(id));
+    const thawed = prevFrozenIRef.current.filter((id) => !nowIds.includes(id));
+    prevFrozenIRef.current = nowIds;
+    if (thawed.length > 0) {
+      setFrozenPin((prev) => {
+        const next = { ...prev };
+        for (const id of thawed) delete next[id];
+        return next;
+      });
+    }
+    for (const r of here) {
+      const key = `${r.id}:${r.frozen?.spot}:${r.frozen?.untilMs}`;
+      if ((r.frozen?.spot === "house" || r.frozen?.spot === "tent") && !thawSeenIRef.current.has(key)) {
+        thawSeenIRef.current.add(key);
+        setSpots((prev) => ({ ...prev, [r.id]: inTent ? "lantern" : "living" }));
+        setFrozenPin((prev) => {
+          if (!(r.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[r.id];
+          return next;
+        });
+      }
+    }
+    for (const id of newly) {
+      delete animRef.current[id];
+      delete fallNextRef.current[id];
+      dizzyUntilRef.current[id] = 0;
+      if ((rampageInRef.current[id] ?? 0) > Date.now()) {
+        delete rampageInRef.current[id];
+        if (rampageInTimersRef.current[id]) clearInterval(rampageInTimersRef.current[id]);
+        if (rampageInStopRef.current[id]) clearTimeout(rampageInStopRef.current[id]);
+        delete rampageInTimersRef.current[id];
+        delete rampageInStopRef.current[id];
+      }
+      endPropFxI(id);
+      setFx((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      setMoving((prev) => (prev[id] ? { ...prev, [id]: false } : prev));
+      const rp = renderedRef.current[id];
+      const thawingHere = here.find((r) => r.id === id)?.frozen?.spot === "house" || here.find((r) => r.id === id)?.frozen?.spot === "tent";
+      if (rp && !thawingHere && size.w > 0 && heldRef.current?.id !== id) {
+        setFrozenPin((prev) => ({
+          ...prev,
+          [id]: {
+            x: ((rp.x + cellW / 2) / Math.max(size.w, 1)) * 100,
+            y: ((rp.y + anchorH * 0.92) / Math.max(size.h, 1)) * 100,
+          },
+        }));
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [frozenSigI]);
 
   const scenePoint = (e: ReactPointerEvent) => {
     const rect = sceneRef.current?.getBoundingClientRect();
@@ -7709,7 +8667,7 @@ function IndoorScene({
       samples: [{ t: performance.now(), x: p.x, y: p.y }],
     };
     gesture.current = g;
-    if (!sleeping) {
+    if (!sleeping && !isFrozenI(id)) {
       g.hugTimer = setTimeout(() => {
         if (gesture.current?.id === id && gesture.current.mode === "undecided" && !gesture.current.moved) {
           gesture.current.hugged = true;
@@ -7742,7 +8700,7 @@ function IndoorScene({
       else g.swing = Math.max(0, g.swing - dtMs * 0.01);
       setHeld({ id, x: snapPx(p.x - g.grabDX), y: snapPx(p.y - g.grabDY) });
       if (Math.abs(dx) > 1) setFacing((f) => ({ ...f, [id]: dx < 0 ? -1 : 1 }));
-      if (g.swing > 100 && !dizzyNowI(id)) {
+      if (g.swing > 100 && !dizzyNowI(id) && !isFrozenI(id)) {
         if (g.liftSleeping) {
           // No mid-air wake: the startled wake + dizzy lands with
           // the landing (or with the throw outside, below).
@@ -7767,11 +8725,12 @@ function IndoorScene({
       g.mode = "lift";
       const rNow = worldRefI.current.residents.find((r) => r.id === id);
       g.liftSleeping =
-        rNow?.state === "asleep" || worldRefI.current.napping.includes(id) || (worldRefI.current.resting ?? []).includes(id);
+        !isFrozenI(id) &&
+        (rNow?.state === "asleep" || worldRefI.current.napping.includes(id) || (worldRefI.current.resting ?? []).includes(id));
       setHeld({ id, x: snapPx(p.x - g.grabDX), y: snapPx(p.y - g.grabDY) });
       if (!g.liftCalled) {
         g.liftCalled = true;
-        onTouch(id, "lift");
+        if (!isFrozenI(id)) onTouch(id, "lift");
       }
       g.lastX = p.x;
       g.lastY = p.y;
@@ -7779,6 +8738,12 @@ function IndoorScene({
       return;
     }
 
+    if (isFrozenI(id)) {
+      g.lastX = p.x;
+      g.lastY = p.y;
+      g.lastMoveT = now;
+      return;
+    }
     const rect = e.currentTarget.getBoundingClientRect();
     const headZone = e.clientY - rect.top < rect.height * 0.42;
     if (Math.abs(dx) >= 3) {
@@ -7849,12 +8814,22 @@ function IndoorScene({
         (feetPct.x < 12 && vx < -0.3) || (feetPct.x > 88 && vx > 0.3) ||
         (feetPct.y < 12 && vy < -0.3) || (feetPct.y > 88 && vy > 0.3);
       if (pastEdge || (speed > 0.85 && nearEdge && outward)) {
-        const hard = speed > 0.9;
+        const hard = speed > 0.9 && !isFrozenI(id);
+        if (isFrozenI(id)) {
+          setFrozenPin((prev) => {
+            if (!(id in prev)) return prev;
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
+        }
         setEjectedIds((prev) => [...prev.filter((x) => x !== id), id]);
         setTimeout(() => {
           setEjectedIds((prev) => prev.filter((x) => x !== id));
         }, 9000);
-        if (g.swingWoke) {
+        if (isFrozenI(id)) {
+          onTouch(id, "landGentle", undefined, { thrownOut: true });
+        } else if (g.swingWoke) {
           onTouch(id, "dizzy", undefined, { thrownOut: true });
         } else if (g.liftSleeping) {
           // Carried out still asleep, never swung: the gentle call
@@ -7881,6 +8856,17 @@ function IndoorScene({
         setRendered((prev) => ({ ...prev, [id]: { x: heldPos.x, y: heldPos.y } }));
       }
       setSpots((prev) => ({ ...prev, [id]: bestKey }));
+      if (isFrozenI(id)) {
+        setFrozenPin((prev) => {
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        const dropFrozen = ((spot.y - feetPct.y) / 100) * size.h;
+        if (dropFrozen > cellH * 0.45) armFall(id, () => {});
+        return;
+      }
       if (g.swingWoke) {
         startDizzyI(id, 7000);
         onTouch(id, "dizzy");
@@ -7937,7 +8923,7 @@ function IndoorScene({
       return;
     }
 
-    if (g.hugged) return;
+    if (g.hugged || isFrozenI(id)) return;
     const quick = Date.now() - g.startAt < 350;
     const pUp = scenePoint(e);
     const travelPx = Math.hypot(pUp.x - g.startX, pUp.y - g.startY);
@@ -7985,18 +8971,20 @@ function IndoorScene({
       {indoor.filter((r) => !ejectedIds.includes(r.id)).map((r) => {
         const c = CHAR[r.id];
         if (!c) return null;
-        const sleeping = r.state === "asleep";
-        const nappingNow = world.napping.includes(r.id) || world.resting.includes(r.id);
+        const frozenNow = !!r.frozen;
+        const sleeping = r.state === "asleep" && !frozenNow;
+        const nappingNow = !frozenNow && (world.napping.includes(r.id) || world.resting.includes(r.id));
         const resting = sleeping || nappingNow;
         const downNow = world.collapsed.some((cc) => cc.id === r.id);
-        const cryingNow = world.crying.find((c) => c.id === r.id);
+        const cryingNow = frozenNow ? undefined : world.crying.find((c) => c.id === r.id);
         const pos = posMap[r.id] ?? { x: 50, y: 80 };
-        const fxS = fx[r.id];
+        const fxS = frozenNow ? undefined : fx[r.id];
+        const propVI = frozenNow ? undefined : propViewI[r.id];
         const isHeldNow = held?.id === r.id;
-        const touchB = touchBubble?.id === r.id ? touchBubble : null;
-        const isBubble = !!touchB || !!cryingNow || bubble?.speaker === r.id;
+        const touchB = touchBubble?.id === r.id && (!frozenNow || touchBubble.text === "…。") ? touchBubble : null;
+        const isBubble = !!touchB || (bubble?.speaker === r.id && (!frozenNow || bubble.text === "…。")) || (!frozenNow && !!cryingNow);
         const bubbleText = touchB ? touchB.text : cryingNow ? cryingNow.line : bubble?.text;
-        const isMoving = !resting && !!moving[r.id];
+        const isMoving = !resting && !frozenNow && !!moving[r.id];
         const dState = pixelStateFor(r, {
           sleeping: resting,
           moving: isMoving,
@@ -8008,7 +8996,7 @@ function IndoorScene({
           idx: world.residents.indexOf(r),
           collapsed: downNow,
           crying: !!cryingNow,
-          fxPose: isHeldNow && !resting ? "held" : fxS?.pose,
+          fxPose: isHeldNow && !resting && !frozenNow ? "held" : fxS?.pose,
           groundSleep: inTent,
           reading: world.giftFx.reading.includes(r.id),
         });
@@ -8033,108 +9021,28 @@ function IndoorScene({
             className={`absolute z-10 touch-none select-none outline-none ${isHeldNow ? "cursor-grabbing" : ""} ${measured ? "" : "w-[9.5%]"}`}
             style={{ ...placedStyle, zIndex: isHeldNow ? 90 : Math.round(pos.y) + (isBubble ? 60 : 0) }}
           >
-            {bubblesVisible && isBubble && bubbleText && (touchB || !resting) && (
-              <span key={touchB ? `t-${touchB.key}` : `${liveEvent?.id}-${bubbleText}`} className="bubble-pop font-display pointer-events-none absolute -top-3 left-1/2 z-20 w-36 max-w-[70vw] -translate-x-1/2 -translate-y-full rounded-2xl bg-white px-2.5 py-1.5 text-left text-[11px] font-bold leading-snug text-[#2b2620] shadow-md">
-                {bubbleText}
-                <span className="absolute left-1/2 top-full -translate-x-1/2 border-x-8 border-t-8 border-x-transparent border-t-white" />
-              </span>
-            )}
-            {fxS?.hearts && (
-              <>
-                <span className="heart-float pointer-events-none absolute -top-1 left-[12%] z-30 text-[11px]" aria-hidden>💗</span>
-                <span className="heart-float pointer-events-none absolute -top-2 left-[52%] z-30 text-[9px]" style={{ animationDelay: "0.55s" }} aria-hidden>💗</span>
-                <span className="heart-float pointer-events-none absolute -top-1 left-[78%] z-30 text-[10px]" style={{ animationDelay: "1.05s" }} aria-hidden>💗</span>
-              </>
-            )}
-            {fxS?.dizzyStars && (
-              <>
-                <span className="dizzy-star pointer-events-none absolute left-[32%] top-[4%] z-30 text-[10px]" aria-hidden>⭐</span>
-                <span className="dizzy-star pointer-events-none absolute left-[32%] top-[4%] z-30 text-[8px]" style={{ animationDelay: "0.9s" }} aria-hidden>⭐</span>
-              </>
-            )}
-            {fxS?.dust && (
-              <>
-                <span className="dust-puff pointer-events-none absolute bottom-0 left-[36%] z-30 text-[13px]" style={{ "--dx": "-17px" } as CSSProperties} aria-hidden>💨</span>
-                <span className="dust-puff pointer-events-none absolute bottom-0 left-[58%] z-30 text-[12px]" style={{ "--dx": "16px", animationDelay: "0.05s" } as CSSProperties} aria-hidden>💨</span>
-                <span className="dust-puff pointer-events-none absolute bottom-0 left-[47%] z-30 text-[10px]" style={{ "--dx": "2px", animationDelay: "0.1s" } as CSSProperties} aria-hidden>💨</span>
-              </>
-            )}
-            {fxS?.stars && (
-              <>
-                <span className="crash-star pointer-events-none absolute bottom-[6%] left-1/2 z-30 text-[16px]" style={{ "--bx": "0px", "--by": "-8px" } as CSSProperties} aria-hidden>💥</span>
-                <span className="crash-star pointer-events-none absolute bottom-[6%] left-1/2 z-30 text-[10px]" style={{ "--bx": "-25px", "--by": "-17px", animationDelay: "0.03s" } as CSSProperties} aria-hidden>⭐</span>
-                <span className="crash-star pointer-events-none absolute bottom-[6%] left-1/2 z-30 text-[11px]" style={{ "--bx": "23px", "--by": "-21px", animationDelay: "0.06s" } as CSSProperties} aria-hidden>⭐</span>
-                <span className="crash-star pointer-events-none absolute bottom-[6%] left-1/2 z-30 text-[9px]" style={{ "--bx": "-9px", "--by": "-31px", animationDelay: "0.09s" } as CSSProperties} aria-hidden>⭐</span>
-                <span className="crash-star pointer-events-none absolute bottom-[6%] left-1/2 z-30 text-[9px]" style={{ "--bx": "13px", "--by": "-33px", animationDelay: "0.12s" } as CSSProperties} aria-hidden>⭐</span>
-              </>
-            )}
-            {fxS?.crashText && (
-              <span className="crash-pop font-display pointer-events-none absolute -top-6 left-1/2 z-40 whitespace-nowrap text-[15px] font-black text-[#fff3c4]" style={{ textShadow: "0 0 5px rgba(96,64,0,0.6), 1.5px 1.5px 0 rgba(96,64,0,0.5)" }} aria-hidden>
-                {fxS.crashText}
-              </span>
-            )}
-            {resting && <span className="zzz pointer-events-none absolute -top-2 right-0 z-30 text-sm font-black text-indigo-200" aria-hidden>Zzz</span>}
-            {downNow && (
-              <span className="font-display pointer-events-none absolute -top-4 left-1/2 z-30 -translate-x-1/2 whitespace-nowrap rounded-full bg-[var(--surface)] px-1.5 py-px text-[9px] font-black text-[var(--text)] shadow" role="img" aria-label="気絶して眠っている">
-                きぜつ💤
-              </span>
-            )}
-            {bubblesVisible && sleeping && world.dreaming.includes(r.id) && (
-              <span className="dream-bubble pointer-events-none absolute -top-4 left-0 z-30 text-[15px]" role="img" aria-label="夢を見ている">💭</span>
-            )}
-            {bubblesVisible && sleeping && (world.pillowGifts[r.id]?.length ?? 0) > 0 && (
-              <span className="dream-bubble pointer-events-none absolute -top-4 left-6 z-30 text-[14px]" role="img" aria-label="枕元に贈り物が置いてある（起きたら気づく）">🎁</span>
-            )}
-            {cryingNow && (
-              <span className="dream-bubble pointer-events-none absolute -top-4 left-0 z-30 text-[15px]" role="img" aria-label="大泣きしている">💧</span>
-            )}
-            {/* No floating 🤧 and no cold badge indoors either:
-                the name tag's 🤧 suffix is the one cold mark. */}
-            {r.statusFx.filter((s) => s.key !== "cold").slice(0, 3).map((s, i) => (
-              <span
-                key={s.key}
-                className="pointer-events-none absolute z-30 text-[11px]"
-                style={{ right: -6, top: 16 + i * 15 }}
-                role="img"
-                aria-label={`${s.label}（${s.source}）`}
-              >
-                {s.emoji}
-              </span>
-            ))}
-            {/* debug prop gags, same as the garden: magnet and
-                bucket overlays here; the balloons ride inside the
-                floating sprite wrapper below. */}
-            {propViewI[r.id] === "magnet" && <span className="pointer-events-none absolute -right-3 top-1 z-30 text-[16px]" role="img" aria-label="磁石にくっついている">🧲</span>}
-            {propViewI[r.id] === "bucket" && (
-              <span className="pointer-events-none absolute left-1/2 top-[1%] z-30 -translate-x-1/2" role="img" aria-label="バケツをかぶっている">
-                <span className="prop-bucket block" style={{ fontSize: Math.max(16, cellW * 0.52) }} aria-hidden>🪣</span>
-              </span>
-            )}
-            <span aria-hidden className="absolute bottom-0 left-1/2 h-[7%] w-[68%] -translate-x-1/2 rounded-[50%] bg-black/25 blur-[3px]" />
-            <span className={propViewI[r.id] === "balloon" ? "prop-float relative block" : propViewI[r.id] === "magnet" ? "prop-shake block" : fxS?.squash ? "crash-squash block" : r.statusFx.some((s) => s.key === "drunk") ? "drunk-sway block" : r.statusFx.some((s) => s.key === "tipsy") ? "tipsy-sway block" : "block"}>
-            {propViewI[r.id] === "balloon" && (
-              <span className="pointer-events-none absolute -top-10 left-1/2 z-30 -translate-x-1/2 whitespace-nowrap" aria-hidden>
-                <span className="text-[15px]">🎈</span><span className="text-[18px]">🎈</span><span className="text-[14px]">🎈</span>
-              </span>
-            )}
-            {(() => {
-              const sf = world.giftFx.sizeFx[r.id];
-              const myScale = Math.max(1, cellScale + (sf === "big" ? 1 : sf === "small" ? -1 : 0));
-              if (myScale === cellScale) {
-                return <PixelSprite charId={r.id} img={c.pixel} fallbackImg={c.img} state={dState} speedScale={dState === "runR" || dState === "runL" ? 1.6 : 1} cellW={cellW} cellH={cellH} />;
-              }
-              const myCellW = (myScale * 48) / dpr;
-              const myCellH = (myScale * 64) / dpr;
-              return (
-                <span className="absolute" style={{ left: snapPx((cellW - myCellW) / 2), top: snapPx(cellH - myCellH), width: myCellW, height: myCellH }}>
-                  <PixelSprite charId={r.id} img={c.pixel} fallbackImg={c.img} state={dState} speedScale={dState === "runR" || dState === "runL" ? 1.6 : 1} cellW={myCellW} cellH={myCellH} />
-                </span>
-              );
-            })()}
-            </span>
-            <span className="font-display absolute left-1/2 top-full z-10 mt-0.5 -translate-x-1/2 whitespace-nowrap rounded-full px-1.5 py-px text-[10px] font-bold text-white shadow" style={{ background: c.color, ...((tagRowMap[r.id] ?? 0) > 0 ? { marginTop: 2 - (tagRowMap[r.id] ?? 0) * 19 } : {}) }}>
-              {c.name}{resting ? " 💤" : r.state === "nightowl" ? " 🦉" : r.state === "startled" ? " 😳" : ""}{r.cold ? " 🤧" : ""}
-            </span>
+            <ResidentFigure
+              r={r}
+              world={world}
+              state={dState}
+              speedScale={dState === "runR" || dState === "runL" ? 1.6 : 1}
+              cellW={cellW}
+              cellH={cellH}
+              cellScale={cellScale}
+              dpr={dpr}
+              bubbleText={bubblesVisible && isBubble && bubbleText && (touchB || !resting) ? bubbleText : null}
+              bubbleKey={touchB ? `t-${touchB.key}` : `${liveEvent?.id}-${bubbleText}`}
+              bubblesVisible={bubblesVisible}
+              resting={resting}
+              sleeping={sleeping}
+              downNow={downNow}
+              cryingNow={!!cryingNow}
+              fxS={fxS}
+              propV={propVI}
+              showEquipment={false}
+              showWearing={false}
+              tagRow={tagRowMap[r.id] ?? 0}
+            />
           </button>
         );
       })}
@@ -8151,7 +9059,7 @@ function IndoorScene({
         const compCell = (compScale * 32) / dpr;
         const compState = owner.state === "asleep" || world.napping.includes(owner.id)
           ? "sleep"
-          : moving[owner.id]
+          : moving[owner.id] && !owner.frozen
             ? ((facing[owner.id] ?? 1) < 0 ? "runL" : "runR")
             : "idle";
         return (
@@ -8167,19 +9075,15 @@ function IndoorScene({
             role="img"
             aria-label={`${meta.name}が遊びに来ている`}
           >
-            <span aria-hidden className="absolute bottom-0 left-1/2 h-[10%] w-[72%] -translate-x-1/2 rounded-[50%] bg-black/25 blur-[2px]" />
-            <CompanionSprite spriteId={meta.spriteId} img={meta.img} state={compState} cell={compCell} />
-            <span className="font-display absolute left-1/2 top-full mt-0.5 -translate-x-1/2 whitespace-nowrap rounded-full px-1.5 py-px text-[9px] font-bold text-white shadow" style={{ background: meta.color }}>
-              {meta.name}
-            </span>
+            <CompanionFigure meta={meta} state={compState} cell={compCell} />
           </div>
         );
       })()}
 
       <div className="absolute bottom-2 left-2 rounded-full bg-black/35 px-2.5 py-1 text-[11px] font-bold text-white backdrop-blur-sm">
-        {inTent ? (leanto ? "🌿 仮小屋の中" : "⛺ テントの中") : `${houseSceneEmoji} ${houseSceneLabel}`}
+        {inTent ? (leanto ? `${leantoSnow ? "🛖" : "🌿"} 仮小屋の中` : "⛺ テントの中") : `${houseSceneEmoji} ${houseSceneLabel}`}
         {night ? " ・ 🌙 夜" : phase === "evening" ? " ・ 🌇 夕方" : phase === "morning" ? " ・ 🌅 朝" : " ・ ☀️ 昼"}
-        {world.weather === "rain" ? (inTent ? " ・ 外は☔雨" : " ・ 窓の外は☔雨") : world.weather === "snow" ? (inTent ? " ・ 外は❄雪" : " ・ 窓の外は❄雪") : ""}
+        {isBlizzard(world) ? (inTent ? " ・ 外は🌨️吹雪" : " ・ 窓の外は🌨️吹雪") : world.weather === "rain" ? (inTent ? " ・ 外は☔雨" : " ・ 窓の外は☔雨") : world.weather === "snow" ? (inTent ? " ・ 外は❄雪" : " ・ 窓の外は❄雪") : ""}
         {` ・ ${indoor.length}人いる`}
       </div>
     </section>
@@ -8190,6 +9094,7 @@ function IndoorScene({
 // re-render from the App when one of their props actually changes.
 const MemoGarden = memo(Garden);
 const MemoIndoorScene = memo(IndoorScene);
+const MemoExpeditionScene = memo(ExpeditionScene);
 
 // ------------------------------------------------------------ diary entry
 
@@ -8257,7 +9162,22 @@ function PagingStatus({ error, onRetry, what }: { error: boolean; onRetry: () =>
   );
 }
 
-const MemoryCard = memo(function MemoryCard({ m, onDelete }: { m: Memory; onDelete?: (id: number) => void }) {
+const MemoryCard = memo(function MemoryCard({
+  m,
+  onDelete,
+  landHistory,
+  currentCycle,
+  currentTheme,
+}: {
+  m: Memory;
+  onDelete?: (id: number) => void;
+  // Which theme each past land had, so an indoor moment filed on the
+  // snow land falls back to the snow-country interior paintings
+  // instead of the green ones.
+  landHistory: { cycle: number; theme: string }[];
+  currentCycle: number;
+  currentTheme: string;
+}) {
   const [confirming, setConfirming] = useState(false);
   // Sprites animate only while the card is on screen: an album of up to
   // 60 cards would otherwise tick every sprite's timer while scrolled
@@ -8295,12 +9215,32 @@ const MemoryCard = memo(function MemoryCard({ m, onDelete }: { m: Memory; onDele
   // frontier moment without an adopted painting gets the frontier
   // sketch, never one of the original garden's built-in paintings.
   const frontierSnap = snap.stage != null && snap.stage >= 100 && snap.location !== "indoor" && snap.location !== "tent";
+  // The land this moment was filed on (snapshot stages are global
+  // ids: land * 100 + stage; a snapshot without a stage is read as
+  // the current land) and its theme, for the indoor fallback below.
+  const snapCycle = snap.stage != null ? Math.floor(snap.stage / 100) : currentCycle;
+  const snapTheme =
+    snapCycle === currentCycle
+      ? currentTheme
+      : (landHistory.find((h) => h.cycle === snapCycle)?.theme ?? "forest");
+  const snapSnow = snapTheme === "snow";
+  // The furnishing level the snapshot names, when it names one —
+  // the fallback painting is that level's room, not always the
+  // finished one.
+  const snapLevel = (() => {
+    const lv = snap.slot ? Number(snap.slot.split("-")[1]) : NaN;
+    return Number.isInteger(lv) && lv >= 0 && lv <= 3 ? lv : 3;
+  })();
   const bg: string | undefined =
     snap.bgUrl ??
     (snap.location === "indoor"
-      ? houseInterior
+      ? snapSnow
+        ? HOUSE_INTERIORS_SNOW[snapLevel]
+        : HOUSE_INTERIORS[snapLevel]
       : snap.location === "tent"
-        ? tentInterior
+        ? snapSnow
+          ? TENT_INTERIORS_SNOW[snapLevel]
+          : TENT_INTERIORS[snapLevel]
         : snap.stage != null && !frontierSnap
           ? STAGE_BACKDROPS[snap.stage]
           : undefined) ??
@@ -8438,18 +9378,6 @@ async function paintingToJpegBase64(url: string): Promise<string> {
   return canvas.toDataURL("image/jpeg", 0.85).split(",")[1] ?? "";
 }
 
-// One-shot scene events (touch bubble, gift poses, tantrum) are App
-// state keyed by Date.now() and outlive the scene that played them.
-// A scene mounting later (garden ⇄ tent ⇄ house) starts its "already
-// played" ref at the current key when that event is stale, so the
-// last bubble / pose / rampage is not replayed on every view switch;
-// an event from the last moment (a reply landing as the view flips)
-// still plays.
-const STALE_SCENE_EVENT_MS = 3000;
-function staleEventKey(ev: { key: number } | null | undefined): number {
-  return ev && Date.now() - ev.key > STALE_SCENE_EVENT_MS ? ev.key : 0;
-}
-
 // ------------------------------------------------------------ main app
 
 export function App() {
@@ -8531,7 +9459,7 @@ export function App() {
   // Which scene is on screen: the garden, inside the tent, or inside
   // the house. A resident is only ever in one of them (server-side
   // location), so the scenes never disagree.
-  const [view, setView] = useState<"garden" | "indoor" | "tent">("garden");
+  const [view, setView] = useState<"garden" | "indoor" | "tent" | "expedition">("garden");
   // Photo mode: the on-screen scene (reported by Garden / IndoorScene)
   // and the little confirmation line after a shot is filed.
   const photoSceneRef = useRef<SceneSnapshot | null>(null);
@@ -8585,13 +9513,32 @@ export function App() {
     [],
   );
 
+  // 初回ロード: until the first finished (non-pending) world has
+  // arrived, getWorld is asked patiently — the server then waits for
+  // the tick in flight instead of answering with the last finished
+  // world after 1.2 s, so the garden's first paint is the settled
+  // one instead of a stale world that is replaced once or twice a
+  // few seconds later. Every later poll keeps the quick answer.
+  const worldSettledRef = useRef(false);
   const world = useQuery({
     queryKey: ["world", effArgs.localHour, effArgs.localDate],
-    queryFn: () => api.getWorld(argsRef.current),
+    queryFn: async () => {
+      const res = await api.getWorld({ ...argsRef.current, ...(worldSettledRef.current ? {} : { patient: true }) });
+      if (!res.pending) worldSettledRef.current = true;
+      return res;
+    },
     // pending: the server answered with the last finished world while a
     // newer tick is still generating its dialogue — look again shortly
     // instead of waiting a full minute for the new events.
-    refetchInterval: (q) => (q.state.data?.pending ? WORLD_PENDING_REPOLL_MS : 60_000),
+    // While someone is frozen solid, look again every 10 s so the
+    // thaw lands on screen when it happens instead of up to a
+    // minute after the ice should already have melted.
+    refetchInterval: (q) =>
+      q.state.data?.pending
+        ? WORLD_PENDING_REPOLL_MS
+        : q.state.data?.residents.some((r) => r.frozen)
+          ? 10_000
+          : 60_000,
     // The key carries the local hour: keep showing the previous hour's
     // world while the new one loads, so the garden never unmounts.
     placeholderData: keepPreviousData,
@@ -8655,7 +9602,7 @@ export function App() {
   // explicitly confirmed button (the server also requires confirm).
   const [departConfirm, setDepartConfirm] = useState(false);
   const [departMsg, setDepartMsg] = useState("");
-  // 行き先のテーマ: chosen at every departure （森の土地 / 海辺の入江 / 砂漠とオアシスの土地）.
+  // 行き先のテーマ: chosen at every departure （森の土地 / 海辺の入江 / 砂漠とオアシスの土地 / 雪山と温泉の土地）.
   const [departTheme, setDepartTheme] = useState<LandThemeKey>("forest");
   const depart = useMutation({
     mutationFn: async (theme: LandThemeKey) => await api.startKaitaku({ confirm: true, theme, ...argsRef.current }),
@@ -8667,12 +9614,16 @@ export function App() {
             ? "旅立ちの支度をはじめたよ。海辺の入江の絵ができあがったら、みんなで出発するね。それまでは今の土地でいつも通り暮らせるよ。"
             : res.theme === "desert"
               ? "旅立ちの支度をはじめたよ。砂漠とオアシスの土地の絵ができあがったら、みんなで出発するね。それまでは今の土地でいつも通り暮らせるよ。"
+              : res.theme === "snow"
+                ? "旅立ちの支度をはじめたよ。雪山と温泉の土地の絵ができあがったら、みんなで出発するね。それまでは今の土地でいつも通り暮らせるよ。"
               : "旅立ちの支度をはじめたよ。新しい土地の絵ができあがったら、みんなで出発するね。それまでは今の場所でいつも通り暮らせるよ。"
           : res.started
             ? res.theme === "seaside"
               ? "海辺の入江に着いたよ！開拓1日目のはじまり。最後の工事は灯台だよ。前の土地はアルバムの「前の庭」から見返せるよ。"
               : res.theme === "desert"
                 ? "砂漠とオアシスの土地に着いたよ！開拓1日目のはじまり。最後の工事は星の塔だよ。前の土地はアルバムの「前の庭」から見返せるよ。"
+                : res.theme === "snow"
+                  ? "雪山と温泉の土地に着いたよ！開拓1日目のはじまり。最後の工事はオーロラの塔だよ。前の土地はアルバムの「前の庭」から見返せるよ。"
                 : "新しい土地に着いたよ！開拓1日目のはじまり。前の庭はアルバムの「前の庭」から見返せるよ。"
             : "まだ旅立てないみたい（工事が全部終わってからだよ）。",
       );
@@ -9097,11 +10048,18 @@ export function App() {
         return ver.status;
       };
       let resolved = false;
+      // Whether this cycle changed anything worth re-reading the
+      // world for. A cycle the server answers with "none" straight
+      // away (a cooldown, a painting another tab already settled)
+      // changed nothing: refetching the world after it only doubled
+      // the page's first load.
+      let touched = false;
       try {
         for (let round = 0; round < 2; round++) {
           const gen = await api.generateStagePainting({});
           if (cancelled) return;
           if (gen.status !== "candidate" || !gen.url || gen.stage == null) break;
+          touched = true;
           const status = await verifyCandidate(gen.url, gen.stage, gen.key ?? undefined);
           if (cancelled) return;
           if (status === "adopted") {
@@ -9120,9 +10078,10 @@ export function App() {
         // Best effort: the built-in painting stays; the retry
         // scheduled below re-runs the cycle while the stage is
         // still pending.
+        touched = true; // unknown outcome: re-read to be safe
       } finally {
         if (!cancelled) {
-          invalidate();
+          if (touched) invalidate();
           if (!resolved) {
             const retries = paintingStageRetriesRef.current.stage === pending ? paintingStageRetriesRef.current.count : 0;
             if (retries < 40) {
@@ -9229,11 +10188,13 @@ export function App() {
         return ver.status;
       };
       let resolved = false;
+      let touched = false; // as in the stage driver: no refetch for a no-op cycle
       try {
         for (let round = 0; round < 2; round++) {
           const gen = await api.generateInteriorPainting({});
           if (cancelled) return;
           if (gen.status !== "candidate" || !gen.url || gen.slot == null) break;
+          touched = true;
           const status = await verifyCandidate(gen.url, gen.slot);
           if (cancelled) return;
           if (status === "adopted" || status === "failed") {
@@ -9246,9 +10207,10 @@ export function App() {
         // Best effort: the current interior stays; the retry
         // scheduled below re-runs the cycle while the slot is
         // still pending.
+        touched = true; // unknown outcome: re-read to be safe
       } finally {
         if (!cancelled) {
-          invalidate();
+          if (touched) invalidate();
           if (!resolved) {
             const retries = paintingSlotRetriesRef.current.slot === pending ? paintingSlotRetriesRef.current.count : 0;
             if (retries < 5) {
@@ -9275,9 +10237,24 @@ export function App() {
   // Stable across renders while the residents list is unchanged, so it
   // doesn't defeat the Garden's memo.
   const residentsForHidden = data?.residents;
+  // 探検に出ている子は庭にいない: the away party (expedition work
+  // crew / live expedition event) is hidden from the garden and
+  // counted as 探検中, not as 庭. The Garden re-derives the same set
+  // on its own tick so the return is not gated on a refetch.
+  const awayNow = data ? expeditionAway(data) : NOBODY_AWAY;
+  // 「探検に2人」 / 「洞窟に避難1人」 — who is out of the garden, by why.
+  const awayExploring = awayNow.ids.length - awayNow.sheltering.length;
+  const awayCountText = [
+    awayExploring > 0 ? `探検に${awayExploring}人` : "",
+    awayNow.sheltering.length > 0 ? `洞窟に避難${awayNow.sheltering.length}人` : "",
+  ].filter(Boolean).join("・");
+  const awayKey = awayNow.ids.join(",");
   const gardenHiddenIds = useMemo(
-    () => (residentsForHidden ?? []).filter((r) => r.location !== "outdoor").map((r) => r.id),
-    [residentsForHidden],
+    () => [
+      ...(residentsForHidden ?? []).filter((r) => r.location !== "outdoor").map((r) => r.id),
+      ...(awayKey ? awayKey.split(",") : []),
+    ],
+    [residentsForHidden, awayKey],
   );
   const selGifts = data?.gifts.filter((g) => g.characterId === selected) ?? [];
   const selAff = (data?.affinities ?? []).filter((a) => a.a === selected || a.b === selected);
@@ -9376,7 +10353,7 @@ export function App() {
                 aria-label="デバッグパネルを開く"
                 aria-pressed={debugOpen}
                 onClick={() => setDebugOpen((v) => !v)}
-                className={`font-display rounded-full border px-3 py-1.5 text-[13px] font-bold shadow-sm ${debugOpen || data?.overrides.weather || data?.overrides.phase || virtual ? "border-amber-600 bg-amber-400 text-amber-950" : "border-[var(--border)] bg-[var(--surface)]"}`}
+                className={`font-display rounded-full border px-3 py-1.5 text-[13px] font-bold shadow-sm ${debugOpen || data?.overrides.weather || data?.overrides.phase || data?.overrides.blizzard || virtual ? "border-amber-600 bg-amber-400 text-amber-950" : "border-[var(--border)] bg-[var(--surface)]"}`}
               >
                 🛠 デバッグ
               </button>
@@ -9384,11 +10361,12 @@ export function App() {
           </div>
         </header>
 
-        {(debugOpen || data?.overrides.weather || data?.overrides.phase || virtual) && (
+        {(debugOpen || data?.overrides.weather || data?.overrides.phase || data?.overrides.blizzard || virtual) && (
           <div role="status" className="mb-3 rounded-xl border-2 border-dashed border-amber-500 bg-amber-100 px-3 py-1.5 text-[12px] font-bold text-amber-900 dark:bg-amber-900/30 dark:text-amber-100">
             🛠 デバッグ中
             {data?.overrides.weather ? `：天気は${data.overrides.weather === "rain" ? "雨" : data.overrides.weather === "snow" ? "雪" : "晴れ"}で上書き中` : ""}
             {data?.overrides.phase ? `：時間帯は${data.overrides.phase === "night" ? "夜" : data.overrides.phase === "evening" ? "夕方" : data.overrides.phase === "morning" ? "朝" : "昼"}で上書き中` : ""}
+            {data?.overrides.blizzardState === "forced" ? "：🌨️ 吹雪を有効化中" : data?.overrides.blizzardState === "natural" ? "：🌨️ 自然判定で吹雪中（止めるにはデバッグの天気で「吹雪を自動に戻す」を押してね）" : data?.overrides.blizzardState === "calmed" ? "：🌤️ 今日の吹雪は止めたよ" : ""}
             {virtual ? `：⏩ 早送り中（仮想時刻 ${String(virtual.getHours()).padStart(2, "0")}:${String(virtual.getMinutes()).padStart(2, "0")}）` : ""}
             <span className="font-normal"> ― 上書きはデバッグパネルの「自動に戻す」まで維持されます</span>
           </div>
@@ -9424,7 +10402,7 @@ export function App() {
                 aria-label={data.build.unlocked.includes("bonfire") ? (data.kaitaku.active && data.kaitaku.tentTier === 0 ? "仮小屋の中を見る" : "テントの中を見る") : "テントはまだありません（建築プロジェクト「焚き火とテント」の完成で解放）"}
                 className={`font-display shrink-0 whitespace-nowrap rounded-full px-3.5 py-1.5 text-[13px] font-bold shadow-sm ${view === "tent" && data.build.unlocked.includes("bonfire") ? "bg-[var(--accent)] text-[var(--on-accent)]" : "border border-[var(--border)] bg-[var(--surface)]"} ${!data.build.unlocked.includes("bonfire") ? "cursor-not-allowed opacity-50" : ""}`}
               >
-                {data.build.unlocked.includes("bonfire") ? (data.kaitaku.active && data.kaitaku.tentTier === 0 ? "🌿 仮小屋の中" : "⛺ テントの中") : "⛺ テント"}
+                {data.build.unlocked.includes("bonfire") ? (data.kaitaku.active && data.kaitaku.tentTier === 0 ? `${data.kaitaku.theme === "snow" ? "🛖" : "🌿"} 仮小屋の中` : "⛺ テントの中") : "⛺ テント"}
               </button>
               <button
                 type="button"
@@ -9436,12 +10414,25 @@ export function App() {
               >
                 {data.build.unlocked.includes("house") ? "🏠 おうちの中" : "🏠 おうち"}
               </button>
+              {data.kaitaku.active && (
+                <button
+                  type="button"
+                  aria-pressed={view === "expedition"}
+                  onClick={() => setView("expedition")}
+                  aria-label="探検の場面を見る（洞窟・探検先・温泉・狩り）"
+                  className={`font-display shrink-0 whitespace-nowrap rounded-full px-3.5 py-1.5 text-[13px] font-bold shadow-sm ${view === "expedition" ? "bg-[var(--accent)] text-[var(--on-accent)]" : "border border-[var(--border)] bg-[var(--surface)]"}`}
+                >
+                  ⛏️ 探検
+                </button>
+              )}
               <span className="min-w-0 flex-1 basis-40 text-[12px] leading-snug text-[var(--dim)]">
                 {data.build.unlocked.includes("house")
-                  ? `室内に${data.residents.filter((r) => r.location === "indoor").length}人・庭に${data.residents.filter((r) => r.location === "outdoor").length}人`
+                  ? `室内に${data.residents.filter((r) => r.location === "indoor").length}人・庭に${data.residents.filter((r) => r.location === "outdoor" && !awayNow.ids.includes(r.id)).length}人${awayNow.ids.length > 0 ? `・${awayCountText}` : ""}`
                   : data.build.unlocked.includes("bonfire")
-                    ? `${data.kaitaku.active && data.kaitaku.tentTier === 0 ? "仮小屋" : "テント"}に${data.residents.filter((r) => r.location === "tent").length}人・庭に${data.residents.filter((r) => r.location === "outdoor").length}人`
-                    : "家はまだないよ（みんな野外で暮らしている）"}
+                    ? `${data.kaitaku.active && data.kaitaku.tentTier === 0 ? "仮小屋" : "テント"}に${data.residents.filter((r) => r.location === "tent").length}人・庭に${data.residents.filter((r) => r.location === "outdoor" && !awayNow.ids.includes(r.id)).length}人${awayNow.ids.length > 0 ? `・${awayCountText}` : ""}`
+                    : awayNow.ids.length > 0
+                      ? `家はまだないよ・${awayCountText}${awayExploring > 0 ? "出ているよ" : "だよ"}`
+                      : "家はまだないよ（みんな野外で暮らしている）"}
               </span>
               <button
                 type="button"
@@ -9463,7 +10454,9 @@ export function App() {
               </button>
             </div>
 
-            {view === "indoor" && data.build.unlocked.includes("house") ? (
+            {view === "expedition" && data.kaitaku.active ? (
+              <MemoExpeditionScene world={data} selected={selected} onSelect={handleSelectResident} onTouch={handleTouch} touchLine={touchLine} bubblesVisible={bubblesVisible} />
+            ) : view === "indoor" && data.build.unlocked.includes("house") ? (
               <MemoIndoorScene key="house" world={data} selected={selected} onSelect={handleSelectResident} onTouch={handleTouch} onThrownOut={handleThrownOut} touchLine={touchLine} bubblesVisible={bubblesVisible} photoSceneRef={photoSceneRef} giftPoses={giftPoses} tantrumFx={tantrumFx} propFx={propFx} />
             ) : view === "tent" && data.build.unlocked.includes("bonfire") ? (
               <MemoIndoorScene key="tent" variant="tent" world={data} selected={selected} onSelect={handleSelectResident} onTouch={handleTouch} onThrownOut={handleThrownOut} touchLine={touchLine} bubblesVisible={bubblesVisible} photoSceneRef={photoSceneRef} giftPoses={giftPoses} tantrumFx={tantrumFx} propFx={propFx} />
@@ -9674,7 +10667,7 @@ export function App() {
                   </div>
                   <p className="mt-1 text-[11px] leading-snug text-[var(--dim)]">
                     {data.kaitaku.house.stage === 0
-                      ? "おうちは掘っ立て小屋から始めて、3段階で豪華になるよ。1段階目から住めるんだ。"
+                      ? `おうちは${data.kaitaku.house.stages[0]?.name}から始めて、3段階で豪華になるよ（${data.kaitaku.house.stages.map((x) => x.name).join("→")}）。1段階目から住めるんだ。`
                       : data.kaitaku.house.stage < data.kaitaku.house.total
                         ? `今は${data.kaitaku.house.stages[data.kaitaku.house.stage - 1]?.name}。${data.kaitaku.house.stages[data.kaitaku.house.stage - 1]?.desc}。次は${data.kaitaku.house.stages[data.kaitaku.house.stage]?.name}へ育つよ（進捗バーは今の段階のもの）。`
                         : `今は${data.kaitaku.house.stages[data.kaitaku.house.total - 1]?.name}。${data.kaitaku.house.stages[data.kaitaku.house.total - 1]?.desc}。`}
@@ -9769,9 +10762,9 @@ export function App() {
                   </p>
                 </div>
               )}
-              {!data.build.current && data.kaitaku.active && (
+              {data.kaitaku.active && (!data.build.current || data.kaitaku.life.proposals.length > 0 || data.kaitaku.life.current) && (
                 <div className="mt-2 rounded-xl bg-[var(--surface2)] px-2.5 py-2">
-                  <p className="font-display text-[12px] font-black">🏡 暮らしの工事</p>
+                  <p className="font-display text-[12px] font-black">🏡 暮らしの工事{data.build.current ? "（温室は畑のあとから建てられるよ）" : ""}</p>
                   {data.kaitaku.life.current ? (
                     <p className="mt-1 text-[12px]">
                       いま作っているのは
@@ -9781,7 +10774,7 @@ export function App() {
                   ) : data.kaitaku.life.proposals.length > 0 ? (
                     <p className="mt-1 text-[12px]">住民たちから、新しい工事の提案が来ているよ。どれか1つを選ぶと、工事が始まるよ。</p>
                   ) : (
-                    <p className="mt-1 text-[12px]">開拓は終わったけど、暮らしは続くよ。しばらくすると、住民の誰かが「次はこれを作りたい」と提案してくれるよ。</p>
+                    <p className="mt-1 text-[12px]">{data.build.current ? "畑ができたら、温室の提案が来るよ。冬でも畑ができて、綿や亜麻で布も作れる。" : "開拓は終わったけど、暮らしは続くよ。しばらくすると、住民の誰かが「次はこれを作りたい」と提案してくれるよ。"}</p>
                   )}
                   {data.kaitaku.life.proposals.length > 0 && (
                     <div className="mt-1.5 grid gap-1.5 sm:grid-cols-3">
@@ -9893,6 +10886,28 @@ export function App() {
                     <span className="font-bold tabular-nums">🌾繊維 {data.kaitaku.cloth.fiber}</span>
                     <span className="font-bold tabular-nums">🧵糸 {data.kaitaku.cloth.thread}</span>
                     <span className="font-bold tabular-nums">布 {data.kaitaku.cloth.cloth}枚</span>
+                    <span className="font-bold tabular-nums">🐑羊毛 {data.kaitaku.cloth.wool}</span>
+                    <span className="font-bold tabular-nums">🦌毛皮 {data.kaitaku.cloth.fur}</span>
+                    {data.kaitaku.cloth.horn > 0 && <span className="font-bold tabular-nums">角 {data.kaitaku.cloth.horn}</span>}
+                  </p>
+                  <p className="flex flex-wrap gap-x-2.5 gap-y-1">
+                    <span className="font-display font-black">服と装備</span>
+                    <span className="font-bold">🧥防寒コート {data.kaitaku.cloth.garments.coat.length}/5</span>
+                    <span className="font-bold">👕ひんやり服 {data.kaitaku.cloth.garments.cool.length}/5</span>
+                    <span className="font-bold">🩱海辺の軽装 {data.kaitaku.cloth.garments.swim.length}/5</span>
+                    <span className="font-bold">☔雨合羽 {data.kaitaku.cloth.garments.rain.length}/5</span>
+                    <span className="text-[11px] text-[var(--dim)]">布一枚で一着。羊毛・温室の綿と亜麻・行商人の物々交換で少しずつ揃うよ{data.kaitaku.cloth.greenhouse ? "・🌿温室あり（冬でも畑ができる）" : ""}</span>
+                  </p>
+                  <p className="flex flex-wrap gap-x-2.5 gap-y-1 text-[11px]">
+                    {data.residents.map((r) => (
+                      <span key={r.id} className="font-bold">
+                        <span style={{ color: CHAR[r.id]?.ink }}>{CHAR[r.id]?.name ?? r.id}</span>
+                        ：{r.equipment.arm ? `${r.equipment.arm.emoji}${r.equipment.arm.name}` : "腕なし"}
+                        ・{r.equipment.clothes ? `${r.equipment.clothes.emoji}${r.equipment.clothes.name}` : "服なし"}
+                        ・{r.equipment.hat ? `${r.equipment.hat.emoji}${r.equipment.hat.name}` : "帽子なし"}
+                        {r.frozen ? "・🧊氷漬け" : ""}
+                      </span>
+                    ))}
                   </p>
                   {/* 醸造樽：3つまで作れて、樽ごとに麦からビール・山菜や木の実から栄養ドリンクを仕込める（発酵は一晩） */}
                   <div>
@@ -9968,20 +10983,20 @@ export function App() {
                     </span>
                   </p>
                   <p className="flex flex-wrap gap-x-2.5 gap-y-1">
-                    <span className="font-display font-black">{data.kaitaku.theme === "seaside" ? "海食洞窟と沖" : data.kaitaku.theme === "desert" ? "遺跡の発掘坑" : "洞窟"}</span>
-                    <span className="font-bold">いま行けるのは{data.kaitaku.theme === "seaside" && data.kaitaku.caveDepth >= 3 ? "沖の沈船" : (data.kaitaku.theme === "desert" ? CAVE_LAYER_UI_DESERT : CAVE_LAYER_UI)[data.kaitaku.caveDepth]}まで</span>
+                    <span className="font-display font-black">{data.kaitaku.theme === "seaside" ? "海食洞窟と沖" : data.kaitaku.theme === "desert" ? "遺跡の発掘坑" : data.kaitaku.theme === "snow" ? "氷の洞窟" : "洞窟"}</span>
+                    <span className="font-bold">いま行けるのは{data.kaitaku.theme === "seaside" && data.kaitaku.caveDepth >= 3 ? "沖の沈船" : (data.kaitaku.theme === "desert" ? CAVE_LAYER_UI_DESERT : data.kaitaku.theme === "snow" ? CAVE_LAYER_UI_SNOW : CAVE_LAYER_UI)[data.kaitaku.caveDepth]}まで</span>
                     <span className="text-[11px] text-[var(--dim)]">
                       {data.kaitaku.caveDepth < 2
-                        ? data.kaitaku.theme === "desert" ? "（焚き火ができたら松明で祭壇の間へ）" : "（焚き火ができたら松明で鉱脈層へ）"
+                        ? data.kaitaku.theme === "desert" ? "（焚き火ができたら松明で祭壇の間へ）" : data.kaitaku.theme === "snow" ? "（焚き火ができたら松明で氷晶の間へ）" : "（焚き火ができたら松明で鉱脈層へ）"
                         : data.kaitaku.caveDepth < 3
-                          ? data.kaitaku.theme === "seaside" ? "（鉄のツルハシ＋海食洞窟の整備で、船で沖の沈船へ）" : data.kaitaku.theme === "desert" ? "（鉄のツルハシ＋遺跡の整備で星図の間へ）" : "（鉄のツルハシ＋坑道整備で最深部へ）"
-                          : data.kaitaku.theme === "seaside" ? "（小舟で沖の沈船と遺物スポットまで行けるよ）" : data.kaitaku.theme === "desert" ? "（星図の間と遺物スポットまで行けるよ）" : "（地底湖と遺物スポットのある最深部まで行けるよ）"}
+                          ? data.kaitaku.theme === "seaside" ? "（鉄のツルハシ＋海食洞窟の整備で、船で沖の沈船へ）" : data.kaitaku.theme === "desert" ? "（鉄のツルハシ＋遺跡の整備で星図の間へ）" : data.kaitaku.theme === "snow" ? "（鉄のツルハシ＋氷の洞窟の整備で地底温泉の間へ）" : "（鉄のツルハシ＋坑道整備で最深部へ）"
+                          : data.kaitaku.theme === "seaside" ? "（小舟で沖の沈船と遺物スポットまで行けるよ）" : data.kaitaku.theme === "desert" ? "（星図の間と遺物スポットまで行けるよ）" : data.kaitaku.theme === "snow" ? "（地底温泉の間と遺物スポットまで行けるよ）" : "（地底湖と遺物スポットのある最深部まで行けるよ）"}
                     </span>
                     {data.kaitaku.relics.length > 0 && <span className="font-bold">🗝️ 遺物 {data.kaitaku.relics.length}点</span>}
                   </p>
                   <p className="flex flex-wrap gap-x-2.5 gap-y-1 text-[11px]">
                     {data.kaitaku.flood && (
-                      <span className="font-bold">{data.kaitaku.theme === "seaside" ? <>🌊 満潮{data.build.unlocked.includes("bridge") ? "（桟橋で向こう岸にも行ける）" : "（釣りは豊漁、向こう岸には渡れない）"}</> : data.kaitaku.theme === "desert" ? <>🏜️ 砂嵐{data.build.unlocked.includes("bridge") ? "（水路で畑地へも行ける）" : "（泉の魚は豊漁、砂丘の向こうには行けない）"}</> : <>🌊 川が増水中{data.build.unlocked.includes("bridge") ? "（丸太橋で対岸にも行ける）" : "（釣りは豊漁、対岸には渡れない）"}</>}</span>
+                      <span className="font-bold">{data.kaitaku.theme === "seaside" ? <>🌊 満潮{data.build.unlocked.includes("bridge") ? "（桟橋で向こう岸にも行ける）" : "（釣りは豊漁、向こう岸には渡れない）"}</> : data.kaitaku.theme === "desert" ? <>🏜️ 砂嵐{data.build.unlocked.includes("bridge") ? "（水路で畑地へも行ける）" : "（泉の魚は豊漁、砂丘の向こうには行けない）"}</> : data.kaitaku.theme === "snow" ? <>🌨️ 吹雪{data.build.unlocked.includes("bridge") ? "（湯の水路と丸太橋で雪原の向こうへも行ける・外にいると体温が一気に下がる）" : "（湯の魚は豊漁、雪原の向こうには行けない・外にいると体温が一気に下がる）"}</> : <>🌊 川が増水中{data.build.unlocked.includes("bridge") ? "（丸太橋で対岸にも行ける）" : "（釣りは豊漁、対岸には渡れない）"}</>}</span>
                     )}
                     {data.kaitaku.fireKeeper && (
                       <span className="font-bold">🔥 火守り当番：{CHAR[data.kaitaku.fireKeeper.id]?.name ?? data.kaitaku.fireKeeper.id}{data.kaitaku.fireKeeper.rain ? "（雨の夜、がんばった）" : ""}</span>
@@ -9999,7 +11014,7 @@ export function App() {
                       {data.kaitaku.fortune && <span className="font-bold">🔮 今日の占い：{data.kaitaku.fortune.label}が吉</span>}
                       {data.kaitaku.gadgets.length > 0 && <span>🔧 工作：{data.kaitaku.gadgets.join("・")}</span>}
                       {data.kaitaku.explored.length > 0 && (
-                        <span>🧭 探検済み：{data.kaitaku.explored.map((k) => (data.kaitaku.theme === "seaside" ? EXPLORE_UI_SEA : data.kaitaku.theme === "desert" ? EXPLORE_UI_DESERT : EXPLORE_UI)[k] ?? k).join("・")}</span>
+                        <span>🧭 探検済み：{data.kaitaku.explored.map((k) => (data.kaitaku.theme === "seaside" ? EXPLORE_UI_SEA : data.kaitaku.theme === "desert" ? EXPLORE_UI_DESERT : data.kaitaku.theme === "snow" ? EXPLORE_UI_SNOW : EXPLORE_UI)[k] ?? k).join("・")}</span>
                       )}
                     </p>
                   )}
@@ -10038,8 +11053,8 @@ export function App() {
                       </button>
                       <span className="text-[11px] text-[var(--dim)]">
                         {data.kaitaku.active
-                          ? "開拓が終わったよ。また新しい土地へ行くこともできる（行き先は森の土地・海辺の入江・砂漠とオアシスの土地から選べるよ。行かなくても、ここで暮らし続けられるよ）。"
-                          : "庭が全部完成したよ。開拓に出ることもできる（行き先は森の土地・海辺の入江・砂漠とオアシスの土地から選べるよ。行かなくても、この庭で暮らし続けられるよ）。"}
+                          ? "開拓が終わったよ。また新しい土地へ行くこともできる（行き先は森の土地・海辺の入江・砂漠とオアシスの土地・雪山と温泉の土地から選べるよ。行かなくても、ここで暮らし続けられるよ）。"
+                          : "庭が全部完成したよ。開拓に出ることもできる（行き先は森の土地・海辺の入江・砂漠とオアシスの土地・雪山と温泉の土地から選べるよ。行かなくても、この庭で暮らし続けられるよ）。"}
                       </span>
                     </div>
                   ) : (
@@ -10047,11 +11062,12 @@ export function App() {
                       <p className="font-display font-black">🧭 ほんとうに{data.kaitaku.active ? "次の土地へ旅立つ" : "開拓に出る"}？</p>
                       <div className="mt-1.5" role="radiogroup" aria-label="行き先を選ぶ">
                         <p className="font-display font-black">行き先はどっちにする？</p>
-                        <div className="mt-1 grid gap-1.5 sm:grid-cols-3">
+                        <div className="mt-1 grid gap-1.5 sm:grid-cols-2">
                           {([
                             { key: "forest", emoji: "🌲", name: "森の土地", desc: "川と洞窟のある荒野。工事は焚き火と野営地から星見のツリーハウスまで。川の増水と森の恵みが暮らしの軸。" },
                             { key: "seaside", emoji: "🌊", name: "海辺の入江", desc: "港と灯台のある入江。工事は浜の野営地から灯台まで。潮の満ち引きと海の幸が暮らしの軸で、沖の沈船探検もあるよ。" },
                             { key: "desert", emoji: "🏜", name: "砂漠とオアシスの土地", desc: "泉と遺跡のあるオアシス。工事はオアシスの野営地から星の塔まで。砂嵐とオアシスの恵みが暮らしの軸で、遺跡の発掘探検もあるよ。" },
+                            { key: "snow", emoji: "🏔️", name: "雪山と温泉の土地", desc: "湯気の立つ温泉と雪山の土地。工事は温泉のほとりの野営地からオーロラの塔まで。吹雪と温泉の温もりが暮らしの軸で、氷の洞窟探検もあるよ。雪の日が多くて、野営地ができたら温泉に浸かれるよ。" },
                           ] as const).map((t) => (
                             <button
                               key={t.key}
@@ -10109,7 +11125,7 @@ export function App() {
               <span className="font-display font-black">🍳 台所の在庫</span>
               {data.pantry.length === 0 ? (
                 <span className="text-[var(--dim)]">
-                  {data.kaitaku.active ? (data.kaitaku.theme === "seaside" ? "まだ何もない（開拓地の食料はゼロから）。採集と海釣りで少しずつ貯まるよ。" : data.kaitaku.theme === "desert" ? "まだ何もない（開拓地の食料はゼロから）。採集と泉の釣りで少しずつ貯まるよ。" : "まだ何もない（開拓地の食料はゼロから）。採集と川釣りで少しずつ貯まるよ。") : "まだ何もない。釣りや畑の収穫が入るよ。"}
+                  {data.kaitaku.active ? (data.kaitaku.theme === "seaside" ? "まだ何もない（開拓地の食料はゼロから）。採集と海釣りで少しずつ貯まるよ。" : data.kaitaku.theme === "desert" ? "まだ何もない（開拓地の食料はゼロから）。採集と泉の釣りで少しずつ貯まるよ。" : data.kaitaku.theme === "snow" ? "まだ何もない（開拓地の食料はゼロから）。採集と湯だまりの釣りで少しずつ貯まるよ。" : "まだ何もない（開拓地の食料はゼロから）。採集と川釣りで少しずつ貯まるよ。") : "まだ何もない。釣りや畑の収穫が入るよ。"}
                 </span>
               ) : (
                 data.pantry.map((p) => (
@@ -10120,7 +11136,7 @@ export function App() {
               )}
               <span className="text-[var(--dim)]">
                 {data.kaitaku.active
-                  ? `${data.kaitaku.theme === "seaside" ? "海の魚・浜で採集した貝や海藻" : data.kaitaku.theme === "desert" ? "泉の魚・採集したヤシの実やデーツ" : "川の魚・採集の木の実やキノコ"}が入るよ。${data.build.unlocked.includes("kitchen") ? "干し棚で保存食（🫙）にもなって、雨続きや冬の安心枠になるよ。" : data.kaitaku.theme === "seaside" ? "塩蔵と干物棚ができると保存食も作れるよ。" : data.kaitaku.theme === "desert" ? "石蔵とデーツ干し棚ができると保存食も作れるよ。" : "貯蔵庫と干し棚ができると保存食も作れるよ。"}`
+                  ? `${data.kaitaku.theme === "seaside" ? "海の魚・浜で採集した貝や海藻" : data.kaitaku.theme === "desert" ? "泉の魚・採集したヤシの実やデーツ" : data.kaitaku.theme === "snow" ? "湯だまりの魚・採集したこけももや松の実" : "川の魚・採集の木の実やキノコ"}が入るよ。${data.build.unlocked.includes("kitchen") ? "干し棚で保存食（🫙）にもなって、雨続きや冬の安心枠になるよ。" : data.kaitaku.theme === "seaside" ? "塩蔵と干物棚ができると保存食も作れるよ。" : data.kaitaku.theme === "desert" ? "石蔵とデーツ干し棚ができると保存食も作れるよ。" : data.kaitaku.theme === "snow" ? "雪室と干し棚ができると保存食も作れるよ。" : "貯蔵庫と干し棚ができると保存食も作れるよ。"}`
                   : data.build.unlocked.includes("pond")
                     ? "在庫があると、自炊のメニューに魚料理や畑の野菜料理が出るよ。"
                     : "池ができると釣った魚が、畑ができると収穫した野菜がここに入るよ。"}
@@ -10174,7 +11190,7 @@ export function App() {
                       </span>
                       <span className="hidden min-w-0 text-center sm:block sm:text-left">
                         <span className="font-display block text-[12px] font-black leading-tight sm:text-[13px]" style={{ color: c.ink }}>{c.name}</span>
-                        <span className="hidden text-[10px] text-[var(--dim)] sm:block">{c.role} ・ <span className="whitespace-nowrap">{r.location === "indoor" ? "🏠 おうちの中" : r.location === "tent" ? (data.kaitaku.active && data.kaitaku.tentTier === 0 ? "🌿 仮小屋の中" : "⛺ テントの中") : "🌳 庭"}</span>{r.cold ? <> ・ <span className="whitespace-nowrap">🤧 風邪気味</span></> : null}</span>
+                        <span className="hidden text-[10px] text-[var(--dim)] sm:block">{c.role} ・ <span className="whitespace-nowrap">{awayNow.ids.includes(r.id) ? expeditionLabel(awayNow.sheltering.includes(r.id) ? "shelter" : awayNow.kind) : r.shelter?.spot === "fire" ? "🔥 焚き火のそばに避難中" : r.shelter?.spot === "onsen" ? "♨️ 温泉に避難中" : r.location === "indoor" ? "🏠 おうちの中" : r.location === "tent" ? (data.kaitaku.active && data.kaitaku.tentTier === 0 ? `${data.kaitaku.theme === "snow" ? "🛖" : "🌿"} 仮小屋の中` : "⛺ テントの中") : "🌳 庭"}</span>{r.cold ? <> ・ <span className="whitespace-nowrap">🤧 風邪気味</span></> : null}</span>
                         <span className="font-display block text-[10px] font-bold leading-tight text-[var(--dim)] sm:text-[11px] sm:leading-normal sm:text-[var(--text)]">{r.condition.emoji} {faceOf(r)}</span>
                       </span>
                     </span>
@@ -10342,7 +11358,7 @@ export function App() {
                   <details className="mt-1.5 text-[11px] text-[var(--dim)]">
                     <summary className="flex cursor-pointer list-none items-center font-bold underline decoration-dotted underline-offset-2 [&::-webkit-details-marker]:hidden">💡 ステータスのヒント</summary>
                     <p className="mt-1 leading-relaxed">
-                      ⚡ 元気は夜に寝ると回復するよ（お昼寝でも少し）。コーヒーでも少しだけ（+5まで・満タンにはならない）回復するけど、基本は睡眠。栄養ドリンクは別で、元気がしっかり回復して体もぽかぽか温まる（🧣あったか）よ。そのかわり夜ふかしにはならないから、今夜もふだん通りに眠れる。夜はしっかり寝かせてあげてね。贈り物は品物によって効くステータスが変わるよ：ごはんはお腹、甘いものは機嫌、工具や本みたいな物はなつき、好物だとなお嬉しいみたい。🌡️ 体温はゆっくり変わるよ：寒い日や雨・雪の日に外にいると少しずつ下がって、おうちやテントの中・毛布・焚き火のそば・🧣あったかであったまると36.5℃あたりに戻っていくよ。おうちやテントの中で寝たり休んだりしていると、戻りはもっと早くなるよ。寒すぎたり（35.0℃以下）暑すぎたり（37.5℃以上）すると元気が早く減っちゃうし、34.5℃以下・38.0℃以上の危険域ではもっと早く減るよ。体温だけでは倒れないけど、そのまま元気が尽きると寒さや暑さで倒れちゃうから、早めに温かい（涼しい）場所へ連れて行ってあげてね。
+                      ⚡ 元気は夜に寝ると回復するよ（お昼寝でも少し）。コーヒーでも少しだけ（+5まで・満タンにはならない）回復するけど、基本は睡眠。栄養ドリンクは別で、元気がしっかり回復して体もぽかぽか温まる（🧣あったか）よ。そのかわり夜ふかしにはならないから、今夜もふだん通りに眠れる。夜はしっかり寝かせてあげてね。贈り物は品物によって効くステータスが変わるよ：ごはんはお腹、甘いものは機嫌、工具や本みたいな物はなつき、好物だとなお嬉しいみたい。🌡️ 体温はゆっくり変わるよ：寒い日や雨・雪の日に外にいると少しずつ下がって、おうちやテントの中・毛布・焚き火のそば・🧣あったかであったまると36.5℃あたりに戻っていくよ。おうちやテントの中で寝たり休んだりしていると、戻りはもっと早くなるよ。雪山の湯だまりは温泉だから、落ちても冷たくならずに少し温まるよ。寒すぎたり（35.0℃以下）暑すぎたり（37.5℃以上）すると元気が早く減っちゃうし、34.5℃以下・38.0℃以上の危険域ではもっと早く減るよ。体温だけでは倒れないけど、そのまま元気が尽きると寒さや暑さで倒れちゃうから、早めに温かい（涼しい）場所へ連れて行ってあげてね。
                     </p>
                   </details>
                   <div className="mt-2 max-w-xs">
@@ -10370,6 +11386,19 @@ export function App() {
                         <span className="ml-1 font-medium opacity-75">（{s.source}）</span>
                       </span>
                     ))}
+                  </div>
+                  <div className="mt-2 max-w-md rounded-xl bg-[var(--surface2)] px-2.5 py-2" aria-label={`${selChar.name}の装備`}>
+                    <p className="font-display text-[12px] font-black">🧰 装備3枠</p>
+                    <p className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[12px] font-bold">
+                      <span>腕：{sel.equipment.arm ? `${sel.equipment.arm.emoji} ${sel.equipment.arm.name}` : "なし"}</span>
+                      <span>服：{sel.equipment.clothes ? `${sel.equipment.clothes.emoji} ${sel.equipment.clothes.name}` : "なし"}</span>
+                      <span>帽子：{sel.equipment.hat ? `${sel.equipment.hat.emoji} ${sel.equipment.hat.name}` : "なし"}{sel.id === "mekabu" && sel.equipment.hat ? "（回路の芽は帽子の上から）" : ""}</span>
+                    </p>
+                    {sel.frozen && (
+                      <p className="mt-1 text-[12px] font-black text-sky-800 dark:text-sky-200">
+                        🧊 氷漬け中（{sel.frozen.spot === "fire" ? "焚き火のそばで解凍中" : sel.frozen.spot === "onsen" ? "温泉で解凍中" : sel.frozen.spot === "house" ? "おうちで解凍中" : sel.frozen.spot === "tent" ? "テントで解凍中" : "仲間の救助待ち"}・あと約{Math.max(1, Math.ceil((sel.frozen.untilMs - Date.now()) / 60000))}分で溶ける）。体温が上がれば溶けるから、焚き火で炙ると早く溶けるよ。
+                      </p>
+                    )}
                   </div>
                   <p className="mt-1.5 max-w-md text-[11px] text-[var(--dim)]">
                     特技：🎣釣り Lv{sel.skills.fishing} ・ 🍳料理 Lv{sel.skills.cooking} ・ 🔨工事 Lv{sel.skills.building} ・ 🔭観察 Lv{sel.skills.observing}（やった分だけ少しずつ上がる）
@@ -10448,7 +11477,7 @@ export function App() {
                   </PanelFold>
                   <PanelFold id="touch-guide" title="🖐️ 庭でもテント・おうちの中でも直接さわれるよ" defaultOpen={false}>
                     <p className="mt-1 text-[12px] text-[var(--dim)]">
-                      タップでつつく、ドラッグでつまんで持ち上げ、頭を左右になでなで、体をこすってくすぐり、長押しで抱っこ、上にフリックでジャンプ。振り回すと目が回っちゃうから、ほどほどに。寝てる子も寝たまま振り回せるよ（置いた拍子にびっくりして起きちゃう）。誰かの頭の真上に下ろすと肩車タワーになるよ（崩れると全員目が回る）。テントやおうちの中で持ち上げた子を、画面の外へ放り投げると庭に放り出されるよ（寝てる子をそっと運び出せば、寝たまま外で寝ちゃう）。庭で池や川の水の上に置くと、水に落ちてバシャバシャ…びしょ濡れになっちゃう（寒い日は🥶さむい付き）。「🏠 おうちボタン」はキャラページの中にあるよ（みんなタブで子を選ぶと、その子のページに出る）。押すとその子だけが帰るよ。起きてる子はおうちに行きたくなっててくてく帰っていくよ。寝てる子・気絶してる子は、起きてる友だちが背負って運んでくれる（運んだ友だちは元の場所へ戻るよ。誰も起きてないときは、せんせいがそっと運ぶよ）。
+                      タップでつつく、ドラッグでつまんで持ち上げ、頭を左右になでなで、体をこすってくすぐり、長押しで抱っこ、上にフリックでジャンプ。振り回すと目が回っちゃうから、ほどほどに。寝てる子も寝たまま振り回せるよ（置いた拍子にびっくりして起きちゃう）。誰かの頭の真上に下ろすと肩車タワーになるよ（崩れると全員目が回る）。テントやおうちの中で持ち上げた子を、画面の外へ放り投げると庭に放り出されるよ（寝てる子をそっと運び出せば、寝たまま外で寝ちゃう）。庭で池や川の水の上に置くと、水に落ちてバシャバシャ…びしょ濡れになっちゃう（寒い日は🥶さむい付き）。雪山の湯だまりは温泉だから、落としても冷たくなくて少し温まるし、元気も減らないし怒らないよ♨️。「🏠 おうちボタン」はキャラページの中にあるよ（みんなタブで子を選ぶと、その子のページに出る）。押すとその子だけが帰るよ。起きてる子はおうちに行きたくなっててくてく帰っていくよ。寝てる子・気絶してる子は、起きてる友だちが背負って運んでくれる（運んだ友だちは元の場所へ戻るよ。誰も起きてないときは、せんせいがそっと運ぶよ）。
                     </p>
                   </PanelFold>
                 </div>
@@ -10900,7 +11929,7 @@ export function App() {
                       <ul className="mt-1 space-y-1 text-[12px] leading-relaxed">
                         {data.creatureBook.map((c) => (
                           <li key={c.kind}>
-                            <span className="font-bold">{c.kind === "butterfly" ? "🦋 ちょうちょ" : c.kind === "bird" ? "🐦 小鳥" : c.kind === "frog" ? "🐸 カエル" : c.kind === "gull" ? "🕊️ カモメ" : c.kind === "hermit" ? "🐚 ヤドカリ" : c.kind === "crab" ? "🦀 カニ" : c.kind === "fennec" ? "🦊 フェネック" : c.kind === "lizard" ? "🦎 砂トカゲ" : c.kind === "sandbird" ? "🐦 砂漠の小鳥" : c.kind}</span>
+                            <span className="font-bold">{c.kind === "butterfly" ? "🦋 ちょうちょ" : c.kind === "bird" ? "🐦 小鳥" : c.kind === "frog" ? "🐸 カエル" : c.kind === "gull" ? "🕊️ カモメ" : c.kind === "hermit" ? "🐚 ヤドカリ" : c.kind === "crab" ? "🦀 カニ" : c.kind === "fennec" ? "🦊 フェネック" : c.kind === "lizard" ? "🦎 砂トカゲ" : c.kind === "sandbird" ? "🐦 砂漠の小鳥" : c.kind === "snowrabbit" ? "🐇 雪うさぎ" : c.kind === "shimaenaga" ? "🐦 シマエナガ" : c.kind === "snowfox" ? "🦊 雪キツネ" : c.kind}</span>
                             ：{c.count}回（初：{c.firstDay}／最近：{c.lastDay}）
                           </li>
                         ))}
@@ -10981,7 +12010,14 @@ export function App() {
                 <>
                   <div className="mt-3 grid gap-2 sm:grid-cols-2">
                     {shownAlbum.map((m) => (
-                      <MemoryCard key={m.id} m={m} onDelete={onDeleteMemory} />
+                      <MemoryCard
+                        key={m.id}
+                        m={m}
+                        onDelete={onDeleteMemory}
+                        landHistory={data.kaitaku.history}
+                        currentCycle={data.kaitaku.cycle}
+                        currentTheme={data.kaitaku.theme}
+                      />
                     ))}
                   </div>
                   {albumLoading && (
